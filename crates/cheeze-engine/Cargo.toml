@@ -11,6 +11,7 @@ logging = ["dep:tracing-subscriber"]
 
 [dependencies]
 base64 = "0.22"
+cheeze-tls = { path = "../cheeze-tls" }
 cheeze-transport = { path = "../cheeze-transport" }
 flate2 = "1"
 hickory-proto = { version = "0.26", default-features = false, features = ["std"] }

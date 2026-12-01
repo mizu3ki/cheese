@@ -1,5 +1,6 @@
 use std::io;
 
+use cheeze_tls::Client;
 use http_body_util::Empty;
 use hyper::{
     Method, Request, StatusCode, Uri, body::Bytes, client::conn::http1, header,
@@ -16,6 +17,26 @@ use crate::{
 /// Opens a TCP tunnel over a session connected to an HTTP/1.1 proxy.
 pub async fn connect_over(session: Session, target: &Destination) -> io::Result<Session> {
     connect_over_with_auth(session, target, None).await
+}
+
+/// Establishes TLS to an HTTP proxy on the supplied session before CONNECT.
+pub async fn connect_over_tls(
+    session: Session,
+    target: &Destination,
+    credentials: Option<&Credentials>,
+    tls: &Client,
+) -> io::Result<Session> {
+    let bound_addr = session.bound_addr();
+    let stream = tls
+        .connect(session)
+        .await
+        .map_err(|error| io::Error::new(error.kind(), format!("TLS handshake: {error}")))?;
+    connect_over_with_auth(
+        Session::from_stream(stream, bound_addr),
+        target,
+        credentials,
+    )
+    .await
 }
 
 /// Opens a CONNECT tunnel, sending proxy Basic credentials when supplied.

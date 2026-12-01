@@ -14,7 +14,8 @@ pub use log::{LogConfig, LogConfigError, LogLevel, LogOutput};
 pub use merge::MergeError;
 use serde_json::{Map, Value};
 pub use service::{
-    InboundConfig, InboundKind, OutboundConfig, OutboundKind, ServiceConfig, ServiceConfigError,
+    InboundConfig, InboundKind, InboundTlsConfig, OutboundConfig, OutboundKind, OutboundTlsConfig,
+    ServiceConfig, ServiceConfigError,
 };
 
 /// A configuration object and its original text, including comments.

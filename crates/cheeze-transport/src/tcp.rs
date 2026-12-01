@@ -53,20 +53,46 @@ impl Dialer for SystemDialer {
 
 /// A connected stream, including any bytes read ahead during a proxy handshake.
 pub struct Session {
-    socket: TcpStream,
+    stream: SessionStream,
     read_ahead: Bytes,
     bound_addr: SocketAddr,
 }
+
+enum SessionStream {
+    Tcp(TcpStream),
+    Wrapped(Box<dyn ByteStream>),
+}
+
+trait ByteStream: AsyncRead + AsyncWrite + Send + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> ByteStream for T {}
 
 impl Session {
     /// Wraps a connected TCP socket supplied by a platform or custom dialer.
     pub fn from_tcp_stream(socket: TcpStream) -> io::Result<Self> {
         let bound_addr = socket.local_addr()?;
         Ok(Self {
-            socket,
+            stream: SessionStream::Tcp(socket),
             read_ahead: Bytes::new(),
             bound_addr,
         })
+    }
+
+    pub(crate) fn from_stream(
+        stream: impl AsyncRead + AsyncWrite + Send + Unpin + 'static,
+        bound_addr: SocketAddr,
+    ) -> Self {
+        Self {
+            stream: SessionStream::Wrapped(Box::new(stream)),
+            read_ahead: Bytes::new(),
+            bound_addr,
+        }
+    }
+
+    fn io_mut(&mut self) -> Pin<&mut dyn ByteStream> {
+        match &mut self.stream {
+            SessionStream::Tcp(socket) => Pin::new(socket),
+            SessionStream::Wrapped(stream) => Pin::new(stream.as_mut()),
+        }
     }
 
     pub(crate) fn prepend_read_ahead(&mut self, prefix: Bytes) {
@@ -99,7 +125,7 @@ impl AsyncRead for Session {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         if self.read_ahead.is_empty() {
-            return Pin::new(&mut self.socket).poll_read(cx, buf);
+            return self.io_mut().poll_read(cx, buf);
         }
         let count = buf.remaining().min(self.read_ahead.len());
         buf.put_slice(&self.read_ahead[..count]);
@@ -118,15 +144,18 @@ impl AsyncWrite for Session {
         cx: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.socket).poll_write(cx, data)
+        self.io_mut().poll_write(cx, data)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.socket).poll_flush(cx)
+        self.io_mut().poll_flush(cx)
     }
 
     fn is_write_vectored(&self) -> bool {
-        self.socket.is_write_vectored()
+        match &self.stream {
+            SessionStream::Tcp(socket) => socket.is_write_vectored(),
+            SessionStream::Wrapped(stream) => stream.is_write_vectored(),
+        }
     }
 
     fn poll_write_vectored(
@@ -134,11 +163,11 @@ impl AsyncWrite for Session {
         cx: &mut Context<'_>,
         data: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.socket).poll_write_vectored(cx, data)
+        self.io_mut().poll_write_vectored(cx, data)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.socket).poll_shutdown(cx)
+        self.io_mut().poll_shutdown(cx)
     }
 }
 

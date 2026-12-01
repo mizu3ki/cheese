@@ -3,6 +3,7 @@ use std::{
     error::Error,
     fmt,
     net::{IpAddr, Ipv4Addr, SocketAddr},
+    path::PathBuf,
 };
 
 use cheeze_transport::{auth::Credentials, tcp::Destination};
@@ -23,6 +24,7 @@ pub struct InboundConfig {
     pub kind: InboundKind,
     pub tag: String,
     pub users: Vec<Credentials>,
+    pub tls: Option<InboundTlsConfig>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -46,6 +48,19 @@ pub struct OutboundConfig {
     pub kind: OutboundKind,
     /// The configured tag of the upstream outbound.
     pub detour: Option<String>,
+    pub tls: Option<OutboundTlsConfig>,
+}
+
+#[derive(Debug)]
+pub struct InboundTlsConfig {
+    pub certificate_path: PathBuf,
+    pub key_path: PathBuf,
+}
+
+#[derive(Debug)]
+pub struct OutboundTlsConfig {
+    pub server_name: Option<String>,
+    pub certificate_path: Option<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -112,18 +127,19 @@ impl InboundConfig {
     fn decode(value: &Value, index: usize) -> DecodeResult<Self> {
         let path = format!("inbounds[{index}]");
         let inbound = object(value, &path)?;
-        validate_fields(
-            inbound,
-            &path,
-            &["type", "tag", "listen", "listen_port", "users"],
-        )?;
         let string = |key| string(inbound, key).map_err(|error| invalid(format!("{path}.{error}")));
         let kind = match string("type")? {
             Some("socks") => InboundKind::Socks,
             Some("http") => InboundKind::Http,
             _ => return Err(invalid(format!("{path}.type: expected socks or http"))),
         };
+        let supported: &[&str] = match kind {
+            InboundKind::Socks => &["type", "tag", "listen", "listen_port", "users"],
+            InboundKind::Http => &["type", "tag", "listen", "listen_port", "users", "tls"],
+        };
+        validate_fields(inbound, &path, supported)?;
         let users = users(inbound, &path, kind)?;
+        let tls = inbound_tls(inbound, &path)?;
         let ip = string("listen")?
             .map(str::parse::<IpAddr>)
             .transpose()
@@ -139,6 +155,7 @@ impl InboundConfig {
             kind,
             tag,
             users,
+            tls,
         })
     }
 }
@@ -155,7 +172,13 @@ impl OutboundConfig {
             .map_err(|error| invalid(format!("{path}.{error}")))?
             .filter(|tag| !tag.is_empty())
             .map(str::to_owned);
-        Ok(Self { tag, kind, detour })
+        let tls = outbound_tls(fields, &path)?;
+        Ok(Self {
+            tag,
+            kind,
+            detour,
+            tls,
+        })
     }
 }
 
@@ -212,6 +235,7 @@ fn outbound_kind(fields: &Map<String, Value>, path: &str) -> DecodeResult<Outbou
                     "detour",
                     "username",
                     "password",
+                    "tls",
                 ],
             )?;
             Ok(OutboundKind::Http {
@@ -223,6 +247,69 @@ fn outbound_kind(fields: &Map<String, Value>, path: &str) -> DecodeResult<Outbou
             "{path}.type: expected direct, socks or http"
         ))),
     }
+}
+
+fn inbound_tls(fields: &Map<String, Value>, path: &str) -> DecodeResult<Option<InboundTlsConfig>> {
+    let path = format!("{path}.tls");
+    let Some(tls) = enabled_tls(fields, &path, &["enabled", "certificate_path", "key_path"])?
+    else {
+        return Ok(None);
+    };
+    let required = |name| {
+        tls_string(tls, &path, name)?
+            .map(PathBuf::from)
+            .ok_or_else(|| invalid(format!("{path}.{name}: expected a PEM file path")))
+    };
+    Ok(Some(InboundTlsConfig {
+        certificate_path: required("certificate_path")?,
+        key_path: required("key_path")?,
+    }))
+}
+
+fn outbound_tls(
+    fields: &Map<String, Value>,
+    path: &str,
+) -> DecodeResult<Option<OutboundTlsConfig>> {
+    let path = format!("{path}.tls");
+    let Some(tls) = enabled_tls(
+        fields,
+        &path,
+        &["enabled", "server_name", "certificate_path"],
+    )?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(OutboundTlsConfig {
+        server_name: tls_string(tls, &path, "server_name")?.map(str::to_owned),
+        certificate_path: tls_string(tls, &path, "certificate_path")?.map(PathBuf::from),
+    }))
+}
+
+fn enabled_tls<'a>(
+    fields: &'a Map<String, Value>,
+    path: &str,
+    supported: &[&str],
+) -> DecodeResult<Option<&'a Map<String, Value>>> {
+    let Some(value) = section_field(fields, "tls").filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let tls = object(value, path)?;
+    validate_fields(tls, path, supported)?;
+    match section_field(tls, "enabled") {
+        None | Some(Value::Null | Value::Bool(false)) => Ok(None),
+        Some(Value::Bool(true)) => Ok(Some(tls)),
+        _ => Err(invalid(format!("{path}.enabled: expected a boolean"))),
+    }
+}
+
+fn tls_string<'a>(
+    fields: &'a Map<String, Value>,
+    path: &str,
+    name: &str,
+) -> DecodeResult<Option<&'a str>> {
+    string(fields, name)
+        .map_err(|error| invalid(format!("{path}.{error}")))
+        .map(|value| value.filter(|value| !value.is_empty()))
 }
 
 fn users(
@@ -465,5 +552,69 @@ mod tests {
             let actual = Config::parse(source).unwrap().service_config().unwrap_err();
             assert!(actual.to_string().contains(error), "{actual}");
         }
+    }
+
+    #[test]
+    fn decodes_http_tls_paths_and_server_name_without_reading_files() {
+        let config = Config::parse(
+            r#"{
+            "inbounds":[{"type":"http","listen_port":8080,"TLS":{
+                "ENABLED":true,"certificate_path":"proxy.pem","key_path":"proxy-key.pem"
+            }}],
+            "outbounds":[{"type":"http","server":"127.0.0.1","server_port":8081,"tls":{
+                "enabled":true,"server_name":"proxy.example","certificate_path":"root.pem"
+            }}]
+        }"#,
+        )
+        .unwrap()
+        .service_config()
+        .unwrap();
+
+        let inbound = config.inbounds[0].tls.as_ref().unwrap();
+        assert_eq!(inbound.certificate_path.to_str(), Some("proxy.pem"));
+        assert_eq!(inbound.key_path.to_str(), Some("proxy-key.pem"));
+        let outbound = config.outbounds[0].tls.as_ref().unwrap();
+        assert_eq!(outbound.server_name.as_deref(), Some("proxy.example"));
+        assert_eq!(
+            outbound.certificate_path.as_deref(),
+            Some(std::path::Path::new("root.pem"))
+        );
+    }
+
+    #[test]
+    fn only_enabled_http_tls_requires_credentials() {
+        let disabled = Config::parse(
+            r#"{
+            "inbounds":[{"type":"http","listen_port":8080,"tls":{"enabled":false}}]
+        }"#,
+        )
+        .unwrap();
+        assert!(disabled.service_config().unwrap().inbounds[0].tls.is_none());
+        let missing = Config::parse(
+            r#"{
+            "inbounds":[{"type":"http","listen_port":8080,"tls":{"enabled":true}}]
+        }"#,
+        )
+        .unwrap();
+        assert!(
+            missing
+                .service_config()
+                .unwrap_err()
+                .to_string()
+                .contains("tls.certificate_path")
+        );
+        let socks = Config::parse(
+            r#"{
+            "inbounds":[{"type":"socks","listen_port":1080,"tls":{"enabled":true}}]
+        }"#,
+        )
+        .unwrap();
+        assert!(
+            socks
+                .service_config()
+                .unwrap_err()
+                .to_string()
+                .contains("tls: unsupported option")
+        );
     }
 }

@@ -3,9 +3,11 @@
 mod basic;
 mod client;
 mod request;
+mod tls;
 
 use std::{future::Future, io, pin::Pin, time::Duration};
 
+use cheeze_tls::Server;
 use http_body_util::{BodyExt, Empty, combinators::UnsyncBoxBody};
 use hyper::{
     Method, Request, Response, StatusCode,
@@ -17,14 +19,19 @@ use hyper::{
     upgrade,
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
-use tokio::sync::mpsc;
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    sync::mpsc,
+    time::timeout,
+};
 
 use crate::{
     auth::Credentials,
     tcp::{self, ConnectError, ConnectRequest, Destination, Session, TcpStream},
 };
-pub use client::{connect_over, connect_over_with_auth};
+pub use client::{connect_over, connect_over_tls, connect_over_with_auth};
 use request::{prepare_forward, target};
+pub use tls::{client_tls, server_tls};
 
 type Body = UnsyncBoxBody<Bytes, hyper::Error>;
 type Work = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
@@ -43,7 +50,7 @@ where
 
 /// Serves one HTTP/1 proxy exchange, requiring Basic credentials when users are configured.
 pub async fn serve_with_auth<F>(
-    client: TcpStream,
+    client: impl AsyncRead + AsyncWrite + Send + Unpin + 'static,
     users: &[Credentials],
     connect: impl Fn(ConnectRequest) -> F + Clone,
 ) -> io::Result<()>
@@ -72,6 +79,20 @@ where
         }
     )?;
     Ok(())
+}
+
+/// Accepts TLS before processing the HTTP proxy request.
+pub async fn serve_with_tls<F>(
+    client: TcpStream,
+    users: &[Credentials],
+    connect: impl Fn(ConnectRequest) -> F + Clone,
+    tls: &Server,
+) -> io::Result<()>
+where
+    F: Future<Output = Result<Session, ConnectError>>,
+{
+    let stream = timeout(Duration::from_secs(10), tls.accept(client)).await??;
+    serve_with_auth(stream, users, connect).await
 }
 
 async fn handle<F>(

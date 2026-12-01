@@ -116,6 +116,7 @@ mod tests {
                         tag: tag.into(),
                         kind: OutboundKind::Direct,
                         detour: None,
+                        tls: None,
                     })
                     .into(),
             )

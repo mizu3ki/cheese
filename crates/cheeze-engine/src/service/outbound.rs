@@ -1,5 +1,6 @@
-use std::{collections::HashMap, io};
+use std::{borrow::Cow, collections::HashMap, io};
 
+use cheeze_tls::Client;
 use cheeze_transport::{
     http, socks5,
     tcp::{Destination, Dialer, Session},
@@ -15,6 +16,35 @@ struct Outbound {
     tag: String,
     kind: OutboundKind,
     detour: Option<usize>,
+    tls: Option<Client>,
+}
+
+impl Outbound {
+    fn prepare(config: OutboundConfig, detour: Option<usize>) -> io::Result<Self> {
+        let tls = config
+            .tls
+            .map(|tls| {
+                let OutboundKind::Http { server, .. } = &config.kind else {
+                    return Err(invalid("TLS is only supported on HTTP outbounds"));
+                };
+                let name = match tls.server_name.as_deref() {
+                    Some(name) => Cow::Borrowed(name),
+                    None => match server {
+                        Destination::Ip(address) => Cow::Owned(address.ip().to_string()),
+                        Destination::Domain(host, _) => Cow::Borrowed(host.as_str()),
+                    },
+                };
+                http::client_tls(&name, tls.certificate_path.as_deref())
+                    .map_err(|error| hop_error(error, &config.tag, "TLS"))
+            })
+            .transpose()?;
+        Ok(Self {
+            tag: config.tag,
+            kind: config.kind,
+            detour,
+            tls,
+        })
+    }
 }
 
 impl Outbounds {
@@ -24,6 +54,7 @@ impl Outbounds {
                 tag: "direct".into(),
                 kind: OutboundKind::Direct,
                 detour: None,
+                tls: None,
             });
         }
         let mut tags = HashMap::new();
@@ -58,12 +89,8 @@ impl Outbounds {
         let entries = configs
             .into_iter()
             .zip(detours)
-            .map(|(config, detour)| Outbound {
-                tag: config.tag,
-                kind: config.kind,
-                detour,
-            })
-            .collect();
+            .map(|(config, detour)| Outbound::prepare(config, detour))
+            .collect::<io::Result<Vec<_>>>()?;
         Ok(Self(entries))
     }
 
@@ -109,9 +136,16 @@ impl Outbounds {
                 OutboundKind::Socks5 { credentials, .. } => {
                     socks5::connect_over_with_auth(session, destination, credentials.as_ref()).await
                 }
-                OutboundKind::Http { credentials, .. } => {
-                    http::connect_over_with_auth(session, destination, credentials.as_ref()).await
-                }
+                OutboundKind::Http { credentials, .. } => match &hop.tls {
+                    Some(tls) => {
+                        http::connect_over_tls(session, destination, credentials.as_ref(), tls)
+                            .await
+                    }
+                    None => {
+                        http::connect_over_with_auth(session, destination, credentials.as_ref())
+                            .await
+                    }
+                },
             }
             .map_err(|error| hop_error(error, &hop.tag, "handshake"))?;
         }
@@ -194,6 +228,7 @@ mod tests {
                 credentials: None,
             },
             detour: detour.map(str::to_owned),
+            tls: None,
         }
     }
 
@@ -248,11 +283,13 @@ mod tests {
                     credentials: None,
                 },
                 detour: None,
+                tls: None,
             },
             OutboundConfig {
                 tag: "direct".into(),
                 kind: OutboundKind::Direct,
                 detour: None,
+                tls: None,
             },
         ])
         .unwrap();

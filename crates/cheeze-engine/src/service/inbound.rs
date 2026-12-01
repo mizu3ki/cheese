@@ -1,5 +1,6 @@
 use std::{future::Future, io, net::SocketAddr, sync::Arc};
 
+use cheeze_tls::Server;
 use cheeze_transport::{
     auth::Credentials,
     http, socks5,
@@ -12,28 +13,49 @@ use crate::config::{InboundConfig, InboundKind};
 
 pub(super) struct Inbound {
     listener: TcpListener,
-    options: Arc<InboundConfig>,
+    settings: Arc<InboundSettings>,
 }
 
-impl InboundKind {
+struct InboundSettings {
+    kind: InboundKind,
+    tag: String,
+    users: Vec<Credentials>,
+    tls: Option<Server>,
+}
+
+impl InboundSettings {
     async fn serve<F>(
-        self,
+        &self,
         client: TcpStream,
-        users: &[Credentials],
         connect: impl Fn(ConnectRequest) -> F + Clone,
     ) -> io::Result<()>
     where
         F: Future<Output = Result<Session, ConnectError>>,
     {
-        match self {
-            Self::Socks => socks5::serve_with_auth(client, users, connect).await,
-            Self::Http => http::serve_with_auth(client, users, connect).await,
+        match (self.kind, &self.tls) {
+            (InboundKind::Socks, _) => socks5::serve_with_auth(client, &self.users, connect).await,
+            (InboundKind::Http, None) => http::serve_with_auth(client, &self.users, connect).await,
+            (InboundKind::Http, Some(tls)) => {
+                http::serve_with_tls(client, &self.users, connect, tls).await
+            }
         }
     }
 }
 
 impl Inbound {
     pub async fn bind(options: InboundConfig) -> io::Result<Self> {
+        let tls = options
+            .tls
+            .as_ref()
+            .map(|tls| {
+                http::server_tls(&tls.certificate_path, &tls.key_path).map_err(|error| {
+                    io::Error::new(
+                        error.kind(),
+                        format!("inbound {:?} TLS: {error}", options.tag),
+                    )
+                })
+            })
+            .transpose()?;
         let listener = TcpListener::bind(options.listen).await.map_err(|error| {
             io::Error::new(
                 error.kind(),
@@ -47,7 +69,12 @@ impl Inbound {
         })?;
         Ok(Self {
             listener,
-            options: Arc::new(options),
+            settings: Arc::new(InboundSettings {
+                kind: options.kind,
+                tag: options.tag,
+                users: options.users,
+                tls,
+            }),
         })
     }
 
@@ -60,7 +87,7 @@ impl Inbound {
         state: Arc<State<D>>,
         mut shutdown: watch::Receiver<()>,
     ) -> io::Result<()> {
-        tracing::info!(inbound = self.options.kind.name(), tag = self.options.tag, listen = %self.local_addr()?, "proxy listener started");
+        tracing::info!(inbound = self.settings.kind.name(), tag = self.settings.tag, listen = %self.local_addr()?, "proxy listener started");
         let mut clients = JoinSet::new();
         let result = loop {
             tokio::select! {
@@ -68,7 +95,7 @@ impl Inbound {
                 _ = shutdown.changed() => break Ok(()),
                 Some(result) = clients.join_next(), if !clients.is_empty() => {
                     if let Err(error) = result {
-                        tracing::warn!(tag = self.options.tag, %error, "proxy connection task failed");
+                        tracing::warn!(tag = self.settings.tag, %error, "proxy connection task failed");
                     }
                 }
                 accepted = self.listener.accept() => {
@@ -76,19 +103,19 @@ impl Inbound {
                         Ok(connection) => connection,
                         Err(error) => break Err(io::Error::new(
                             error.kind(),
-                            format!("accept on inbound {:?}: {error}", self.options.tag),
+                            format!("accept on inbound {:?}: {error}", self.settings.tag),
                         )),
                     };
                     let state = Arc::clone(&state);
-                    let options = Arc::clone(&self.options);
+                    let settings = Arc::clone(&self.settings);
                     clients.spawn(async move {
                         let shared = &*state;
-                        let tag = options.tag.as_str();
+                        let tag = settings.tag.as_str();
                         let connect = |request| async move {
                             shared.connect(tag, peer, request).await
                         };
-                        if let Err(error) = options.kind.serve(client, &options.users, connect).await {
-                            tracing::debug!(tag = options.tag, %peer, %error, "proxy connection ended");
+                        if let Err(error) = settings.serve(client, connect).await {
+                            tracing::debug!(tag = settings.tag, %peer, %error, "proxy connection ended");
                         }
                     });
                 }
