@@ -1,0 +1,267 @@
+use std::{collections::HashMap, io, net::SocketAddr, sync::Arc, time::Duration};
+
+use cheeze_rules::{MatchContext, Network};
+use cheeze_transport::{
+    inbound::{Datagram, DatagramSession},
+    tcp::{Destination, Dialer},
+    udp,
+};
+use tokio::{
+    sync::mpsc::{self, Sender, error::TrySendError},
+    task::{Id, JoinSet},
+    time::{Instant, sleep},
+};
+
+use super::{
+    State, dns,
+    outbound::Outbounds,
+    router::{RouteDecision, RouteError, Selection},
+};
+
+const FLOW_IDLE: Duration = Duration::from_secs(300);
+const MAX_FLOWS: usize = 128;
+const QUEUED_PACKETS: usize = 8;
+const DNS_CONCURRENCY: usize = 16;
+
+#[derive(Clone, Hash, PartialEq, Eq)]
+struct FlowKey {
+    source: SocketAddr,
+    destination: Destination,
+}
+
+struct ActiveFlow {
+    sender: Sender<Vec<u8>>,
+    worker: Id,
+}
+
+struct Flow<S> {
+    key: FlowKey,
+    inbound: Arc<str>,
+    association: Arc<S>,
+}
+
+pub(super) async fn serve<D: Dialer + 'static, S: DatagramSession>(
+    state: &Arc<State<D>>,
+    inbound: &str,
+    association: S,
+) -> io::Result<()> {
+    let association = Arc::new(association);
+    let inbound: Arc<str> = inbound.into();
+    let mut flows = HashMap::new();
+    let mut workers = JoinSet::new();
+    loop {
+        tokio::select! {
+            packet = association.recv() => {
+                enqueue(packet?, &mut flows, &mut workers, state, &inbound, &association);
+            }
+            Some(result) = workers.join_next_with_id(), if !workers.is_empty() => {
+                match result {
+                    Ok((id, key)) => {
+                        if flows.get(&key).is_some_and(|flow| flow.worker == id) {
+                            flows.remove(&key);
+                        }
+                    }
+                    Err(error) => {
+                        flows.retain(|_, flow| flow.worker != error.id());
+                        tracing::warn!(tag = &*inbound, %error, "UDP flow task failed");
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn enqueue<D: Dialer + 'static, S: DatagramSession>(
+    packet: Datagram,
+    flows: &mut HashMap<FlowKey, ActiveFlow>,
+    workers: &mut JoinSet<FlowKey>,
+    state: &Arc<State<D>>,
+    inbound: &Arc<str>,
+    association: &Arc<S>,
+) {
+    let key = FlowKey {
+        source: packet.source,
+        destination: packet.destination,
+    };
+    let first = match flows.get(&key) {
+        Some(flow) => match flow.sender.try_send(packet.payload) {
+            Ok(()) | Err(TrySendError::Full(_)) => return,
+            Err(TrySendError::Closed(packet)) => {
+                flows.remove(&key);
+                packet
+            }
+        },
+        None => packet.payload,
+    };
+    if flows.len() >= MAX_FLOWS {
+        return;
+    }
+    let (sender, queue) = mpsc::channel(QUEUED_PACKETS);
+    let flow = Arc::new(Flow {
+        key: key.clone(),
+        inbound: inbound.clone(),
+        association: association.clone(),
+    });
+    let state = state.clone();
+    let worker = workers.spawn(async move {
+        if let Err(error) = flow.run(&state, first, queue).await {
+            tracing::debug!(tag = &*flow.inbound, source = %flow.key.source, destination = ?flow.key.destination, %error, "UDP flow ended");
+        }
+        flow.key.clone()
+    });
+    flows.insert(
+        key,
+        ActiveFlow {
+            sender,
+            worker: worker.id(),
+        },
+    );
+}
+
+impl<S: DatagramSession> Flow<S> {
+    async fn run<D: Dialer + 'static>(
+        self: &Arc<Self>,
+        state: &State<D>,
+        first: Vec<u8>,
+        queue: mpsc::Receiver<Vec<u8>>,
+    ) -> io::Result<()> {
+        let protocol = if state.sniff_udp && dns::ingress::is_dns(&first) {
+            "dns"
+        } else {
+            ""
+        };
+        let decision = state
+            .router
+            .select(
+                Some((&self.inbound, self.key.source)),
+                &self.key.destination,
+                self.association.auth_user(),
+                Network::Udp,
+                Some(protocol),
+            )
+            .await;
+        match decision {
+            Ok(RouteDecision::Dial(selection)) => {
+                let upstream = open(state, selection, &first).await?;
+                self.relay(upstream, queue).await
+            }
+            Ok(RouteDecision::HijackDns) => {
+                self.serve_dns(&state.router.outbounds, first, queue).await
+            }
+            Err(RouteError::Resolve(error)) => Err(error),
+            Err(RouteError::Rejected) => Ok(()),
+            Ok(RouteDecision::Sniff) | Err(RouteError::Unavailable) => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "UDP route action or outbound unavailable",
+            )),
+        }
+    }
+
+    async fn reply(&self, packet: &[u8]) -> io::Result<()> {
+        // Preserve the client's logical destination across DNS and route overrides.
+        self.association
+            .send(self.key.source, &self.key.destination, packet)
+            .await
+    }
+
+    async fn relay(
+        &self,
+        upstream: udp::Session,
+        mut queue: mpsc::Receiver<Vec<u8>>,
+    ) -> io::Result<()> {
+        let idle = sleep(FLOW_IDLE);
+        tokio::pin!(idle);
+        let mut buffer = vec![0; usize::from(u16::MAX)];
+        loop {
+            tokio::select! {
+                packet = queue.recv() => {
+                    let Some(packet) = packet else { return Ok(()) };
+                    upstream.send(&packet).await?;
+                }
+                received = upstream.recv(&mut buffer) => {
+                    self.reply(&buffer[..received?]).await?;
+                }
+                () = &mut idle => return Ok(()),
+            }
+            idle.as_mut().reset(Instant::now() + FLOW_IDLE);
+        }
+    }
+
+    async fn serve_dns(
+        self: &Arc<Self>,
+        outbounds: &Arc<Outbounds>,
+        first: Vec<u8>,
+        mut queue: mpsc::Receiver<Vec<u8>>,
+    ) -> io::Result<()> {
+        let mut exchanges = JoinSet::new();
+        self.start_exchange(outbounds, first, &mut exchanges);
+        let idle = sleep(FLOW_IDLE);
+        tokio::pin!(idle);
+        loop {
+            tokio::select! {
+                packet = queue.recv(), if exchanges.len() < DNS_CONCURRENCY => {
+                    let Some(packet) = packet else { return Ok(()) };
+                    self.start_exchange(outbounds, packet, &mut exchanges);
+                    idle.as_mut().reset(Instant::now() + FLOW_IDLE);
+                }
+                _ = exchanges.join_next(), if !exchanges.is_empty() => {}
+                () = &mut idle => return Ok(()),
+            }
+        }
+    }
+
+    fn start_exchange(
+        self: &Arc<Self>,
+        outbounds: &Arc<Outbounds>,
+        packet: Vec<u8>,
+        exchanges: &mut JoinSet<()>,
+    ) {
+        let flow = self.clone();
+        let outbounds = outbounds.clone();
+        exchanges.spawn(async move {
+            let context = MatchContext {
+                inbound: Some(&flow.inbound),
+                source_ip: Some(flow.key.source.ip()),
+                source_port: flow.key.source.port(),
+                auth_user: flow.association.auth_user(),
+                network: Some(Network::Udp),
+                protocol: Some("dns"),
+                ..Default::default()
+            };
+            let result = async {
+                let response = outbounds.exchange_dns(&packet, &context).await?;
+                flow.reply(&response).await
+            }
+            .await;
+            if let Err(error) = result {
+                tracing::debug!(%error, "intercepted UDP DNS exchange failed");
+            }
+        });
+    }
+}
+
+async fn open<D: Dialer>(
+    state: &State<D>,
+    selection: Selection,
+    first: &[u8],
+) -> io::Result<udp::Session> {
+    let outbounds = &state.router.outbounds;
+    let mut error = io::Error::new(io::ErrorKind::NotFound, "no UDP route target");
+    for target in &selection.targets {
+        let result = async {
+            let upstream = outbounds
+                .open_udp(&state.dialer, selection.outbound, target)
+                .await?
+                .connect()
+                .await?;
+            upstream.send(first).await?;
+            Ok(upstream)
+        }
+        .await;
+        match result {
+            Ok(upstream) => return Ok(upstream),
+            Err(failed) => error = failed,
+        }
+    }
+    Err(error)
+}

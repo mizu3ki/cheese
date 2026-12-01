@@ -1,4 +1,4 @@
-//! TCP proxy service driven by the Route rule program.
+//! Proxy service driven by the Route rule program.
 
 mod dns;
 mod fetch;
@@ -6,16 +6,18 @@ mod inbound;
 mod ntp;
 mod outbound;
 mod router;
+mod udp_forward;
 
 use std::{future::Future, io, net::SocketAddr, sync::Arc};
 
-use cheeze_rules::{MatchContext, Network, RuleKind, RuleProgram};
+use cheeze_rules::{ActionKind, Network, RuleKind, RuleProgram};
 use cheeze_transport::tcp::{ConnectError, ConnectRequest, Dialer, Session, SystemDialer};
 pub use fetch::FetchClient;
 use tokio::{io::AsyncWriteExt, sync::watch, task::JoinSet};
 
 use crate::config::{Config, NtpConfig};
 use inbound::Inbound;
+pub use inbound::InboundHandler;
 use outbound::Outbounds;
 use router::{RouteDecision, RouteError, Router};
 
@@ -28,6 +30,7 @@ pub struct Service<D = SystemDialer> {
 struct State<D> {
     router: Router,
     dialer: D,
+    sniff_udp: bool,
 }
 
 impl Service<SystemDialer> {
@@ -50,6 +53,7 @@ impl<D: Dialer + 'static> Service<D> {
             ntp.validate(&outbounds)?;
         }
         let rules = RuleProgram::from_config(config, RuleKind::Route).map_err(invalid)?;
+        let sniff_udp = rules.has_action(ActionKind::Sniff);
         let mut inbounds = Vec::with_capacity(options.inbounds.len());
         for inbound in options.inbounds {
             inbounds.push(Inbound::bind(inbound, clock.clone()).await?);
@@ -63,6 +67,7 @@ impl<D: Dialer + 'static> Service<D> {
                     outbounds: Arc::new(outbounds),
                 },
                 dialer,
+                sniff_udp,
             }),
         })
     }
@@ -75,6 +80,12 @@ impl<D: Dialer + 'static> Service<D> {
     /// Returns the bound addresses in configuration order.
     pub fn local_addrs(&self) -> io::Result<Vec<SocketAddr>> {
         self.inbounds.iter().map(Inbound::local_addr).collect()
+    }
+
+    /// Routes an independently hosted inbound through this service's rule program.
+    /// The host owns the inbound's listener and association lifetimes.
+    pub fn inbound_handler(&self, tag: &str) -> InboundHandler<D> {
+        InboundHandler::new(self.state.clone(), tag.into())
     }
 
     /// Serves connections until shutdown, then closes all listeners and active streams.
@@ -115,49 +126,6 @@ impl<D: Dialer + 'static> Service<D> {
 }
 
 impl<D: Dialer + 'static> State<D> {
-    async fn dns_packet(
-        &self,
-        inbound: &str,
-        peer: SocketAddr,
-        request: ConnectRequest,
-        packet: Vec<u8>,
-    ) -> io::Result<Option<Vec<u8>>> {
-        let protocol = if dns::ingress::is_dns(&packet) {
-            "dns"
-        } else {
-            ""
-        };
-        let decision = self
-            .router
-            .select(
-                Some((inbound, peer)),
-                &request.destination,
-                request.auth_user.as_deref(),
-                Network::Udp,
-                Some(protocol),
-            )
-            .await;
-        if !matches!(decision, Ok(RouteDecision::HijackDns)) {
-            return Ok(None);
-        }
-        self.router
-            .outbounds
-            .exchange_dns(
-                &packet,
-                &MatchContext {
-                    inbound: Some(inbound),
-                    source_ip: Some(peer.ip()),
-                    source_port: peer.port(),
-                    auth_user: request.auth_user.as_deref(),
-                    network: Some(Network::Udp),
-                    protocol: Some("dns"),
-                    ..Default::default()
-                },
-            )
-            .await
-            .map(Some)
-    }
-
     async fn connect(
         self: &Arc<Self>,
         inbound_tag: &str,

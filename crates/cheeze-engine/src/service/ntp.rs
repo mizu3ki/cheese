@@ -136,7 +136,7 @@ impl Service {
                 let mut reply = [0; 512];
                 loop {
                     let (size, source) = association.recv_from(&mut reply).await?;
-                    if matches_source(&target, &source) {
+                    if udp::matches_source(&target, &source) {
                         return packet::offset(&request, &reply[..size], sent.elapsed());
                     }
                 }
@@ -193,18 +193,6 @@ async fn query_peer(address: SocketAddr) -> io::Result<i64> {
     let mut reply = [0; 512];
     let size = socket.recv(&mut reply).await?;
     packet::offset(&request, &reply[..size], sent.elapsed())
-}
-
-fn matches_source(target: &Destination, source: &Destination) -> bool {
-    match (target, source) {
-        (Destination::Domain(_, target_port), Destination::Ip(source)) => {
-            *target_port == source.port()
-        }
-        (Destination::Domain(target, port), Destination::Domain(source, source_port)) => {
-            port == source_port && target.eq_ignore_ascii_case(source)
-        }
-        _ => target == source,
-    }
 }
 
 fn port(target: &Destination) -> u16 {

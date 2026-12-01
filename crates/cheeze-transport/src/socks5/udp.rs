@@ -4,7 +4,7 @@ use std::{
     io,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     pin::Pin,
-    sync::Mutex,
+    sync::{Mutex, OnceLock},
     task::{Context, Poll, ready},
 };
 
@@ -18,22 +18,32 @@ use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 use super::{encode_address, invalid, reply, send_command};
 use crate::{
     auth::Credentials,
+    inbound::{Datagram, DatagramSession},
     tcp::{ConnectRequest, Destination, Session, TcpStream},
 };
 
 const MAX_DATAGRAM: usize = u16::MAX as usize;
 const RECEIVE_BUDGET: usize = 16;
 
+pub(super) struct InboundAssociation {
+    socket: UdpSocket,
+    peer: SocketAddr,
+    source_port: u16,
+    client: OnceLock<SocketAddr>,
+    auth_user: Option<String>,
+    buffer: tokio::sync::Mutex<Vec<u8>>,
+}
+
 pub(super) async fn serve_association<F>(
     mut control: TcpStream,
     request: ConnectRequest,
-    exchange: impl Fn(SocketAddr, ConnectRequest, Vec<u8>) -> F,
+    handler: impl FnOnce(InboundAssociation) -> F,
 ) -> io::Result<()>
 where
-    F: Future<Output = io::Result<Option<Vec<u8>>>> + Send + 'static,
+    F: Future<Output = io::Result<()>>,
 {
-    let peer = control.peer_addr()?;
-    let mut local = control.local_addr()?;
+    let peer = canonical(control.peer_addr()?);
+    let mut local = canonical(control.local_addr()?);
     local.set_port(0);
     let socket = UdpSocket::bind(local).await?;
     reply(&mut control, Ok(socket.local_addr()?)).await?;
@@ -41,40 +51,109 @@ where
         Destination::Ip(address) => address.port(),
         Destination::Domain(_, port) => port,
     };
-    let mut client = None;
-    let mut packet = vec![0; MAX_DATAGRAM];
+    let association = InboundAssociation {
+        socket,
+        peer,
+        source_port,
+        client: OnceLock::new(),
+        auth_user: request.auth_user,
+        buffer: tokio::sync::Mutex::new(vec![0; MAX_DATAGRAM]),
+    };
+    tokio::select! {
+        biased;
+        _ = control.read_u8() => Ok(()),
+        result = handler(association) => result,
+    }
+}
+
+fn canonical(address: SocketAddr) -> SocketAddr {
+    if let SocketAddr::V6(address) = address
+        && let Some(ip) = address.ip().to_ipv4_mapped()
+    {
+        return (ip, address.port()).into();
+    }
+    address
+}
+
+impl DatagramSession for InboundAssociation {
+    fn auth_user(&self) -> Option<&str> {
+        self.auth_user.as_deref()
+    }
+
+    async fn recv(&self) -> io::Result<Datagram> {
+        let mut buffer = self.buffer.lock().await;
+        loop {
+            let (len, source) = self.socket.recv_from(&mut buffer).await?;
+            if source.ip() != self.peer.ip()
+                || (self.source_port != 0 && self.source_port != source.port())
+                || self.client.get().is_some_and(|client| *client != source)
+            {
+                continue;
+            }
+            let Some((destination, payload)) = decode(&buffer[..len]) else {
+                continue;
+            };
+            self.client.get_or_init(|| source);
+            return Ok(Datagram {
+                source,
+                destination,
+                payload: payload.to_vec(),
+            });
+        }
+    }
+
+    async fn send(
+        &self,
+        client: SocketAddr,
+        source: &Destination,
+        payload: &[u8],
+    ) -> io::Result<()> {
+        if self.client.get() != Some(&client) {
+            return Err(invalid(
+                "SOCKS5 UDP reply does not match the association client",
+            ));
+        }
+        if payload.len() > MAX_DATAGRAM {
+            return Ok(());
+        }
+        let mut reply = Vec::with_capacity(payload.len() + 22);
+        reply.extend([0, 0, 0]);
+        encode_address(&mut reply, source)?;
+        if reply.len() + payload.len() > MAX_DATAGRAM {
+            return Ok(());
+        }
+        reply.extend_from_slice(payload);
+        self.socket.send_to(&reply, client).await?;
+        Ok(())
+    }
+}
+
+// Preserve the one-request/one-reply API for embedders that use it directly.
+pub(super) async fn serve_exchanges<F>(
+    association: InboundAssociation,
+    exchange: impl Fn(SocketAddr, ConnectRequest, Vec<u8>) -> F,
+) -> io::Result<()>
+where
+    F: Future<Output = io::Result<Option<Vec<u8>>>> + Send + 'static,
+{
     let mut queries = JoinSet::new();
     loop {
         tokio::select! {
-            _ = control.read_u8() => return Ok(()),
-            result = socket.recv_from(&mut packet), if queries.len() < RECEIVE_BUDGET => {
-                let (len, source) = result?;
-                if source.ip() != peer.ip()
-                    || (source_port != 0 && source_port != source.port())
-                    || client.is_some_and(|client| client != source)
-                {
-                    continue;
-                }
-                let Some((destination, payload)) = decode(&packet[..len]) else { continue };
-                client = Some(source);
+            packet = association.recv(), if queries.len() < RECEIVE_BUDGET => {
+                let Datagram { source, destination, payload } = packet?;
                 let query = exchange(
                     source,
                     ConnectRequest {
                         destination: destination.clone(),
-                        auth_user: request.auth_user.clone(),
+                        auth_user: association.auth_user.clone(),
                     },
-                    payload.to_vec(),
+                    payload,
                 );
                 queries.spawn(async move { (source, destination, query.await) });
             }
             result = queries.join_next(), if !queries.is_empty() => {
-                if let Some(Ok((source, destination, Ok(Some(payload))))) = result {
-                    let mut reply = vec![0, 0, 0];
-                    encode_address(&mut reply, &destination)?;
-                    if reply.len() + payload.len() <= MAX_DATAGRAM {
-                        reply.extend(payload);
-                        socket.send_to(&reply, source).await?;
-                    }
+                if let Some(Ok((source, destination, Ok(Some(reply))))) = result {
+                    association.send(source, &destination, &reply).await?;
                 }
             }
         }

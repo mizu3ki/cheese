@@ -52,14 +52,7 @@ struct Socket {
 
 impl Socket {
     fn accepts(&self, source: &Destination) -> bool {
-        match (&self.target, source) {
-            (Destination::Ip(target), Destination::Ip(source)) => target == source,
-            (Destination::Domain(target, port), Destination::Domain(source, source_port)) => {
-                port == source_port && target.eq_ignore_ascii_case(source)
-            }
-            (Destination::Domain(_, port), Destination::Ip(source)) => *port == source.port(),
-            _ => false,
-        }
+        crate::udp::matches_source(&self.target, source)
     }
 }
 

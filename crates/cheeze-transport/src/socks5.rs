@@ -18,6 +18,7 @@ use tokio::{
 
 use crate::{
     auth::{Credentials, authenticate},
+    inbound::Handler,
     tcp::{self, ConnectError, ConnectRequest, Destination, Session, TcpStream},
 };
 
@@ -56,7 +57,13 @@ pub async fn serve_with_auth<F>(
 where
     F: Future<Output = Result<Session, ConnectError>>,
 {
-    serve_session(client, users, connect, false, |_, _, _| async { Ok(None) }).await
+    serve_session(
+        client,
+        users,
+        connect,
+        None::<fn(udp::InboundAssociation) -> std::future::Ready<io::Result<()>>>,
+    )
+    .await
 }
 
 /// Serves TCP CONNECT and UDP ASSOCIATE using the supplied handlers.
@@ -70,23 +77,44 @@ where
     F: Future<Output = Result<Session, ConnectError>>,
     U: Future<Output = io::Result<Option<Vec<u8>>>> + Send + 'static,
 {
-    serve_session(client, users, connect, true, exchange).await
+    serve_session(
+        client,
+        users,
+        connect,
+        Some(|association| udp::serve_exchanges(association, exchange)),
+    )
+    .await
+}
+
+/// Serves TCP tunnels and bidirectional UDP associations through a common routing handler.
+pub async fn serve_with_handler(
+    client: TcpStream,
+    users: &[Credentials],
+    handler: &impl Handler,
+) -> io::Result<()> {
+    let peer = client.peer_addr()?;
+    serve_session(
+        client,
+        users,
+        |request| handler.connect_tcp(peer, request),
+        Some(|association| handler.relay_udp(association)),
+    )
+    .await
 }
 
 async fn serve_session<F, U>(
     mut client: TcpStream,
     users: &[Credentials],
     connect: impl FnOnce(ConnectRequest) -> F,
-    allow_udp: bool,
-    exchange: impl Fn(SocketAddr, ConnectRequest, Vec<u8>) -> U,
+    udp_handler: Option<impl FnOnce(udp::InboundAssociation) -> U>,
 ) -> io::Result<()>
 where
     F: Future<Output = Result<Session, ConnectError>>,
-    U: Future<Output = io::Result<Option<Vec<u8>>>> + Send + 'static,
+    U: Future<Output = io::Result<()>>,
 {
     let (command, request) = timeout(Duration::from_secs(10), async {
         let auth_user = negotiate_inbound(&mut client, users).await?;
-        let (command, destination) = read_request(&mut client, allow_udp).await?;
+        let (command, destination) = read_request(&mut client, udp_handler.is_some()).await?;
         Ok::<_, io::Error>((
             command,
             ConnectRequest {
@@ -97,7 +125,8 @@ where
     })
     .await??;
     if command == 3 {
-        return udp::serve_association(client, request, exchange).await;
+        let handler = udp_handler.ok_or_else(|| invalid("UDP ASSOCIATE is unavailable"))?;
+        return udp::serve_association(client, request, handler).await;
     }
     let mut upstream = match connect(request).await {
         Ok(stream) => stream,

@@ -230,14 +230,7 @@ impl Datagram for ProxyDatagram {
     async fn recv(&self, message: &mut [u8]) -> io::Result<usize> {
         loop {
             let (len, source) = self.association.recv_from(message).await?;
-            let matches = match (&self.target, &source) {
-                (Destination::Domain(_, port), Destination::Ip(source)) => *port == source.port(),
-                (Destination::Domain(host, port), Destination::Domain(source, source_port)) => {
-                    host.eq_ignore_ascii_case(source) && port == source_port
-                }
-                _ => self.target == source,
-            };
-            if matches {
+            if udp::matches_source(&self.target, &source) {
                 return Ok(len);
             }
         }
