@@ -10,10 +10,11 @@ workspace = true
 logging = ["dep:tracing-subscriber"]
 
 [dependencies]
+cheeze-dns = { path = "../cheeze-dns" }
 cheeze-rules = { path = "../cheeze-rules" }
 cheeze-tls = { path = "../cheeze-tls" }
 cheeze-transport = { path = "../cheeze-transport" }
 serde_json = { version = "1", features = ["preserve_order"] }
-tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"], optional = true }

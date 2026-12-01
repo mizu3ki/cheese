@@ -190,6 +190,7 @@ dependencies = [
 name = "cheeze-engine"
 version = "0.1.0"
 dependencies = [
+ "cheeze-dns",
  "cheeze-rules",
  "cheeze-tls",
  "cheeze-transport",

@@ -1,5 +1,6 @@
 //! TCP proxy service driven by the Route rule program.
 
+mod dns;
 mod fetch;
 mod inbound;
 mod outbound;
@@ -7,7 +8,7 @@ mod router;
 
 use std::{future::Future, io, net::SocketAddr, sync::Arc};
 
-use cheeze_rules::{RuleKind, RuleProgram};
+use cheeze_rules::{Network, RuleKind, RuleProgram};
 use cheeze_transport::tcp::{ConnectError, ConnectRequest, Dialer, Session, SystemDialer};
 pub use fetch::FetchClient;
 use tokio::{sync::watch, task::JoinSet};
@@ -38,7 +39,7 @@ impl<D: Dialer + 'static> Service<D> {
     /// Binds a service that uses the supplied dialer for initial outbound sockets.
     pub async fn bind_with_dialer(config: &Config, dialer: D) -> io::Result<Self> {
         let options = config.service_config().map_err(invalid)?;
-        let outbounds = Outbounds::new(options.outbounds)?;
+        let outbounds = Outbounds::new(options.outbounds, Some(config))?;
         let rules = RuleProgram::from_config(config, RuleKind::Route).map_err(invalid)?;
         let mut inbounds = Vec::with_capacity(options.inbounds.len());
         for inbound in options.inbounds {
@@ -47,7 +48,10 @@ impl<D: Dialer + 'static> Service<D> {
         Ok(Self {
             inbounds,
             state: Arc::new(State {
-                router: Router { rules, outbounds },
+                router: Router {
+                    rules,
+                    outbounds: Arc::new(outbounds),
+                },
                 dialer,
             }),
         })
@@ -90,23 +94,34 @@ impl<D: Dialer> State<D> {
         peer: SocketAddr,
         request: ConnectRequest,
     ) -> Result<Session, ConnectError> {
-        let (outbound, target) = self
+        let selection = self
             .router
             .select(
-                inbound_tag,
-                peer,
+                Some((inbound_tag, peer)),
                 &request.destination,
                 request.auth_user.as_deref(),
+                Network::Tcp,
+                None,
             )
+            .await
             .map_err(|error| match error {
                 RouteError::Rejected => ConnectError::Rejected,
                 RouteError::Unavailable => ConnectError::Unavailable,
+                RouteError::Resolve(error) => ConnectError::Dial(error),
             })?;
-        self.router
-            .outbounds
-            .connect_tcp(&self.dialer, outbound, &target)
-            .await
-            .map_err(ConnectError::Dial)
+        let mut error = io::Error::new(io::ErrorKind::NotFound, "no route target");
+        for target in &selection.targets {
+            match self
+                .router
+                .outbounds
+                .connect_tcp(&self.dialer, selection.outbound, target)
+                .await
+            {
+                Ok(session) => return Ok(session),
+                Err(failed) => error = failed,
+            }
+        }
+        Err(ConnectError::Dial(error))
     }
 }
 

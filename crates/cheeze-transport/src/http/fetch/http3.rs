@@ -9,7 +9,6 @@ use hyper::http::uri::Authority;
 use quinn::{ClientConfig, Connection, Endpoint, crypto::rustls::QuicClientConfig};
 use tokio::{
     io::AsyncWrite,
-    net::lookup_host,
     sync::{Mutex, OnceCell},
     task::{JoinHandle, JoinSet},
     time::timeout,
@@ -108,7 +107,7 @@ impl Client {
             }
         }
 
-        let path = dialer.open_udp().await?;
+        let path = dialer.open_udp(&target).await?;
         let config = self
             .config
             .get_or_try_init(async || {
@@ -119,8 +118,8 @@ impl Client {
             })
             .await?;
         let (endpoint, connection) = match path {
-            udp::Outbound::Direct => connect(config, target, server_name).await?,
-            udp::Outbound::Socks5(association) => {
+            udp::Outbound::Direct(addresses) => connect(config, addresses, server_name).await?,
+            udp::Outbound::Socks5(association, target) => {
                 let (endpoint, remote) = socks::endpoint(association, target)?;
                 connect_endpoint(config.clone(), endpoint, remote, server_name).await?
             }
@@ -149,13 +148,9 @@ impl Client {
 
 async fn connect(
     config: &ClientConfig,
-    target: Destination,
+    addresses: Vec<SocketAddr>,
     server_name: &str,
 ) -> io::Result<(Endpoint, Connection)> {
-    let addresses = match target {
-        Destination::Ip(address) => vec![address],
-        Destination::Domain(host, port) => lookup_host((host.as_str(), port)).await?.collect(),
-    };
     let mut attempts = JoinSet::new();
     // Try both address families so a missing UDP path on one does not block the other.
     for remote in addresses {

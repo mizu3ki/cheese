@@ -6,6 +6,7 @@ use std::{
     path::PathBuf,
 };
 
+pub use cheeze_dns::Strategy as DomainStrategy;
 use cheeze_transport::{auth::Credentials, tcp::Destination};
 use serde_json::{Map, Value};
 
@@ -49,6 +50,23 @@ pub struct OutboundConfig {
     /// The configured tag of the upstream outbound.
     pub detour: Option<String>,
     pub tls: Option<OutboundTlsConfig>,
+    pub domain_resolver: Option<DomainResolverConfig>,
+}
+
+#[derive(Debug)]
+pub struct DomainResolverConfig {
+    pub server: String,
+    pub strategy: Option<DomainStrategy>,
+}
+
+pub(crate) fn parse_domain_strategy(value: &str) -> Option<DomainStrategy> {
+    match value {
+        "prefer_ipv4" => Some(DomainStrategy::PreferIpv4),
+        "prefer_ipv6" => Some(DomainStrategy::PreferIpv6),
+        "ipv4_only" => Some(DomainStrategy::Ipv4Only),
+        "ipv6_only" => Some(DomainStrategy::Ipv6Only),
+        _ => None,
+    }
 }
 
 #[derive(Debug)]
@@ -194,19 +212,59 @@ impl OutboundConfig {
             .filter(|tag| !tag.is_empty())
             .map(str::to_owned);
         let tls = outbound_tls(fields, &path)?;
+        let domain_resolver = decode_domain_resolver(fields, &path)?;
         Ok(Self {
             tag,
             kind,
             detour,
             tls,
+            domain_resolver,
         })
     }
+}
+
+fn decode_domain_resolver(
+    fields: &Map<String, Value>,
+    path: &str,
+) -> DecodeResult<Option<DomainResolverConfig>> {
+    let Some(value) = section_field(fields, "domain_resolver").filter(|value| !value.is_null())
+    else {
+        return Ok(None);
+    };
+    let path = format!("{path}.domain_resolver");
+    let (server, strategy) = match value {
+        Value::String(server) if server.is_empty() => return Ok(None),
+        Value::String(server) => (Some(server.as_str()), None),
+        _ => {
+            let fields = object(value, &path)?;
+            validate_fields(fields, &path, &["server", "strategy"])?;
+            let server =
+                string(fields, "server").map_err(|error| invalid(format!("{path}.{error}")))?;
+            let strategy =
+                string(fields, "strategy").map_err(|error| invalid(format!("{path}.{error}")))?;
+            let strategy = strategy
+                .filter(|value| !value.is_empty())
+                .map(|value| {
+                    parse_domain_strategy(value)
+                        .ok_or_else(|| invalid(format!("{path}.strategy: invalid DNS strategy")))
+                })
+                .transpose()?;
+            (server, strategy)
+        }
+    };
+    let server = server
+        .filter(|server| !server.is_empty())
+        .ok_or_else(|| invalid(format!("{path}.server: expected a DNS server tag")))?;
+    Ok(Some(DomainResolverConfig {
+        server: server.to_owned(),
+        strategy,
+    }))
 }
 
 fn outbound_kind(fields: &Map<String, Value>, path: &str) -> DecodeResult<OutboundKind> {
     match string(fields, "type")? {
         Some("direct") => {
-            validate_fields(fields, path, &["type", "tag", "detour"])?;
+            validate_fields(fields, path, &["type", "tag", "detour", "domain_resolver"])?;
             Ok(OutboundKind::Direct)
         }
         Some("socks") => {

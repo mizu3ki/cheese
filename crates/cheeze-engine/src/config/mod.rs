@@ -16,10 +16,11 @@ pub use log::{LogConfig, LogConfigError, LogLevel, LogOutput};
 pub use merge::MergeError;
 use serde_json::{Map, Value};
 pub use service::{
-    InboundConfig, InboundKind, InboundTlsConfig, OutboundConfig, OutboundKind, OutboundTlsConfig,
-    ServiceConfig, ServiceConfigError, Socks5Network,
+    DomainResolverConfig, DomainStrategy, InboundConfig, InboundKind, InboundTlsConfig,
+    OutboundConfig, OutboundKind, OutboundTlsConfig, ServiceConfig, ServiceConfigError,
+    Socks5Network,
 };
-pub(crate) use service::{decode_outbounds, route_final};
+pub(crate) use service::{decode_outbounds, parse_domain_strategy, route_final};
 
 /// A configuration object and its original text, including comments.
 #[derive(Debug)]

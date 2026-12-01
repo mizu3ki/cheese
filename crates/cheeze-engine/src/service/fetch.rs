@@ -30,8 +30,10 @@ impl Dialer for OutboundDialer {
 }
 
 impl udp::Dialer for OutboundDialer {
-    async fn open_udp(&self) -> io::Result<udp::Outbound> {
-        self.outbounds.open_udp(&SystemDialer, self.outbound).await
+    async fn open_udp(&self, target: &Destination) -> io::Result<udp::Outbound> {
+        self.outbounds
+            .open_udp(&SystemDialer, self.outbound, target)
+            .await
     }
 }
 
@@ -39,7 +41,7 @@ impl FetchClient {
     /// Uses an explicit tag, or the default outbound selected by the configuration.
     pub fn new(config: &Config, outbound: Option<&str>) -> io::Result<Self> {
         let document = config.document();
-        let outbounds = Outbounds::new(decode_outbounds(document).map_err(invalid)?)?;
+        let outbounds = Outbounds::new(decode_outbounds(document).map_err(invalid)?, Some(config))?;
         let tag = outbound
             .filter(|tag| !tag.is_empty())
             .or(route_final(document).map_err(invalid)?);
