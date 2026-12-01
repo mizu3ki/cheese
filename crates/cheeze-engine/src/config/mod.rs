@@ -3,11 +3,13 @@
 //! This entry point parses the document syntax. Field decoding and engine
 //! validation are separate steps that can build on this representation.
 
+mod log;
 mod merge;
 mod syntax;
 
 use std::{error::Error, fmt, path::Path};
 
+pub use log::{LogConfig, LogConfigError, LogLevel, LogOutput};
 pub use merge::MergeError;
 use serde_json::{Map, Value};
 
@@ -50,6 +52,20 @@ impl Config {
     pub fn document(&self) -> &Map<String, Value> {
         &self.document
     }
+
+    /// Decodes the log section when a host is ready to configure logging.
+    pub fn log_config(&self) -> Result<LogConfig, LogConfigError> {
+        LogConfig::decode(section_field(&self.document, "log"))
+    }
+}
+
+// Top-level and section structs are decoded by Go's case-insensitive field lookup.
+pub(crate) fn section_field<'a>(fields: &'a Map<String, Value>, name: &str) -> Option<&'a Value> {
+    fields
+        .iter()
+        .rev()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value)
 }
 
 #[derive(Debug)]

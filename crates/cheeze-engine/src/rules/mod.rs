@@ -123,6 +123,7 @@ impl RuleProgram {
         }
         let legacy_dns = kind == RuleKind::Dns && dns_response::legacy_mode(&rules)?;
         let has_race = kind == RuleKind::Dns && rules.iter().any(|rule| rule.action.is_race());
+        tracing::debug!(section, rules = rules.len(), "compiled rule program");
         Ok(Self {
             rules,
             final_tag: options.final_tag.map(str::to_owned),
@@ -210,6 +211,12 @@ impl<'a> RuleCursor<'a> {
                         action: &rule.action,
                     });
                 }
+                tracing::trace!(
+                    section = self.program.kind.section(),
+                    index,
+                    action = ?rule.action.kind(),
+                    "matched rule"
+                );
                 self.done = rule.action.kind().is_terminal();
                 return Some(Step::Match {
                     index,

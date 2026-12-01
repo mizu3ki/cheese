@@ -1,5 +1,7 @@
 use serde_json::{Map, Value};
 
+use crate::config::section_field;
+
 use super::{CompileError, Config, RuleKind};
 
 /// The fields shared by the Route and DNS sections that feed the rule compiler.
@@ -150,15 +152,6 @@ fn optional_string<'a>(value: Option<&'a Value>, name: &str) -> Result<Option<&'
         Some(Value::String(value)) => Ok(Some(value)),
         _ => Err(format!("{name}: expected a string")),
     }
-}
-
-// Top-level and section structs are decoded by Go's case-insensitive field lookup.
-pub(super) fn section_field<'a>(fields: &'a Map<String, Value>, name: &str) -> Option<&'a Value> {
-    fields
-        .iter()
-        .rev()
-        .find(|(key, _)| key.eq_ignore_ascii_case(name))
-        .map(|(_, value)| value)
 }
 
 pub(super) fn optional_rules(value: Option<&Value>) -> Result<&[Value], String> {

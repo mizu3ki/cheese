@@ -2,7 +2,9 @@ use std::{borrow::Cow, collections::HashMap, sync::Arc};
 
 use serde_json::{Map, Value};
 
-use super::options::{list, optional_rules, section_field};
+use crate::config::section_field;
+
+use super::options::{list, optional_rules};
 use super::srs::AdGuard;
 use super::{CompileError, Config, Matcher, object, string};
 

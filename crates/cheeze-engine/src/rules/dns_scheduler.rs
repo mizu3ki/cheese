@@ -318,7 +318,14 @@ impl<'program, 'response> DnsCursor<'program, 'response> {
     ) -> DnsStep<'program> {
         self.finished = true;
         let keep = match decision {
-            DnsDecision::Rule { reuse, .. } => reuse,
+            DnsDecision::Rule {
+                index,
+                action,
+                reuse,
+            } => {
+                tracing::trace!(section = "dns", index, action = ?action.kind(), "matched rule");
+                reuse
+            }
             _ => None,
         };
         let cancel = (0..self.queries.len())
