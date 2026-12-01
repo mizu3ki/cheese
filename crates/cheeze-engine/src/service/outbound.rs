@@ -7,6 +7,7 @@ use std::{
     time::Duration,
 };
 
+use cheeze_dns::ExchangeOptions;
 use cheeze_rules::MatchContext;
 use cheeze_tls::{Client, TimeProvider};
 use cheeze_transport::{
@@ -164,7 +165,7 @@ impl Outbounds {
         config: Option<&Config>,
         clock: Option<Arc<dyn TimeProvider>>,
     ) -> io::Result<Self> {
-        let dns = config.map(DnsRuntime::new).transpose()?.flatten();
+        let dns = config.map(DnsRuntime::new).transpose()?;
         if configs.is_empty() {
             configs.push(OutboundConfig {
                 tag: "direct".into(),
@@ -393,6 +394,7 @@ impl Outbounds {
             resolver.map(|entry| entry.server.as_str()),
             resolver.and_then(|entry| entry.strategy),
             context,
+            resolver.map_or_else(ExchangeOptions::default, |entry| entry.exchange),
         )
         .await
     }
@@ -403,9 +405,12 @@ impl Outbounds {
         tag: Option<&str>,
         strategy: Option<DomainStrategy>,
         context: &MatchContext<'_>,
+        options: ExchangeOptions,
     ) -> io::Result<Vec<IpAddr>> {
         if let Some(dns) = &self.1 {
-            return dns.lookup(self, host, tag, strategy, context).await;
+            return dns
+                .lookup(self, host, tag, strategy, context, options)
+                .await;
         }
         if tag.is_some() {
             return Err(invalid(

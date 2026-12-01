@@ -21,7 +21,8 @@ pub use service::{
     Socks5Network,
 };
 pub(crate) use service::{
-    NtpConfig, decode_outbounds, domain_resolver, parse_domain_strategy, route_final,
+    NtpConfig, decode_outbounds, dns_exchange_options, domain_resolver, parse_domain_strategy,
+    route_final,
 };
 
 /// A configuration object and its original text, including comments.

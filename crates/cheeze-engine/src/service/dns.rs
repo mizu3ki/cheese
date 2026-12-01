@@ -1,10 +1,11 @@
+mod cache_config;
 pub(super) mod ingress;
 mod mapping;
 mod server;
 
 use std::{io, net::IpAddr};
 
-use cheeze_dns::{Message, Resolver, Strategy};
+use cheeze_dns::{ExchangeOptions, Message, Resolver, ResponseCache, Strategy};
 use serde_json::{Map, Value};
 
 use super::{invalid, outbound::Outbounds};
@@ -25,10 +26,11 @@ pub(super) struct DnsRuntime {
     default_resolver: Option<DomainResolverConfig>,
     fake_ip: Option<Arc<FakeIp>>,
     reverse: Option<Reverse>,
+    cache: Option<ResponseCache>,
 }
 
 impl DnsRuntime {
-    pub fn new(config: &crate::config::Config) -> io::Result<Option<Self>> {
+    pub fn new(config: &crate::config::Config) -> io::Result<Self> {
         let default_resolver = section_field(config.document(), "route")
             .and_then(Value::as_object)
             .map(|route| domain_resolver(route, "default_domain_resolver", "route"))
@@ -61,14 +63,6 @@ impl DnsRuntime {
             .and_then(Value::as_str)
             .filter(|tag| !tag.is_empty())
             .map(str::to_owned);
-        if servers.is_empty()
-            && rules.rule_count() == 0
-            && final_server.is_none()
-            && default_resolver.is_none()
-            && reverse.is_none()
-        {
-            return Ok(None);
-        }
         let strategy = match section_field(section, "strategy") {
             None | Some(Value::Null) => Strategy::default(),
             Some(Value::String(value)) if value.is_empty() => Strategy::default(),
@@ -85,6 +79,7 @@ impl DnsRuntime {
             default_resolver,
             fake_ip,
             reverse,
+            cache: cache_config::decode(config, section)?,
         };
         if let Some(resolver) = &runtime.default_resolver {
             runtime.validate_tag(&resolver.server)?;
@@ -95,7 +90,7 @@ impl DnsRuntime {
         if let Some(tag) = &runtime.final_server {
             runtime.validate_tag(tag)?;
         }
-        Ok(Some(runtime))
+        Ok(runtime)
     }
 
     fn server(&self, outbounds: &Outbounds, tag: Option<&str>) -> io::Result<Resolver> {
@@ -106,9 +101,17 @@ impl DnsRuntime {
         };
         let Some((selected_tag, transport)) = selected else {
             return match tag {
-                None | Some("local") if self.servers.is_empty() => Ok(local_resolver()),
+                None | Some("local") if self.servers.is_empty() => Ok(self.cached(
+                    local_resolver(),
+                    "local",
+                    DNS_PATH.try_with(Vec::is_empty).unwrap_or(true),
+                )),
                 Some(tag) => Err(invalid(format!("DNS server not found: {tag:?}"))),
-                None => Ok(local_resolver()),
+                None => Ok(self.cached(
+                    local_resolver(),
+                    "local",
+                    DNS_PATH.try_with(Vec::is_empty).unwrap_or(true),
+                )),
             };
         };
         let mut path = DNS_PATH.try_with(Clone::clone).unwrap_or_default();
@@ -120,9 +123,11 @@ impl DnsRuntime {
             )));
         }
         path.push(selected_tag.clone());
+        let cacheable = !matches!(transport, Server::FakeIp(_));
         let transport = transport.clone();
+        let coalesce = path.len() == 1;
         let outbounds = outbounds.clone();
-        Ok(Resolver::with_exchange(move |query| {
+        let resolver = Resolver::with_exchange(move |query| {
             let outbounds = outbounds.clone();
             let transport = transport.clone();
             let path = path.clone();
@@ -130,7 +135,19 @@ impl DnsRuntime {
                 path,
                 async move { transport.exchange(&outbounds, &query).await },
             ))
-        }))
+        });
+        Ok(if cacheable {
+            self.cached(resolver, selected_tag, coalesce)
+        } else {
+            resolver
+        })
+    }
+
+    fn cached(&self, resolver: Resolver, tag: &str, coalesce: bool) -> Resolver {
+        match &self.cache {
+            Some(cache) => resolver.with_cache(cache.clone(), tag, coalesce),
+            None => resolver,
+        }
     }
 
     fn is_fake_ip(&self, tag: Option<&str>) -> bool {
@@ -195,6 +212,7 @@ impl DnsRuntime {
                     Some(&resolver.server),
                     resolver.strategy,
                     context,
+                    resolver.exchange,
                 )
                 .await;
         }
@@ -204,7 +222,15 @@ impl DnsRuntime {
                 .lookup_host(host, self.strategy)
                 .await;
         }
-        self.lookup(outbounds, host, None, None, context).await
+        self.lookup(
+            outbounds,
+            host,
+            None,
+            None,
+            context,
+            ExchangeOptions::default(),
+        )
+        .await
     }
 
     pub async fn lookup(
@@ -214,6 +240,7 @@ impl DnsRuntime {
         tag: Option<&str>,
         strategy: Option<Strategy>,
         context: &cheeze_rules::MatchContext<'_>,
+        options: ExchangeOptions,
     ) -> io::Result<Vec<IpAddr>> {
         let strategy = strategy.unwrap_or(self.strategy);
         if tag.is_some() {
@@ -221,6 +248,7 @@ impl DnsRuntime {
                 return Err(invalid("a dial resolver cannot use FakeIP"));
             }
             self.server(outbounds, tag)?
+                .with_options(options)
                 .lookup_host(host, strategy)
                 .await
         } else {
@@ -229,7 +257,10 @@ impl DnsRuntime {
                     host,
                     strategy,
                     context,
-                    |tag| self.server(outbounds, tag),
+                    |tag| {
+                        self.server(outbounds, tag)
+                            .map(|resolver| resolver.with_options(options))
+                    },
                     |action| {
                         !matches!(
                             action.kind(),

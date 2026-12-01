@@ -1,8 +1,10 @@
 //! DNS exchanges and hostname resolution through a configured upstream.
 
+mod cache;
 mod policy;
 mod wire;
 
+pub use cache::ResponseCache;
 pub use policy::{Policy, parse_strategy};
 
 use std::{
@@ -40,10 +42,25 @@ pub enum Strategy {
     Ipv6Only,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ExchangeOptions {
+    pub disable_cache: bool,
+    pub rewrite_ttl: Option<u32>,
+}
+
 /// A DNS upstream. Its transport may use the system sockets or a caller's dialer.
 #[derive(Clone)]
 pub struct Resolver {
     exchange: Arc<dyn Fn(Message) -> ExchangeFuture<'static> + Send + Sync>,
+    cache: Option<CachedUpstream>,
+    options: ExchangeOptions,
+}
+
+#[derive(Clone)]
+struct CachedUpstream {
+    cache: ResponseCache,
+    tag: Arc<str>,
+    coalesce: bool,
 }
 
 impl Resolver {
@@ -58,17 +75,68 @@ impl Resolver {
     ) -> Self {
         Self {
             exchange: Arc::new(exchange),
+            cache: None,
+            options: ExchangeOptions::default(),
         }
+    }
+
+    pub fn with_cache(mut self, cache: ResponseCache, tag: &str, coalesce: bool) -> Self {
+        self.cache = Some(CachedUpstream {
+            cache,
+            tag: tag.into(),
+            coalesce,
+        });
+        self
+    }
+
+    pub fn with_options(mut self, options: ExchangeOptions) -> Self {
+        self.options = options;
+        self
     }
 
     /// Exchanges one DNS message with the upstream and returns its complete response.
     pub async fn exchange(&self, query: &Message) -> io::Result<Message> {
+        self.exchange_with_options(query, ExchangeOptions::default())
+            .await
+    }
+
+    async fn exchange_with_options(
+        &self,
+        query: &Message,
+        options: ExchangeOptions,
+    ) -> io::Result<Message> {
         if !is_query(query) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "expected one DNS question",
             ));
         }
+        let options = ExchangeOptions {
+            disable_cache: options.disable_cache || self.options.disable_cache,
+            rewrite_ttl: options.rewrite_ttl.or(self.options.rewrite_ttl),
+        };
+        if let Some(upstream) = &self.cache
+            && !options.disable_cache
+        {
+            return upstream
+                .cache
+                .exchange(
+                    &upstream.tag,
+                    query,
+                    options,
+                    upstream.coalesce,
+                    self.exchange_uncached(query),
+                )
+                .await;
+        }
+        let mut response = self.exchange_uncached(query).await?;
+        if let Some(ttl) = options.rewrite_ttl {
+            cache::rewrite_ttl(&mut response, ttl);
+        }
+        Ok(response)
+    }
+
+    async fn exchange_uncached(&self, query: &Message) -> io::Result<Message> {
         let mut upstream_query = query.clone();
         upstream_query.metadata.id = Message::query().metadata.id;
         let id = upstream_query.metadata.id;

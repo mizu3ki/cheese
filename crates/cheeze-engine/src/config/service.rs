@@ -60,6 +60,7 @@ pub struct OutboundConfig {
 pub struct DomainResolverConfig {
     pub server: String,
     pub strategy: Option<DomainStrategy>,
+    pub exchange: cheeze_dns::ExchangeOptions,
 }
 
 pub(crate) fn parse_domain_strategy(value: &str) -> Option<DomainStrategy> {
@@ -242,12 +243,26 @@ pub(crate) fn domain_resolver(
         return Ok(None);
     };
     let path = format!("{path}.{key}");
-    let (server, strategy) = match value {
+    let (server, strategy, exchange) = match value {
         Value::String(server) if server.is_empty() => return Ok(None),
-        Value::String(server) => (Some(server.as_str()), None),
+        Value::String(server) => (
+            Some(server.as_str()),
+            None,
+            cheeze_dns::ExchangeOptions::default(),
+        ),
         _ => {
             let fields = object(value, &path)?;
-            validate_fields(fields, &path, &["server", "strategy"])?;
+            validate_fields(
+                fields,
+                &path,
+                &[
+                    "server",
+                    "strategy",
+                    "disable_cache",
+                    "disable_optimistic_cache",
+                    "rewrite_ttl",
+                ],
+            )?;
             let server =
                 string(fields, "server").map_err(|error| invalid(format!("{path}.{error}")))?;
             let strategy =
@@ -259,7 +274,7 @@ pub(crate) fn domain_resolver(
                         .ok_or_else(|| invalid(format!("{path}.strategy: invalid DNS strategy")))
                 })
                 .transpose()?;
-            (server, strategy)
+            (server, strategy, dns_exchange_options(fields, &path)?)
         }
     };
     let server = server
@@ -268,7 +283,37 @@ pub(crate) fn domain_resolver(
     Ok(Some(DomainResolverConfig {
         server: server.to_owned(),
         strategy,
+        exchange,
     }))
+}
+
+pub(crate) fn dns_exchange_options(
+    fields: &Map<String, Value>,
+    path: &str,
+) -> DecodeResult<cheeze_dns::ExchangeOptions> {
+    let disable_cache = match section_field(fields, "disable_cache") {
+        None | Some(Value::Null) => false,
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| invalid(format!("{path}.disable_cache: expected a boolean")))?,
+    };
+    let rewrite_ttl = match section_field(fields, "rewrite_ttl") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_u64()
+                .and_then(|ttl| u32::try_from(ttl).ok())
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "{path}.rewrite_ttl: expected a nonnegative integer"
+                    ))
+                })?,
+        ),
+    };
+    Ok(cheeze_dns::ExchangeOptions {
+        disable_cache,
+        rewrite_ttl,
+    })
 }
 
 fn outbound_kind(fields: &Map<String, Value>, path: &str) -> DecodeResult<OutboundKind> {

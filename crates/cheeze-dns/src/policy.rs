@@ -7,7 +7,7 @@ use cheeze_rules::{
 use hickory_proto::{op::ResponseCode, rr::RecordType};
 use tokio::task::JoinSet;
 
-use crate::{Message, Resolver, Strategy, lookup_host_with};
+use crate::{ExchangeOptions, Message, Resolver, Strategy, lookup_host_with};
 
 /// Drives the DNS rule program with real queries to caller-selected upstreams.
 pub struct Policy {
@@ -252,7 +252,7 @@ fn response(query: &Message, code: ResponseCode) -> Message {
 
 struct Exchange {
     server: Resolver,
-    ttl: Option<u32>,
+    options: ExchangeOptions,
     strategy: Option<Strategy>,
 }
 
@@ -268,7 +268,7 @@ fn prepare(
         .or(fallback);
     let mut exchange = Exchange {
         server: server(tag)?,
-        ttl: None,
+        options: ExchangeOptions::default(),
         strategy: None,
     };
     for option in options.iter().copied().chain(action) {
@@ -278,7 +278,7 @@ fn prepare(
             }
             match key.as_str() {
                 "rewrite_ttl" => {
-                    exchange.ttl = Some(
+                    exchange.options.rewrite_ttl = Some(
                         value
                             .as_u64()
                             .and_then(|n| u32::try_from(n).ok())
@@ -288,12 +288,12 @@ fn prepare(
                 "strategy" => {
                     exchange.strategy = parse_strategy(value.as_str().unwrap_or_default())
                 }
-                "tag"
-                | "server"
-                | "race"
-                | "speculative"
-                | "disable_cache"
-                | "disable_optimistic_cache" => {}
+                "disable_cache" => {
+                    exchange.options.disable_cache |= value
+                        .as_bool()
+                        .ok_or_else(|| invalid("invalid DNS disable_cache value"))?;
+                }
+                "tag" | "server" | "race" | "speculative" | "disable_optimistic_cache" => {}
                 _ => return Err(invalid(format!("unsupported DNS action option {key}"))),
             }
         }
@@ -319,18 +319,10 @@ async fn perform(query: &Message, exchange: Exchange) -> io::Result<Message> {
     ) {
         return Ok(response(query, ResponseCode::NoError));
     }
-    let mut answer = exchange.server.exchange(query).await?;
-    if let Some(ttl) = exchange.ttl {
-        for record in answer
-            .answers
-            .iter_mut()
-            .chain(&mut answer.authorities)
-            .chain(&mut answer.additionals)
-        {
-            record.ttl = ttl;
-        }
-    }
-    Ok(answer)
+    exchange
+        .server
+        .exchange_with_options(query, exchange.options)
+        .await
 }
 
 fn invalid(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {

@@ -5,7 +5,7 @@ use cheeze_transport::tcp::Destination;
 use serde_json::Value;
 
 use super::{invalid, outbound::Outbounds};
-use crate::config::parse_domain_strategy;
+use crate::config::{dns_exchange_options, parse_domain_strategy};
 
 pub(super) struct Router {
     pub rules: RuleProgram,
@@ -161,13 +161,23 @@ impl Router {
         if let Some(key) = fields.keys().find(|key| {
             !matches!(
                 key.as_str(),
-                "server" | "strategy" | "disable_cache" | "disable_optimistic_cache"
+                "server"
+                    | "strategy"
+                    | "disable_cache"
+                    | "disable_optimistic_cache"
+                    | "rewrite_ttl"
             )
         }) {
             return Err(invalid(format!("unsupported route resolve option {key}")));
         }
         self.outbounds
-            .resolve(host, server, strategy, context)
+            .resolve(
+                host,
+                server,
+                strategy,
+                context,
+                dns_exchange_options(fields, "route.resolve").map_err(invalid)?,
+            )
             .await
     }
 }

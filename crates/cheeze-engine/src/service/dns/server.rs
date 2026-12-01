@@ -132,6 +132,7 @@ impl Remote {
                     network: Some(if self.tcp { Network::Tcp } else { Network::Udp }),
                     ..Default::default()
                 },
+                bootstrap.exchange,
             )
             .await?;
         Ok(addresses

@@ -1,0 +1,235 @@
+use std::{
+    io,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
+use sha2::{Digest, Sha256};
+use tokio::{sync::OnceCell, task::spawn_blocking};
+
+use super::{Answer, Expiration, Key, Message, unix_millis};
+
+const RESPONSES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("cheeze_dns_response_v1");
+const CLEANUP_INTERVAL_MS: u64 = 60_000;
+
+pub(super) struct Backend {
+    path: PathBuf,
+    namespace: [u8; 32],
+    database: OnceCell<Option<Arc<Store>>>,
+}
+
+struct Store {
+    database: Database,
+    next_cleanup: AtomicU64,
+}
+
+impl Backend {
+    pub fn new(path: PathBuf, namespace: &[u8]) -> Self {
+        Self {
+            path,
+            namespace: Sha256::digest(namespace).into(),
+            database: OnceCell::new(),
+        }
+    }
+
+    async fn store(&self) -> Option<&Arc<Store>> {
+        self.database
+            .get_or_init(async || {
+                let path = self.path.clone();
+                match spawn_blocking(move || Store::open(&path)).await.map_err(io::Error::other).and_then(|result| result) {
+                    Ok(store) => Some(Arc::new(store)),
+                    Err(error) => {
+                        tracing::warn!(path = %self.path.display(), %error, "DNS disk cache unavailable");
+                        None
+                    }
+                }
+            })
+            .await
+            .as_ref()
+    }
+
+    fn key(&self, key: &Key) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(self.namespace.len() + key.0.len());
+        bytes.extend_from_slice(&self.namespace);
+        bytes.extend_from_slice(&key.0);
+        bytes
+    }
+
+    pub async fn get(&self, key: &Key) -> Option<Arc<Answer>> {
+        let store = self.store().await?.clone();
+        let key = self.key(key);
+        match spawn_blocking(move || store.get(&key))
+            .await
+            .map_err(io::Error::other)
+            .and_then(|result| result)
+        {
+            Ok(answer) => answer.map(Arc::new),
+            Err(error) => {
+                tracing::warn!(path = %self.path.display(), %error, "DNS disk cache read failed");
+                None
+            }
+        }
+    }
+
+    pub async fn insert(&self, key: &Key, answer: Arc<Answer>) {
+        let Some(store) = self.store().await.cloned() else {
+            return;
+        };
+        let key = self.key(key);
+        let result = spawn_blocking(move || store.insert(&key, &answer))
+            .await
+            .map_err(io::Error::other)
+            .and_then(|result| result);
+        if let Err(error) = result {
+            tracing::warn!(path = %self.path.display(), %error, "DNS disk cache write failed");
+        }
+    }
+}
+
+impl Store {
+    fn open(path: &Path) -> io::Result<Self> {
+        let database = Database::create(path).map_err(io::Error::other)?;
+        let transaction = database.begin_write().map_err(io::Error::other)?;
+        transaction
+            .open_table(RESPONSES)
+            .map_err(io::Error::other)?;
+        transaction.commit().map_err(io::Error::other)?;
+        Ok(Self {
+            database,
+            next_cleanup: AtomicU64::new(0),
+        })
+    }
+
+    fn get(&self, key: &[u8]) -> io::Result<Option<Answer>> {
+        let transaction = self.database.begin_read().map_err(io::Error::other)?;
+        let table = transaction
+            .open_table(RESPONSES)
+            .map_err(io::Error::other)?;
+        let Some(value) = table.get(key).map_err(io::Error::other)? else {
+            return Ok(None);
+        };
+        let bytes = value.value();
+        let Some((expiration, message)) = bytes.split_first_chunk::<8>() else {
+            return Ok(None);
+        };
+        let expires_at = u64::from_be_bytes(*expiration);
+        let remaining = expires_at.saturating_sub(unix_millis());
+        if remaining == 0 {
+            return Ok(None);
+        }
+        let Some(deadline) = Instant::now().checked_add(Duration::from_millis(remaining)) else {
+            return Ok(None);
+        };
+        let response = Message::from_vec(message).map_err(io::Error::other)?;
+        Ok(Some(Answer {
+            response,
+            expiration: Some(Expiration {
+                deadline,
+                unix_millis: expires_at,
+            }),
+        }))
+    }
+
+    fn insert(&self, key: &[u8], answer: &Answer) -> io::Result<()> {
+        let Some(expiration) = &answer.expiration else {
+            return Ok(());
+        };
+        let now = unix_millis();
+        if expiration.unix_millis <= now {
+            return Ok(());
+        }
+        let mut value = expiration.unix_millis.to_be_bytes().to_vec();
+        value.extend(answer.response.to_vec().map_err(io::Error::other)?);
+        let transaction = self.database.begin_write().map_err(io::Error::other)?;
+        let cleanup = self.next_cleanup.load(Ordering::Relaxed) <= now;
+        {
+            let mut table = transaction
+                .open_table(RESPONSES)
+                .map_err(io::Error::other)?;
+            if cleanup {
+                table
+                    .retain(|_, entry| {
+                        entry
+                            .first_chunk::<8>()
+                            .is_some_and(|time| u64::from_be_bytes(*time) > now)
+                    })
+                    .map_err(io::Error::other)?;
+            }
+            table
+                .insert(key, value.as_slice())
+                .map_err(io::Error::other)?;
+        }
+        transaction.commit().map_err(io::Error::other)?;
+        if cleanup {
+            self.next_cleanup
+                .store(now.saturating_add(CLEANUP_INTERVAL_MS), Ordering::Relaxed);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{net::Ipv4Addr, time::SystemTime};
+
+    use hickory_proto::{
+        op::{OpCode, Query},
+        rr::{Name, RData, Record, RecordType},
+    };
+
+    use super::*;
+    use crate::ExchangeOptions;
+
+    #[test]
+    fn reopens_persisted_responses_and_ignores_expired_entries() {
+        let name = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("cheeze-dns-{}-{name}.redb", std::process::id()));
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let cleanup = Cleanup(path);
+        let question = Name::from_ascii("persist.example.").unwrap();
+        let mut reply = Message::response(44, OpCode::Query);
+        reply
+            .queries
+            .push(Query::query(question.clone(), RecordType::A));
+        reply.answers.push(Record::from_rdata(
+            question,
+            40,
+            RData::from(Ipv4Addr::LOCALHOST),
+        ));
+        let answer = Answer::from_upstream(reply, ExchangeOptions::default());
+        let store = Store::open(&cleanup.0).unwrap();
+        store.insert(b"live", &answer).unwrap();
+        let write = store.database.begin_write().unwrap();
+        {
+            let mut table = write.open_table(RESPONSES).unwrap();
+            let mut expired = unix_millis().saturating_sub(1).to_be_bytes().to_vec();
+            expired.extend(answer.response.to_vec().unwrap());
+            table
+                .insert(b"expired".as_slice(), expired.as_slice())
+                .unwrap();
+        }
+        write.commit().unwrap();
+        drop(store);
+
+        let reopened = Store::open(&cleanup.0).unwrap();
+        assert_eq!(
+            reopened.get(b"live").unwrap().unwrap().response.answers,
+            answer.response.answers
+        );
+        assert!(reopened.get(b"expired").unwrap().is_none());
+    }
+}
