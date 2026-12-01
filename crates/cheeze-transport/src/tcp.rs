@@ -1,0 +1,153 @@
+use std::{
+    future::Future,
+    io,
+    net::{Ipv4Addr, SocketAddr},
+    pin::Pin,
+    task::{Context, Poll},
+};
+
+use bytes::{Buf, Bytes, BytesMut};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+pub use tokio::net::{TcpListener, TcpStream};
+
+#[derive(Debug)]
+pub enum Destination {
+    Ip(SocketAddr),
+    Domain(String, u16),
+}
+
+/// Failure returned to an inbound protocol when it asks to connect to a target.
+#[derive(Debug)]
+pub enum ConnectError {
+    /// Routing policy rejected this connection.
+    Rejected,
+    /// The runtime could not select or use an outbound for the request.
+    Unavailable,
+    /// A socket dial or an upstream proxy handshake failed.
+    Dial(io::Error),
+}
+
+/// Opens the initial TCP session used by a direct connection or a proxy chain.
+pub trait Dialer: Send + Sync {
+    fn connect(
+        &self,
+        destination: &Destination,
+    ) -> impl Future<Output = io::Result<Session>> + Send;
+}
+
+/// Uses the system's TCP sockets and hostname resolver.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SystemDialer;
+
+impl Dialer for SystemDialer {
+    async fn connect(&self, destination: &Destination) -> io::Result<Session> {
+        connect(destination).await
+    }
+}
+
+/// A connected stream, including any bytes read ahead during a proxy handshake.
+pub struct Session {
+    socket: TcpStream,
+    read_ahead: Bytes,
+    bound_addr: SocketAddr,
+}
+
+impl Session {
+    /// Wraps a connected TCP socket supplied by a platform or custom dialer.
+    pub fn from_tcp_stream(socket: TcpStream) -> io::Result<Self> {
+        let bound_addr = socket.local_addr()?;
+        Ok(Self {
+            socket,
+            read_ahead: Bytes::new(),
+            bound_addr,
+        })
+    }
+
+    pub(crate) fn prepend_read_ahead(&mut self, prefix: Bytes) {
+        if prefix.is_empty() {
+            return;
+        }
+        if self.read_ahead.is_empty() {
+            self.read_ahead = prefix;
+        } else {
+            let mut combined = BytesMut::with_capacity(prefix.len() + self.read_ahead.len());
+            combined.extend_from_slice(&prefix);
+            combined.extend_from_slice(&self.read_ahead);
+            self.read_ahead = combined.freeze();
+        }
+    }
+
+    pub(crate) fn set_bound_addr(&mut self, address: Option<SocketAddr>) {
+        self.bound_addr = address.unwrap_or_else(|| SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)));
+    }
+
+    pub fn bound_addr(&self) -> SocketAddr {
+        self.bound_addr
+    }
+}
+
+impl AsyncRead for Session {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.read_ahead.is_empty() {
+            return Pin::new(&mut self.socket).poll_read(cx, buf);
+        }
+        let count = buf.remaining().min(self.read_ahead.len());
+        buf.put_slice(&self.read_ahead[..count]);
+        if count == self.read_ahead.len() {
+            self.read_ahead = Bytes::new();
+        } else {
+            self.read_ahead.advance(count);
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for Session {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.socket).poll_write(cx, data)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.socket).poll_flush(cx)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.socket.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.socket).poll_write_vectored(cx, data)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.socket).poll_shutdown(cx)
+    }
+}
+
+pub async fn connect(destination: &Destination) -> io::Result<Session> {
+    let socket = match destination {
+        Destination::Ip(address) => TcpStream::connect(address).await,
+        Destination::Domain(host, port) => TcpStream::connect((host.as_str(), *port)).await,
+    }?;
+    Session::from_tcp_stream(socket)
+}
+
+pub async fn relay(
+    client: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    upstream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+) -> io::Result<()> {
+    tokio::io::copy_bidirectional(client, upstream).await?;
+    Ok(())
+}

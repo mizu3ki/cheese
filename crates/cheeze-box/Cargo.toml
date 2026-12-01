@@ -4,8 +4,10 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-cheeze-engine = { path = "../cheeze-engine" }
+cheeze-engine = { path = "../cheeze-engine", features = ["logging"] }
 clap = { version = "4", features = ["derive"] }
+tokio = { version = "1", features = ["rt", "signal"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
 
 [lints]
 workspace = true

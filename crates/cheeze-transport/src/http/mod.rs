@@ -1,0 +1,136 @@
+//! HTTP/1 forwarding and CONNECT over a caller-supplied dial function.
+
+mod client;
+mod request;
+
+use std::{future::Future, io, pin::Pin, time::Duration};
+
+use http_body_util::{BodyExt, Empty, combinators::UnsyncBoxBody};
+use hyper::{
+    Method, Request, Response, StatusCode,
+    body::{Bytes, Incoming},
+    client::conn::http1,
+    header::{self, HeaderValue},
+    server,
+    service::service_fn,
+    upgrade,
+};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use tokio::sync::mpsc;
+
+use crate::tcp::{self, ConnectError, Destination, Session, TcpStream};
+pub use client::connect_over;
+use request::{prepare_forward, target};
+
+type Body = UnsyncBoxBody<Bytes, hyper::Error>;
+type Work = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
+
+/// Serves one HTTP/1 exchange or tunnel on the client connection.
+/// Upstream I/O stays owned by this future so cancellation closes both sides.
+pub async fn serve<F>(
+    client: TcpStream,
+    connect: impl Fn(Destination) -> F + Clone,
+) -> io::Result<()>
+where
+    F: Future<Output = Result<Session, ConnectError>>,
+{
+    let (jobs, mut work) = mpsc::channel::<Work>(1);
+    let service = service_fn(move |request| {
+        let connect = connect.clone();
+        let jobs = jobs.clone();
+        async move { Ok::<_, std::convert::Infallible>(handle(request, connect, jobs).await) }
+    });
+    let connection = server::conn::http1::Builder::new()
+        .keep_alive(false)
+        .timer(TokioTimer::new())
+        .header_read_timeout(Duration::from_secs(10))
+        .serve_connection(TokioIo::new(client), service)
+        .with_upgrades();
+    tokio::try_join!(
+        async { connection.await.map_err(io::Error::other) },
+        async {
+            match work.recv().await {
+                Some(task) => task.await,
+                None => Ok(()),
+            }
+        }
+    )?;
+    Ok(())
+}
+
+async fn handle<F>(
+    mut request: Request<Incoming>,
+    connect: impl FnOnce(Destination) -> F,
+    jobs: mpsc::Sender<Work>,
+) -> Response<Body>
+where
+    F: Future<Output = Result<Session, ConnectError>>,
+{
+    let tunnel = request.method() == Method::CONNECT;
+    let Some(target) = target(request.uri(), tunnel) else {
+        return empty(StatusCode::BAD_REQUEST);
+    };
+    if !tunnel && prepare_forward(&mut request).is_err() {
+        return empty(StatusCode::BAD_REQUEST);
+    }
+    let mut upstream = match connect(target).await {
+        Ok(stream) => stream,
+        Err(ConnectError::Rejected) => return empty(StatusCode::FORBIDDEN),
+        Err(ConnectError::Dial(error)) if error.kind() == io::ErrorKind::TimedOut => {
+            return empty(StatusCode::GATEWAY_TIMEOUT);
+        }
+        Err(ConnectError::Dial(_) | ConnectError::Unavailable) => {
+            return empty(StatusCode::BAD_GATEWAY);
+        }
+    };
+    if tunnel {
+        let upgrade = upgrade::on(&mut request);
+        let job: Work = Box::pin(async move {
+            let mut client = TokioIo::new(upgrade.await.map_err(io::Error::other)?);
+            tcp::relay(&mut client, &mut upstream).await
+        });
+        return match jobs.send(job).await {
+            Ok(()) => empty(StatusCode::OK),
+            Err(_) => empty(StatusCode::BAD_GATEWAY),
+        };
+    }
+    forward(request, upstream, jobs).await
+}
+
+async fn forward(
+    request: Request<Incoming>,
+    upstream: Session,
+    jobs: mpsc::Sender<Work>,
+) -> Response<Body> {
+    let Ok((mut sender, connection)) = http1::handshake(TokioIo::new(upstream)).await else {
+        return empty(StatusCode::BAD_GATEWAY);
+    };
+    // Drive the upstream connection while the client request and response stream.
+    // send_request reports upstream errors before headers. Body errors are passed
+    // through the returned body after headers have already been sent.
+    let work: Work = Box::pin(async move {
+        let _ = connection.await;
+        Ok(())
+    });
+    if jobs.send(work).await.is_err() {
+        return empty(StatusCode::BAD_GATEWAY);
+    }
+    let Ok(mut response) = sender.send_request(request).await else {
+        return empty(StatusCode::BAD_GATEWAY);
+    };
+    if response.status() == StatusCode::SWITCHING_PROTOCOLS {
+        return empty(StatusCode::BAD_GATEWAY);
+    }
+    request::strip_hop_headers(response.headers_mut());
+    response
+        .headers_mut()
+        .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    response.map(BodyExt::boxed_unsync)
+}
+
+fn empty(status: StatusCode) -> Response<Body> {
+    let body = Empty::new().map_err(|never| match never {}).boxed_unsync();
+    let mut response = Response::new(body);
+    *response.status_mut() = status;
+    response
+}

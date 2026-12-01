@@ -5,6 +5,7 @@
 
 mod log;
 mod merge;
+mod service;
 mod syntax;
 
 use std::{error::Error, fmt, path::Path};
@@ -12,6 +13,9 @@ use std::{error::Error, fmt, path::Path};
 pub use log::{LogConfig, LogConfigError, LogLevel, LogOutput};
 pub use merge::MergeError;
 use serde_json::{Map, Value};
+pub use service::{
+    InboundConfig, InboundKind, OutboundConfig, OutboundKind, ServiceConfig, ServiceConfigError,
+};
 
 /// A configuration object and its original text, including comments.
 #[derive(Debug)]
@@ -56,6 +60,12 @@ impl Config {
     /// Decodes the log section when a host is ready to configure logging.
     pub fn log_config(&self) -> Result<LogConfig, LogConfigError> {
         LogConfig::decode(section_field(&self.document, "log"))
+    }
+
+    /// Decodes the settings used to construct the TCP service.
+    /// Outbound detour tags are resolved separately when the service is built.
+    pub fn service_config(&self) -> Result<ServiceConfig, ServiceConfigError> {
+        ServiceConfig::decode(&self.document)
     }
 }
 

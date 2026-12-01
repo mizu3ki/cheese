@@ -1,7 +1,9 @@
-mod check;
+mod config_input;
+mod run;
 
 use std::{env, path::PathBuf, process::ExitCode};
 
+use cheeze_engine::config::Config;
 use clap::{Args, Parser, Subcommand};
 
 #[derive(Parser)]
@@ -33,6 +35,8 @@ struct ConfigArgs {
 enum Command {
     /// Check configuration syntax and merging (defaults to config.json).
     Check(ConfigArgs),
+    /// Run a SOCKS5 or HTTP proxy (defaults to config.json).
+    Run(ConfigArgs),
 }
 
 impl ConfigArgs {
@@ -43,20 +47,21 @@ impl ConfigArgs {
         self
     }
 
-    fn run(self) -> Result<(), String> {
+    fn load(self) -> Result<Config, String> {
         if let Some(directory) = self.directory {
             env::set_current_dir(&directory).map_err(|error| {
                 format!("set working directory {}: {error}", directory.display())
             })?;
         }
-        check::run(self.config, &self.config_directory)
+        config_input::load(self.config, &self.config_directory)
     }
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
-        Command::Check(args) => cli.config.append(args).run(),
+        Command::Check(args) => cli.config.append(args).load().map(|_| ()),
+        Command::Run(args) => cli.config.append(args).load().and_then(run::run),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -86,7 +91,9 @@ mod tests {
             "second",
         ])
         .unwrap();
-        let Command::Check(args) = cli.command;
+        let Command::Check(args) = cli.command else {
+            panic!("expected the check command");
+        };
         let config = cli.config.append(args);
         assert_eq!(
             config.config,

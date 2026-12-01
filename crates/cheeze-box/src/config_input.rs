@@ -6,7 +6,7 @@ use std::{
 
 use cheeze_engine::config::Config;
 
-pub(super) fn run(mut paths: Vec<PathBuf>, directories: &[PathBuf]) -> Result<(), String> {
+pub(super) fn load(mut paths: Vec<PathBuf>, directories: &[PathBuf]) -> Result<Config, String> {
     if paths.is_empty() && directories.is_empty() {
         paths.push("config.json".into());
     }
@@ -21,11 +21,13 @@ pub(super) fn run(mut paths: Vec<PathBuf>, directories: &[PathBuf]) -> Result<()
             configs.push((path, config));
         }
     }
-    if configs.len() != 1 {
-        Config::merge(configs.iter().map(|(path, config)| (path, config)))
-            .map_err(|error| format!("merge configuration: {error}"))?;
+    if configs.len() == 1
+        && let Some((_, config)) = configs.pop()
+    {
+        return Ok(config);
     }
-    Ok(())
+    Config::merge(configs.iter().map(|(path, config)| (path, config)))
+        .map_err(|error| format!("merge configuration: {error}"))
 }
 
 fn config_paths(directory: &Path) -> Result<Vec<PathBuf>, String> {

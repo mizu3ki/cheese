@@ -1,0 +1,270 @@
+use std::{collections::HashMap, io};
+
+use cheeze_transport::{
+    http, socks5,
+    tcp::{Destination, Dialer, Session},
+};
+
+use crate::config::{OutboundConfig, OutboundKind};
+
+use super::invalid;
+
+pub(super) struct Outbounds(Vec<Outbound>);
+
+struct Outbound {
+    tag: String,
+    kind: OutboundKind,
+    detour: Option<usize>,
+}
+
+impl Outbounds {
+    pub fn new(mut configs: Vec<OutboundConfig>) -> io::Result<Self> {
+        if configs.is_empty() {
+            configs.push(OutboundConfig {
+                tag: "direct".into(),
+                kind: OutboundKind::Direct,
+                detour: None,
+            });
+        }
+        let mut tags = HashMap::new();
+        for (index, outbound) in configs.iter().enumerate() {
+            if tags.insert(outbound.tag.as_str(), index).is_some() {
+                return Err(invalid(format!(
+                    "outbounds[{index}].tag: duplicate outbound tag {:?}",
+                    outbound.tag
+                )));
+            }
+        }
+        let detours = configs
+            .iter()
+            .enumerate()
+            .map(|(index, outbound)| {
+                let Some(tag) = outbound.detour.as_deref() else {
+                    return Ok(None);
+                };
+                if matches!(outbound.kind, OutboundKind::Direct) {
+                    return Err(invalid(format!(
+                        "outbounds[{index}].detour: direct cannot use a detour"
+                    )));
+                }
+                tags.get(tag).copied().map(Some).ok_or_else(|| {
+                    invalid(format!(
+                        "outbounds[{index}].detour: outbound {tag:?} not found"
+                    ))
+                })
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        validate_detours(&configs, &detours)?;
+        let entries = configs
+            .into_iter()
+            .zip(detours)
+            .map(|(config, detour)| Outbound {
+                tag: config.tag,
+                kind: config.kind,
+                detour,
+            })
+            .collect();
+        Ok(Self(entries))
+    }
+
+    pub fn index(&self, tag: Option<&str>) -> Option<usize> {
+        match tag {
+            Some(tag) => self.0.iter().position(|outbound| outbound.tag == tag),
+            None => (!self.0.is_empty()).then_some(0),
+        }
+    }
+
+    pub async fn connect_tcp(
+        &self,
+        dialer: &impl Dialer,
+        index: usize,
+        target: &Destination,
+    ) -> io::Result<Session> {
+        // Walk from the selected outbound back to the socket dial, then apply
+        // handshakes in wire order on that same connection.
+        let mut hops = Vec::new();
+        let mut outbound = &self.0[index];
+        let mut destination = target;
+        loop {
+            if let OutboundKind::Socks5 { server } | OutboundKind::Http { server } = &outbound.kind
+            {
+                hops.push((outbound, destination));
+                destination = server;
+            }
+            let Some(detour) = outbound.detour else {
+                break;
+            };
+            outbound = &self.0[detour];
+        }
+        tracing::debug!(outbound = outbound.tag, "dialing outbound socket");
+        let mut session = dialer
+            .connect(destination)
+            .await
+            .map_err(|error| hop_error(error, &outbound.tag, "dial"))?;
+        for (hop, destination) in hops.into_iter().rev() {
+            tracing::debug!(outbound = hop.tag, "establishing outbound tunnel");
+            session = match &hop.kind {
+                OutboundKind::Direct => continue,
+                OutboundKind::Socks5 { .. } => socks5::connect_over(session, destination).await,
+                OutboundKind::Http { .. } => http::connect_over(session, destination).await,
+            }
+            .map_err(|error| hop_error(error, &hop.tag, "handshake"))?;
+        }
+        Ok(session)
+    }
+}
+
+fn hop_error(error: io::Error, tag: &str, operation: &str) -> io::Error {
+    io::Error::new(
+        error.kind(),
+        format!("outbound {tag:?} {operation}: {error}"),
+    )
+}
+
+#[derive(Clone, Copy)]
+enum Visit {
+    New,
+    InPath,
+    Done,
+}
+
+fn validate_detours(configs: &[OutboundConfig], detours: &[Option<usize>]) -> io::Result<()> {
+    let mut visited = vec![Visit::New; detours.len()];
+    let mut path = Vec::new();
+    for start in 0..detours.len() {
+        let mut current = Some(start);
+        while let Some(index) = current {
+            match visited[index] {
+                Visit::Done => break,
+                Visit::InPath => {
+                    let tags = path
+                        .iter()
+                        .copied()
+                        .skip_while(|member| *member != index)
+                        .chain([index])
+                        .map(|member| configs[member].tag.as_str())
+                        .collect::<Vec<_>>();
+                    return Err(invalid(format!(
+                        "circular outbound detour: {}",
+                        tags.join(" -> ")
+                    )));
+                }
+                Visit::New => {
+                    visited[index] = Visit::InPath;
+                    path.push(index);
+                    current = detours[index];
+                }
+            }
+        }
+        for index in path.drain(..) {
+            visited[index] = Visit::Done;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{net::SocketAddr, sync::Mutex};
+
+    #[derive(Default)]
+    struct RecordingDialer(Mutex<Vec<SocketAddr>>);
+
+    impl Dialer for RecordingDialer {
+        async fn connect(&self, destination: &Destination) -> io::Result<Session> {
+            let Destination::Ip(address) = destination else {
+                panic!("expected a socket address");
+            };
+            self.0.lock().unwrap().push(*address);
+            Err(io::ErrorKind::ConnectionRefused.into())
+        }
+    }
+
+    fn proxy(tag: &str, detour: Option<&str>) -> OutboundConfig {
+        OutboundConfig {
+            tag: tag.into(),
+            kind: OutboundKind::Http {
+                server: Destination::Domain("proxy.example".into(), 8080),
+            },
+            detour: detour.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn rejects_missing_or_cyclic_detours_before_dialing() {
+        for (configs, expected) in [
+            (
+                vec![proxy("exit", Some("missing"))],
+                "outbound \"missing\" not found",
+            ),
+            (vec![proxy("exit", Some("exit"))], "exit -> exit"),
+            (
+                vec![
+                    proxy("exit", Some("b")),
+                    proxy("b", Some("c")),
+                    proxy("c", Some("b")),
+                ],
+                "b -> c -> b",
+            ),
+        ] {
+            let Err(error) = Outbounds::new(configs) else {
+                panic!("expected an invalid detour");
+            };
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+    }
+
+    #[test]
+    fn resolves_forward_references_and_allows_a_shared_detour() {
+        let outbounds = Outbounds::new(vec![
+            proxy("one", Some("entry")),
+            proxy("two", Some("entry")),
+            proxy("entry", None),
+        ])
+        .unwrap();
+        assert_eq!(outbounds.index(None), Some(0));
+        assert_eq!(outbounds.0[0].detour, Some(2));
+        assert_eq!(outbounds.0[1].detour, Some(2));
+    }
+
+    #[tokio::test]
+    async fn dials_the_chain_entry_or_the_direct_target() {
+        let entry = SocketAddr::from(([127, 0, 0, 1], 4567));
+        let target = SocketAddr::from(([127, 0, 0, 1], 9876));
+        let outbounds = Outbounds::new(vec![
+            proxy("exit", Some("middle")),
+            proxy("middle", Some("entry")),
+            OutboundConfig {
+                tag: "entry".into(),
+                kind: OutboundKind::Socks5 {
+                    server: Destination::Ip(entry),
+                },
+                detour: None,
+            },
+            OutboundConfig {
+                tag: "direct".into(),
+                kind: OutboundKind::Direct,
+                detour: None,
+            },
+        ])
+        .unwrap();
+        let dialer = RecordingDialer::default();
+        for (tag, failed_outbound) in [("exit", "entry"), ("direct", "direct")] {
+            let index = outbounds.index(Some(tag)).unwrap();
+            let Err(error) = outbounds
+                .connect_tcp(&dialer, index, &Destination::Ip(target))
+                .await
+            else {
+                panic!("expected the injected dialer error");
+            };
+            assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("outbound {failed_outbound:?} dial"))
+            );
+        }
+        assert_eq!(*dialer.0.lock().unwrap(), [entry, target]);
+    }
+}

@@ -1,0 +1,225 @@
+//! SOCKS5 no-authentication negotiation and TCP CONNECT framing.
+
+use std::{
+    future::Future,
+    io,
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    time::Duration,
+};
+
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    time::timeout,
+};
+
+use crate::tcp::{self, ConnectError, Destination, Session, TcpStream};
+
+const VERSION: u8 = 5;
+
+#[derive(Clone, Copy, Debug)]
+#[repr(u8)]
+pub enum Failure {
+    General = 1,
+    NotAllowed = 2,
+    NetworkUnreachable = 3,
+    HostUnreachable = 4,
+    ConnectionRefused = 5,
+    CommandUnsupported = 7,
+    AddressUnsupported = 8,
+}
+
+/// Serves one SOCKS5 CONNECT request using a caller-supplied connection function.
+pub async fn serve<F>(
+    mut client: TcpStream,
+    connect: impl FnOnce(Destination) -> F,
+) -> io::Result<()>
+where
+    F: Future<Output = Result<Session, ConnectError>>,
+{
+    let destination = timeout(Duration::from_secs(10), read_connect(&mut client)).await??;
+    let mut upstream = match connect(destination).await {
+        Ok(stream) => stream,
+        Err(ConnectError::Rejected) => return reply(&mut client, Err(Failure::NotAllowed)).await,
+        Err(ConnectError::Unavailable) => return reply(&mut client, Err(Failure::General)).await,
+        Err(ConnectError::Dial(error)) => {
+            reply(&mut client, Err(dial_failure(&error))).await?;
+            return Err(error);
+        }
+    };
+    reply(&mut client, Ok(upstream.bound_addr())).await?;
+    tcp::relay(&mut client, &mut upstream).await
+}
+
+fn dial_failure(error: &io::Error) -> Failure {
+    match error.kind() {
+        io::ErrorKind::ConnectionRefused => Failure::ConnectionRefused,
+        io::ErrorKind::NetworkUnreachable => Failure::NetworkUnreachable,
+        io::ErrorKind::HostUnreachable | io::ErrorKind::NotFound | io::ErrorKind::TimedOut => {
+            Failure::HostUnreachable
+        }
+        io::ErrorKind::PermissionDenied => Failure::NotAllowed,
+        _ => Failure::General,
+    }
+}
+
+/// Opens a TCP tunnel over a session connected to a SOCKS5 proxy.
+pub async fn connect_over(mut stream: Session, target: &Destination) -> io::Result<Session> {
+    let mut request = Vec::with_capacity(22);
+    request.extend([VERSION, 1, 0]);
+    match target {
+        Destination::Ip(address) => encode_ip(&mut request, *address),
+        Destination::Domain(host, port) => {
+            let length = u8::try_from(host.len())
+                .ok()
+                .filter(|length| *length != 0 && !host.contains('\0'))
+                .ok_or_else(|| invalid("invalid SOCKS5 target domain"))?;
+            request.extend([3, length]);
+            request.extend(host.as_bytes());
+            request.extend(port.to_be_bytes());
+        }
+    }
+    stream.write_all(&[VERSION, 1, 0]).await?;
+    match read_array(&mut stream).await? {
+        [VERSION, 0] => {}
+        [VERSION, _] => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "SOCKS5 proxy declined no authentication",
+            ));
+        }
+        _ => return Err(invalid("invalid SOCKS5 method response")),
+    }
+    stream.write_all(&request).await?;
+    let [version, code, reserved, address_type] = read_array(&mut stream).await?;
+    if version != VERSION || reserved != 0 {
+        return Err(invalid("invalid SOCKS5 CONNECT response"));
+    }
+    if code != 0 {
+        return Err(connect_error(code));
+    }
+    let bound = match read_address(&mut stream, address_type).await? {
+        Destination::Ip(address) => Some(address),
+        Destination::Domain(..) => None,
+    };
+    stream.set_bound_addr(bound);
+    Ok(stream)
+}
+
+fn connect_error(code: u8) -> io::Error {
+    let kind = match code {
+        2 => io::ErrorKind::PermissionDenied,
+        3 => io::ErrorKind::NetworkUnreachable,
+        4 => io::ErrorKind::HostUnreachable,
+        5 => io::ErrorKind::ConnectionRefused,
+        _ => io::ErrorKind::Other,
+    };
+    io::Error::new(
+        kind,
+        format!("SOCKS5 proxy rejected CONNECT with code {code}"),
+    )
+}
+
+/// Reads exactly one CONNECT request, leaving any subsequent payload in the stream.
+pub async fn read_connect(stream: &mut TcpStream) -> io::Result<Destination> {
+    let [version, count] = read_array(stream).await?;
+    if version != VERSION {
+        return Err(invalid("expected SOCKS5 greeting"));
+    }
+    let mut methods = vec![0; usize::from(count)];
+    stream.read_exact(&mut methods).await?;
+    if !methods.contains(&0) {
+        stream.write_all(&[VERSION, 0xff]).await?;
+        return Err(invalid("SOCKS5 client did not offer no authentication"));
+    }
+    stream.write_all(&[VERSION, 0]).await?;
+
+    let [version, command, reserved, address_type] = read_array(stream).await?;
+    if version != VERSION || reserved != 0 {
+        return reject(stream, Failure::General, "invalid SOCKS5 request").await;
+    }
+    if command != 1 {
+        return reject(stream, Failure::CommandUnsupported, "expected TCP CONNECT").await;
+    }
+    match read_address(stream, address_type).await {
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+            reply(stream, Err(Failure::AddressUnsupported)).await?;
+            Err(error)
+        }
+        result => result,
+    }
+}
+
+async fn read_address(
+    stream: &mut (impl AsyncRead + Unpin),
+    address_type: u8,
+) -> io::Result<Destination> {
+    match address_type {
+        1 => {
+            let ip = Ipv4Addr::from(read_array::<4>(stream).await?);
+            let port = stream.read_u16().await?;
+            Ok(Destination::Ip(SocketAddr::from((ip, port))))
+        }
+        4 => {
+            let ip = Ipv6Addr::from(read_array::<16>(stream).await?);
+            let port = stream.read_u16().await?;
+            Ok(Destination::Ip(SocketAddr::from((ip, port))))
+        }
+        3 => read_domain(stream).await,
+        _ => Err(invalid("unknown SOCKS5 address type")),
+    }
+}
+
+async fn read_domain(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Destination> {
+    let length = stream.read_u8().await?;
+    let mut bytes = vec![0; usize::from(length)];
+    stream.read_exact(&mut bytes).await?;
+    let port = stream.read_u16().await?;
+    match String::from_utf8(bytes) {
+        Ok(host) if !host.is_empty() && !host.contains('\0') => Ok(Destination::Domain(host, port)),
+        _ => Err(invalid("invalid SOCKS5 domain")),
+    }
+}
+
+pub async fn reply(stream: &mut TcpStream, result: Result<SocketAddr, Failure>) -> io::Result<()> {
+    let (code, address) = match result {
+        Ok(address) => (0, address),
+        Err(failure) => (failure as u8, SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))),
+    };
+    let mut response = Vec::with_capacity(22);
+    response.extend([VERSION, code, 0]);
+    encode_ip(&mut response, address);
+    stream.write_all(&response).await
+}
+
+fn encode_ip(response: &mut Vec<u8>, address: SocketAddr) {
+    match address {
+        SocketAddr::V4(address) => {
+            response.push(1);
+            response.extend(address.ip().octets());
+        }
+        SocketAddr::V6(address) => {
+            response.push(4);
+            response.extend(address.ip().octets());
+        }
+    }
+    response.extend(address.port().to_be_bytes());
+}
+
+async fn reject(
+    stream: &mut TcpStream,
+    failure: Failure,
+    message: &str,
+) -> io::Result<Destination> {
+    reply(stream, Err(failure)).await?;
+    Err(invalid(message))
+}
+
+async fn read_array<const N: usize>(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<[u8; N]> {
+    let mut bytes = [0; N];
+    stream.read_exact(&mut bytes).await?;
+    Ok(bytes)
+}
+
+fn invalid(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}

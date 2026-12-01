@@ -1,0 +1,363 @@
+use std::{
+    collections::HashSet,
+    error::Error,
+    fmt,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+};
+
+use cheeze_transport::tcp::Destination;
+use serde_json::{Map, Value};
+
+use super::section_field;
+
+/// The inbound and outbound settings understood by the TCP service.
+#[derive(Debug)]
+pub struct ServiceConfig {
+    pub inbounds: Vec<InboundConfig>,
+    pub outbounds: Vec<OutboundConfig>,
+}
+
+#[derive(Debug)]
+pub struct InboundConfig {
+    pub listen: SocketAddr,
+    pub kind: InboundKind,
+    pub tag: String,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum InboundKind {
+    Socks,
+    Http,
+}
+
+impl InboundKind {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Socks => "socks",
+            Self::Http => "http",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct OutboundConfig {
+    pub tag: String,
+    pub kind: OutboundKind,
+    /// The configured tag of the upstream outbound.
+    pub detour: Option<String>,
+}
+
+#[derive(Debug)]
+pub enum OutboundKind {
+    Direct,
+    Socks5 { server: Destination },
+    Http { server: Destination },
+}
+
+#[derive(Debug)]
+pub struct ServiceConfigError(String);
+
+impl fmt::Display for ServiceConfigError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl Error for ServiceConfigError {}
+
+type DecodeResult<T> = Result<T, ServiceConfigError>;
+
+impl ServiceConfig {
+    pub(super) fn decode(document: &Map<String, Value>) -> DecodeResult<Self> {
+        if !components(document, "endpoints")?.is_empty() {
+            return Err(invalid("endpoints are not supported by the TCP service"));
+        }
+        let entries = components(document, "inbounds")?;
+        if entries.is_empty() {
+            return Err(invalid("expected at least one inbound"));
+        }
+        let inbounds = entries
+            .iter()
+            .enumerate()
+            .map(|(index, value)| InboundConfig::decode(value, index))
+            .collect::<DecodeResult<Vec<_>>>()?;
+        let mut tags = HashSet::new();
+        for (index, inbound) in inbounds.iter().enumerate() {
+            if !tags.insert(inbound.tag.as_str()) {
+                return Err(invalid(format!(
+                    "inbounds[{index}].tag: duplicate inbound tag {:?}",
+                    inbound.tag
+                )));
+            }
+        }
+        Ok(Self {
+            inbounds,
+            outbounds: components(document, "outbounds")?
+                .iter()
+                .enumerate()
+                .map(|(index, value)| OutboundConfig::decode(value, index))
+                .collect::<DecodeResult<Vec<_>>>()?,
+        })
+    }
+}
+
+impl InboundConfig {
+    fn decode(value: &Value, index: usize) -> DecodeResult<Self> {
+        let path = format!("inbounds[{index}]");
+        let inbound = object(value, &path)?;
+        validate_fields(
+            inbound,
+            &path,
+            &["type", "tag", "listen", "listen_port", "users"],
+        )?;
+        let string = |key| string(inbound, key).map_err(|error| invalid(format!("{path}.{error}")));
+        let kind = match string("type")? {
+            Some("socks") => InboundKind::Socks,
+            Some("http") => InboundKind::Http,
+            _ => return Err(invalid(format!("{path}.type: expected socks or http"))),
+        };
+        if !components(inbound, "users")
+            .map_err(|error| invalid(format!("{path}.{error}")))?
+            .is_empty()
+        {
+            return Err(invalid(format!(
+                "{path}.users: inbound authentication is not supported"
+            )));
+        }
+        let ip = string("listen")?
+            .map(str::parse::<IpAddr>)
+            .transpose()
+            .map_err(|_| invalid(format!("{path}.listen: expected an IP address")))?
+            .unwrap_or(Ipv4Addr::LOCALHOST.into());
+        let port = port(inbound, "listen_port")
+            .ok_or_else(|| invalid(format!("{path}.listen_port: expected a port")))?;
+        let tag = string("tag")?
+            .filter(|tag| !tag.is_empty())
+            .map_or_else(|| index.to_string(), str::to_owned);
+        Ok(Self {
+            listen: SocketAddr::new(ip, port),
+            kind,
+            tag,
+        })
+    }
+}
+
+impl OutboundConfig {
+    fn decode(outbound: &Value, index: usize) -> DecodeResult<Self> {
+        let path = format!("outbounds[{index}]");
+        let fields = object(outbound, &path)?;
+        let kind = outbound_kind(fields, &path)?;
+        let tag = string(fields, "tag")?
+            .filter(|tag| !tag.is_empty())
+            .map_or_else(|| index.to_string(), str::to_owned);
+        let detour = string(fields, "detour")
+            .map_err(|error| invalid(format!("{path}.{error}")))?
+            .filter(|tag| !tag.is_empty())
+            .map(str::to_owned);
+        Ok(Self { tag, kind, detour })
+    }
+}
+
+fn outbound_kind(fields: &Map<String, Value>, path: &str) -> DecodeResult<OutboundKind> {
+    match string(fields, "type")? {
+        Some("direct") => {
+            validate_fields(fields, path, &["type", "tag", "detour"])?;
+            Ok(OutboundKind::Direct)
+        }
+        Some("socks") => {
+            validate_fields(
+                fields,
+                path,
+                &[
+                    "type",
+                    "tag",
+                    "server",
+                    "server_port",
+                    "version",
+                    "network",
+                    "detour",
+                ],
+            )?;
+            if !matches!(string(fields, "version")?, None | Some("" | "5")) {
+                return Err(invalid(format!("{path}.version: expected SOCKS version 5")));
+            }
+            let tcp = match section_field(fields, "network") {
+                None | Some(Value::Null) => true,
+                Some(Value::String(name)) => matches!(name.as_str(), "" | "tcp"),
+                Some(Value::Array(networks)) => {
+                    matches!(networks.as_slice(), [network] if network.as_str() == Some("tcp"))
+                }
+                _ => false,
+            };
+            if !tcp {
+                return Err(invalid(format!("{path}.network: expected tcp")));
+            }
+            Ok(OutboundKind::Socks5 {
+                server: server(fields, path)?,
+            })
+        }
+        Some("http") => {
+            validate_fields(
+                fields,
+                path,
+                &["type", "tag", "server", "server_port", "detour"],
+            )?;
+            Ok(OutboundKind::Http {
+                server: server(fields, path)?,
+            })
+        }
+        _ => Err(invalid(format!(
+            "{path}.type: expected direct, socks or http"
+        ))),
+    }
+}
+
+fn server(fields: &Map<String, Value>, path: &str) -> DecodeResult<Destination> {
+    let host = string(fields, "server")?
+        .filter(|host| !host.is_empty() && !host.contains('\0'))
+        .ok_or_else(|| invalid(format!("{path}.server: expected a host")))?;
+    let port = port(fields, "server_port")
+        .filter(|port| *port != 0)
+        .ok_or_else(|| invalid(format!("{path}.server_port: expected a nonzero port")))?;
+    let ip = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    Ok(match ip.parse::<IpAddr>() {
+        Ok(ip) => Destination::Ip(SocketAddr::new(ip, port)),
+        Err(_) => Destination::Domain(host.to_owned(), port),
+    })
+}
+
+fn port(fields: &Map<String, Value>, key: &str) -> Option<u16> {
+    section_field(fields, key)
+        .and_then(Value::as_u64)
+        .and_then(|number| u16::try_from(number).ok())
+}
+
+fn components<'a>(fields: &'a Map<String, Value>, key: &str) -> DecodeResult<&'a [Value]> {
+    match section_field(fields, key) {
+        None | Some(Value::Null) => Ok(&[]),
+        Some(Value::Array(items)) => Ok(items),
+        _ => Err(invalid(format!("{key}: expected an array"))),
+    }
+}
+
+fn object<'a>(value: &'a Value, path: &str) -> DecodeResult<&'a Map<String, Value>> {
+    value
+        .as_object()
+        .ok_or_else(|| invalid(format!("{path}: expected an object")))
+}
+
+fn validate_fields(
+    fields: &Map<String, Value>,
+    path: &str,
+    supported: &[&str],
+) -> DecodeResult<()> {
+    if let Some(field) = fields
+        .keys()
+        .find(|key| !supported.iter().any(|name| key.eq_ignore_ascii_case(name)))
+    {
+        return Err(invalid(format!("{path}.{field}: unsupported option")));
+    }
+    Ok(())
+}
+
+fn string<'a>(fields: &'a Map<String, Value>, key: &str) -> DecodeResult<Option<&'a str>> {
+    match section_field(fields, key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value)),
+        _ => Err(invalid(format!("{key}: expected a string"))),
+    }
+}
+
+fn invalid(message: impl Into<String>) -> ServiceConfigError {
+    ServiceConfigError(message.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    #[test]
+    fn decodes_inbounds_in_config_order_with_distinct_default_tags() {
+        let config = Config::parse(
+            r#"{"inbounds":[
+            {"type":"socks","listen_port":9000},
+            {"type":"http","tag":"web","listen_port":8080},
+            {"type":"socks","listen_port":9001}
+        ]}"#,
+        )
+        .unwrap();
+        let options = config.service_config().unwrap();
+        let settings: Vec<_> = options
+            .inbounds
+            .iter()
+            .map(|inbound| {
+                (
+                    inbound.kind.name(),
+                    inbound.tag.as_str(),
+                    inbound.listen.port(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            settings,
+            [
+                ("socks", "0", 9000),
+                ("http", "web", 8080),
+                ("socks", "2", 9001)
+            ]
+        );
+        assert!(options.outbounds.is_empty());
+    }
+
+    #[test]
+    fn rejects_duplicate_tags_including_implicit_tags() {
+        let config = Config::parse(
+            r#"{"inbounds":[
+            {"type":"socks","listen_port":9000},
+            {"type":"http","tag":"0","listen_port":8080}
+        ]}"#,
+        )
+        .unwrap();
+        let Err(error) = config.service_config() else {
+            panic!("expected a duplicate tag error");
+        };
+        assert_eq!(
+            error.to_string(),
+            "inbounds[1].tag: duplicate inbound tag \"0\""
+        );
+    }
+
+    #[test]
+    fn decodes_merged_outbounds_without_resolving_detour_tags() {
+        let base = Config::parse(r#"{"inbounds":[{"type":"socks","listen_port":1080}]}"#).unwrap();
+        let extra = Config::parse(
+            r#"{"OUTBOUNDS":[
+            {"type":"http","tag":"exit","server":"[::1]","server_port":8080,"detour":"unresolved"},
+            {"type":"socks","server":"proxy.example","server_port":1080,"network":["tcp"]}
+        ]}"#,
+        )
+        .unwrap();
+        let merged = Config::merge([("base.json", &base), ("extra.json", &extra)]).unwrap();
+        let config = merged.service_config().unwrap();
+        let [exit, socks] = config.outbounds.as_slice() else {
+            panic!("expected both outbounds");
+        };
+        assert_eq!(exit.tag, "exit");
+        assert_eq!(exit.detour.as_deref(), Some("unresolved"));
+        assert!(matches!(
+            &exit.kind,
+            OutboundKind::Http { server: Destination::Ip(address) }
+                if *address == "[::1]:8080".parse::<SocketAddr>().unwrap()
+        ));
+        assert_eq!(socks.tag, "1");
+        assert!(matches!(
+            &socks.kind,
+            OutboundKind::Socks5 { server: Destination::Domain(host, 1080) }
+                if host == "proxy.example"
+        ));
+    }
+}
