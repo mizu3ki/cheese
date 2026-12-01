@@ -1,4 +1,4 @@
-//! HTTP/1 forwarding and CONNECT over a caller-supplied dial function.
+//! HTTP proxy handshakes, forwarding and fetch clients.
 
 mod basic;
 mod client;
@@ -31,7 +31,7 @@ use crate::{
     tcp::{self, ConnectError, ConnectRequest, Destination, Session, TcpStream},
 };
 pub use client::{connect_over, connect_over_tls, connect_over_with_auth};
-pub use fetch::fetch;
+pub use fetch::FetchClient;
 use request::{prepare_forward, target};
 pub use tls::{client_tls, server_tls};
 

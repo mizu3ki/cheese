@@ -1,15 +1,32 @@
-use std::io;
+use std::{io, sync::Arc};
 
-use cheeze_transport::{http, tcp::SystemDialer};
+use cheeze_transport::{
+    http,
+    tcp::{Destination, Dialer, Session, SystemDialer},
+};
 use tokio::io::AsyncWrite;
 
 use super::{invalid, outbound::Outbounds};
 use crate::config::{Config, decode_outbounds, route_final};
 
-/// Fetches URLs through a configured TCP outbound without binding listeners.
+/// Fetches URLs through a configured outbound without binding proxy listeners.
 pub struct FetchClient {
-    outbounds: Outbounds,
+    dialer: OutboundDialer,
+    client: http::FetchClient<OutboundDialer>,
+}
+
+#[derive(Clone)]
+struct OutboundDialer {
+    outbounds: Arc<Outbounds>,
     outbound: usize,
+}
+
+impl Dialer for OutboundDialer {
+    async fn connect(&self, destination: &Destination) -> io::Result<Session> {
+        self.outbounds
+            .connect_tcp(&SystemDialer, self.outbound, destination)
+            .await
+    }
 }
 
 impl FetchClient {
@@ -23,19 +40,55 @@ impl FetchClient {
         let outbound = outbounds
             .index(tag)
             .ok_or_else(|| invalid(format!("outbound not found: {}", tag.unwrap_or_default())))?;
-        Ok(Self {
-            outbounds,
+        let dialer = OutboundDialer {
+            outbounds: Arc::new(outbounds),
             outbound,
-        })
+        };
+        let client = http::FetchClient::new(dialer.clone());
+        Ok(Self { dialer, client })
     }
 
     /// Streams the final response body into the supplied writer.
     pub async fn fetch(&self, url: &str, output: &mut (impl AsyncWrite + Unpin)) -> io::Result<()> {
-        http::fetch(url, output, |destination| async move {
-            self.outbounds
-                .connect_tcp(&SystemDialer, self.outbound, &destination)
+        if url
+            .split_once(':')
+            .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("http3"))
+        {
+            self.dialer
+                .outbounds
+                .require_direct_udp(self.dialer.outbound)?;
+            return self.client.fetch_http3_direct(url, output).await;
+        }
+        self.client.fetch(url, output).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn http3_rejects_tcp_only_outbounds_before_connecting() {
+        let config = Config::parse(
+            r#"{
+                "outbounds": [
+                    {"type":"http","tag":"web","server":"invalid.example","server_port":8080},
+                    {"type":"socks","tag":"socks","server":"invalid.example","server_port":1080}
+                ],
+                "route": {"final":"web"}
+            }"#,
+        )
+        .unwrap();
+        for (selected, rejected_tag) in [(None, "web"), (Some("socks"), "socks")] {
+            let fetch = FetchClient::new(&config, selected).unwrap();
+            let mut output = Vec::new();
+            let error = fetch
+                .fetch("http3://invalid.example/", &mut output)
                 .await
-        })
-        .await
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+            assert!(error.to_string().contains(rejected_tag));
+            assert!(output.is_empty());
+        }
     }
 }

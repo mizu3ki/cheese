@@ -1,54 +1,81 @@
-use std::{future::Future, io, net::SocketAddr, time::Duration};
+mod http3;
+mod tcp;
 
-use http_body_util::{BodyExt, Empty};
-use hyper::{
-    Request, Response, StatusCode, Version,
-    body::{Bytes, Incoming},
-    client::conn::{http1, http2},
-    header,
-};
-use hyper_util::rt::{TokioExecutor, TokioIo};
-use tokio::{
-    io::{AsyncWrite, AsyncWriteExt},
-    time::timeout,
-};
+use std::{io, net::SocketAddr, pin::pin, time::Duration};
+
+use async_compression::tokio::bufread::GzipDecoder;
+use futures_util::{Stream, TryStreamExt};
+use hyper::{HeaderMap, Request, StatusCode, body::Bytes, header};
+use percent_encoding::percent_decode_str;
+use tokio::io::{self as async_io, AsyncWrite, AsyncWriteExt};
+use tokio_util::io::StreamReader;
 use url::{Host, Position, Url};
 
-use super::tls::{fetch_tls, secure_session};
-use crate::tcp::{Destination, Session};
+use super::basic;
+use crate::tcp::{Destination, Dialer};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_REQUESTS: usize = 10;
 
-/// Issues a GET over the supplied dial function and streams the body.
-/// TLS negotiates HTTP/2 or HTTP/1.1. Plain HTTP uses HTTP/1.1.
-/// Redirects use the same dial function as the initial request.
-pub async fn fetch<F>(
-    url: &str,
-    output: &mut (impl AsyncWrite + Unpin),
-    connect: impl Fn(Destination) -> F,
-) -> io::Result<()>
-where
-    F: Future<Output = io::Result<Session>>,
-{
-    let mut url = if url.starts_with("//") {
-        Url::parse(&format!("http:{url}"))
-    } else {
-        Url::parse(url)
+/// Fetches URLs through one TCP dialer and keeps connections between requests.
+pub struct FetchClient<D> {
+    tcp: tcp::Client<D>,
+    http3: http3::Client,
+}
+
+impl<D: Dialer + Clone + 'static> FetchClient<D> {
+    pub fn new(dialer: D) -> Self {
+        Self {
+            tcp: tcp::Client::new(dialer),
+            http3: http3::Client::default(),
+        }
     }
-    .map_err(invalid)?;
-    for _ in 0..MAX_REQUESTS {
-        let destination = destination(&url)?;
-        let session = connect(destination).await?;
-        let (session, version) = if url.scheme() == "https" {
-            let host = url[Position::BeforeHost..Position::AfterHost].trim_matches(['[', ']']);
-            let tls = fetch_tls(host)?;
-            timeout(HANDSHAKE_TIMEOUT, secure_session(session, &tls)).await??
+
+    /// Streams a GET response using the configured TCP dialer.
+    pub async fn fetch(&self, url: &str, output: &mut (impl AsyncWrite + Unpin)) -> io::Result<()> {
+        let url = if url.starts_with("//") {
+            Url::parse(&format!("http:{url}"))
         } else {
-            (session, Version::HTTP_11)
-        };
-        match request(session, version, &url, output).await? {
+            Url::parse(url)
+        }
+        .map_err(invalid)?;
+        follow_redirects(url, output, async |url, output| {
+            self.tcp.request(url, output).await
+        })
+        .await
+    }
+
+    /// Streams a GET response for an explicit http3:// URL via direct UDP.
+    pub async fn fetch_http3_direct(
+        &self,
+        url: &str,
+        output: &mut (impl AsyncWrite + Unpin),
+    ) -> io::Result<()> {
+        let authority_and_path = url
+            .split_once("://")
+            .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("http3"))
+            .map(|(_, rest)| rest)
+            .ok_or_else(|| invalid("expected an http3:// URL"))?;
+        // HTTP/3 uses the https scheme in the request and when resolving redirects.
+        let url = Url::parse(&format!("https://{authority_and_path}")).map_err(invalid)?;
+        follow_redirects(url, output, async |url, output| {
+            if url.scheme() != "https" {
+                return Err(invalid("HTTP/3 redirects must use HTTPS"));
+            }
+            self.http3.request(url, output).await
+        })
+        .await
+    }
+}
+
+async fn follow_redirects<W: AsyncWrite + Unpin>(
+    mut url: Url,
+    output: &mut W,
+    mut request: impl AsyncFnMut(&Url, &mut W) -> io::Result<Option<Url>>,
+) -> io::Result<()> {
+    for _ in 0..MAX_REQUESTS {
+        match request(&url, output).await? {
             Some(redirect) => url = redirect,
             None => return Ok(()),
         }
@@ -58,13 +85,14 @@ where
     ))
 }
 
+fn tls_name(url: &Url) -> &str {
+    url[Position::BeforeHost..Position::AfterHost].trim_matches(['[', ']'])
+}
+
 fn destination(url: &Url) -> io::Result<Destination> {
     match url.scheme() {
         "http" | "https" => {}
         scheme => return Err(invalid(format!("unsupported URL scheme: {scheme}"))),
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err(invalid("credentials in fetch URLs are unsupported"));
     }
     let port = url
         .port_or_known_default()
@@ -79,82 +107,61 @@ fn destination(url: &Url) -> io::Result<Destination> {
     )
 }
 
-async fn request(
-    session: Session,
-    version: Version,
-    url: &Url,
-    output: &mut (impl AsyncWrite + Unpin),
-) -> io::Result<Option<Url>> {
-    let request = if version == Version::HTTP_2 {
-        Request::get(&url[..Position::AfterQuery]).version(Version::HTTP_2)
-    } else {
-        Request::get(&url[Position::BeforePath..Position::AfterQuery])
-            .header(
-                header::HOST,
-                &url[Position::BeforeHost..Position::AfterPort],
-            )
-            .header(header::CONNECTION, "close")
-    };
-    let request = request
+fn request<B>(url: &Url, body: B) -> io::Result<Request<B>> {
+    let authority = &url[Position::BeforeHost..Position::AfterPort];
+    let path = &url[Position::BeforePath..Position::AfterQuery];
+    let mut request = Request::get(format!("{}://{authority}{path}", url.scheme()))
         .header(header::USER_AGENT, "curl/7.88.0")
-        .body(Empty::<Bytes>::new())
-        .map_err(invalid)?;
-    let io = TokioIo::new(session);
-    if version == Version::HTTP_2 {
-        let (mut sender, connection) = timeout(
-            HANDSHAKE_TIMEOUT,
-            http2::handshake(TokioExecutor::new(), io),
-        )
-        .await?
-        .map_err(io::Error::other)?;
-        transfer(connection, sender.send_request(request), url, output).await
-    } else {
-        let (mut sender, connection) = http1::handshake(io).await.map_err(io::Error::other)?;
-        transfer(connection, sender.send_request(request), url, output).await
+        .header(header::ACCEPT_ENCODING, "gzip");
+    if !url.username().is_empty() || url.password().is_some() {
+        let value = basic::encode_authorization(
+            percent_decode_str(url.username()),
+            percent_decode_str(url.password().unwrap_or_default()),
+        )?;
+        request = request.header(header::AUTHORIZATION, value);
     }
+    request.body(body).map_err(invalid)
 }
 
-async fn transfer(
-    connection: impl Future<Output = Result<(), hyper::Error>>,
-    response: impl Future<Output = Result<Response<Incoming>, hyper::Error>>,
-    url: &Url,
+fn redirect(url: &Url, status: StatusCode, headers: &HeaderMap) -> io::Result<Option<Url>> {
+    if matches!(
+        status,
+        StatusCode::MOVED_PERMANENTLY
+            | StatusCode::FOUND
+            | StatusCode::SEE_OTHER
+            | StatusCode::TEMPORARY_REDIRECT
+            | StatusCode::PERMANENT_REDIRECT
+    ) && let Some(location) = headers.get(header::LOCATION)
+        && !location.is_empty()
+    {
+        let redirect = url
+            .join(location.to_str().map_err(invalid)?)
+            .map_err(invalid)?;
+        return Ok(Some(redirect));
+    }
+    Ok(None)
+}
+
+async fn write_body(
+    status: StatusCode,
+    headers: &HeaderMap,
+    body: impl Stream<Item = io::Result<Bytes>>,
     output: &mut (impl AsyncWrite + Unpin),
-) -> io::Result<Option<Url>> {
-    let transfer = async {
-        let mut response = timeout(RESPONSE_HEADER_TIMEOUT, response)
-            .await?
-            .map_err(io::Error::other)?;
-        if matches!(
-            response.status(),
-            StatusCode::MOVED_PERMANENTLY
-                | StatusCode::FOUND
-                | StatusCode::SEE_OTHER
-                | StatusCode::TEMPORARY_REDIRECT
-                | StatusCode::PERMANENT_REDIRECT
-        ) && let Some(location) = response.headers().get(header::LOCATION)
-            && !location.is_empty()
-        {
-            let redirect = url
-                .join(location.to_str().map_err(invalid)?)
-                .map_err(invalid)?;
-            return Ok(Some(redirect));
-        }
-        while let Some(frame) = response.body_mut().frame().await {
-            if let Ok(data) = frame.map_err(io::Error::other)?.into_data() {
-                output.write_all(&data).await?;
-            }
-        }
-        Ok(None)
-    };
-    tokio::pin!(transfer);
-    tokio::select! {
-        biased;
-        result = &mut transfer => result,
-        result = connection => {
-            result.map_err(io::Error::other)?;
-            transfer.await
+) -> io::Result<()> {
+    let mut body = pin!(body);
+    let gzip = headers
+        .get(header::CONTENT_ENCODING)
+        .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"gzip"));
+    if gzip && !matches!(status, StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED) {
+        let mut decoder = GzipDecoder::new(StreamReader::new(body));
+        decoder.multiple_members(true);
+        async_io::copy(&mut decoder, output).await?;
+    } else {
+        while let Some(data) = body.try_next().await? {
+            output.write_all(&data).await?;
         }
     }
+    Ok(())
 }
 
 fn invalid(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
@@ -163,32 +170,26 @@ fn invalid(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Er
 
 #[cfg(test)]
 mod tests {
-    use std::convert::Infallible;
-
-    use http_body_util::Full;
-    use hyper::{server, service::service_fn};
-
     use super::*;
 
-    #[tokio::test]
-    async fn sends_http2_authority_and_streams_the_body() {
-        let (client, peer) = tokio::io::duplex(4096);
-        let server = server::conn::http2::Builder::new(TokioExecutor::new()).serve_connection(
-            TokioIo::new(peer),
-            service_fn(|request: Request<Incoming>| async move {
-                assert_eq!(request.version(), Version::HTTP_2);
-                assert_eq!(request.uri(), "https://example.com:8443/a%2Fb?q=1");
-                assert!(!request.headers().contains_key(header::CONNECTION));
-                Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"body"))))
-            }),
+    #[test]
+    fn keeps_url_credentials_out_of_the_request_target_and_cross_host_redirects() {
+        let url = Url::parse("https://a%6Cice:pa%3Ass@example.test/start#fragment").unwrap();
+        let initial = request(&url, ()).unwrap();
+        assert_eq!(initial.uri(), "https://example.test/start");
+        assert_eq!(
+            initial.headers()[header::AUTHORIZATION],
+            "Basic YWxpY2U6cGE6c3M="
         );
-        let server = tokio::spawn(server);
-        let session = Session::from_stream(client, ([127, 0, 0, 1], 0).into());
-        let url = Url::parse("https://example.com:8443/a%2Fb?q=1#fragment").unwrap();
-        let mut output = Vec::new();
-        let result = request(session, Version::HTTP_2, &url, &mut output).await;
-        server.abort();
-        assert_eq!(result.unwrap(), None);
-        assert_eq!(output, b"body");
+        assert!(initial.headers()[header::AUTHORIZATION].is_sensitive());
+        assert_eq!(initial.headers()[header::ACCEPT_ENCODING], "gzip");
+
+        let relative = request(&url.join("/next").unwrap(), ()).unwrap();
+        assert_eq!(
+            relative.headers()[header::AUTHORIZATION],
+            initial.headers()[header::AUTHORIZATION]
+        );
+        let other = request(&url.join("//other.test/next").unwrap(), ()).unwrap();
+        assert!(!other.headers().contains_key(header::AUTHORIZATION));
     }
 }

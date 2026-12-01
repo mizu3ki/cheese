@@ -103,6 +103,21 @@ impl Outbounds {
         }
     }
 
+    pub fn require_direct_udp(&self, index: usize) -> io::Result<()> {
+        let outbound = &self.0[index];
+        if !matches!(outbound.kind, OutboundKind::Direct) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "outbound {:?} does not support UDP required by HTTP/3",
+                    outbound.tag
+                ),
+            ));
+        }
+        tracing::debug!(outbound = outbound.tag, "using direct UDP for HTTP/3");
+        Ok(())
+    }
+
     pub async fn connect_tcp(
         &self,
         dialer: &impl Dialer,

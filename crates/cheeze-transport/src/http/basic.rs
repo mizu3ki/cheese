@@ -29,7 +29,14 @@ pub(super) fn authenticate_request<'a>(
 
 pub(super) fn authorization(credentials: &Credentials) -> io::Result<HeaderValue> {
     credentials.validate_http_basic()?;
-    let message = format!("{}:{}", credentials.username, credentials.password);
+    encode_authorization(credentials.username.bytes(), credentials.password.bytes())
+}
+
+pub(super) fn encode_authorization(
+    username: impl Iterator<Item = u8>,
+    password: impl Iterator<Item = u8>,
+) -> io::Result<HeaderValue> {
+    let message = username.chain(*b":").chain(password).collect::<Vec<_>>();
     let mut value = HeaderValue::from_str(&format!("Basic {}", STANDARD.encode(message)))
         .map_err(io::Error::other)?;
     value.set_sensitive(true);

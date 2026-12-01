@@ -29,7 +29,7 @@ pub(super) struct ToolsArgs {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Fetch one or more HTTP(S) URLs and write the response bodies to stdout.
+    /// Fetch HTTP, HTTPS or http3:// URLs and write the response bodies to stdout.
     Fetch {
         #[command(flatten)]
         config: ConfigArgs,
