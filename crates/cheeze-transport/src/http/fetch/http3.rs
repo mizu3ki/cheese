@@ -1,4 +1,4 @@
-use std::{collections::HashMap, io, net::SocketAddr, sync::Arc};
+use std::{collections::HashMap, io, net::SocketAddr, sync::Arc, time::Duration};
 
 use bytes::{Buf, Bytes};
 use futures_util::stream;
@@ -14,13 +14,11 @@ use tokio::{
 };
 use url::Url;
 
-use super::{
-    HANDSHAKE_TIMEOUT, RESPONSE_HEADER_TIMEOUT, destination, invalid, redirect, request, tls_name,
-    write_body,
-};
+use super::{destination, invalid, redirect, request, tls_name, write_body};
 use crate::tcp::Destination;
 
 type Sender = SendRequest<h3_quinn::OpenStreams, Bytes>;
+const QUIC_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
 pub(super) struct Client {
@@ -51,30 +49,28 @@ impl Client {
     pub(super) async fn request(
         &self,
         url: &Url,
+        referer: Option<&str>,
         output: &mut (impl AsyncWrite + Unpin),
     ) -> io::Result<Option<Url>> {
         let target = destination(url)?;
-        let request = request(url, ())?;
+        let request = request(url, referer, ())?;
         let authority = request
             .uri()
             .authority()
             .cloned()
             .ok_or_else(|| invalid("URL has no host"))?;
         let mut sender = self.sender(authority, target, tls_name(url)).await?;
-        let headers = async {
-            let mut stream = sender
-                .send_request(request)
-                .await
-                .map_err(io::Error::other)?;
-            stream.finish().await.map_err(io::Error::other)?;
-            loop {
-                let response = stream.recv_response().await.map_err(io::Error::other)?;
-                if !response.status().is_informational() {
-                    return Ok::<_, io::Error>((stream, response));
-                }
+        let mut stream = sender
+            .send_request(request)
+            .await
+            .map_err(io::Error::other)?;
+        stream.finish().await.map_err(io::Error::other)?;
+        let response = loop {
+            let response = stream.recv_response().await.map_err(io::Error::other)?;
+            if !response.status().is_informational() {
+                break response;
             }
         };
-        let (mut stream, response) = timeout(RESPONSE_HEADER_TIMEOUT, headers).await??;
         if let Some(redirect) = redirect(url, response.status(), response.headers())? {
             stream.stop_sending(Code::H3_REQUEST_CANCELLED);
             return Ok(Some(redirect));
@@ -115,14 +111,10 @@ impl Client {
                 Ok::<_, io::Error>(ClientConfig::new(Arc::new(crypto)))
             })
             .await?;
-        let (endpoint, connection) =
-            timeout(HANDSHAKE_TIMEOUT, connect(config, target, server_name)).await??;
-        let (mut driver, sender) = timeout(
-            HANDSHAKE_TIMEOUT,
-            h3::client::new(h3_quinn::Connection::new(connection.clone())),
-        )
-        .await?
-        .map_err(io::Error::other)?;
+        let (endpoint, connection) = connect(config, target, server_name).await?;
+        let (mut driver, sender) = h3::client::new(h3_quinn::Connection::new(connection.clone()))
+            .await
+            .map_err(io::Error::other)?;
         let driver = tokio::spawn(async move {
             driver.wait_idle().await;
         });
@@ -178,10 +170,11 @@ async fn connect_addr(
         SocketAddr::V6(_) => ([0; 8], 0).into(),
     };
     let endpoint = Endpoint::client(local)?;
-    let connection = endpoint
+    let connecting = endpoint
         .connect_with(config, remote, server_name)
-        .map_err(io::Error::other)?
-        .await
+        .map_err(io::Error::other)?;
+    let connection = timeout(QUIC_HANDSHAKE_TIMEOUT, connecting)
+        .await?
         .map_err(|error| io::Error::other(format!("QUIC handshake with {remote}: {error}")))?;
     Ok((endpoint, connection))
 }

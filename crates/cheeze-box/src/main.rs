@@ -8,10 +8,22 @@ use cheeze_engine::config::Config;
 use clap::{Args, Parser, Subcommand};
 
 #[derive(Parser)]
-#[command(version)]
+#[command(version, color = clap::ColorChoice::Never)]
 struct Cli {
     #[command(flatten)]
     config: ConfigArgs,
+
+    /// Disable color output. Output is already plain text.
+    #[arg(
+        id = "disable_color",
+        long = "disable-color",
+        global = true,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        overrides_with = "disable_color"
+    )]
+    _disable_color: Option<bool>,
 
     #[command(subcommand)]
     command: Command,
@@ -79,6 +91,27 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accepts_disable_color_at_every_fetch_command_level() {
+        for index in 1..=3 {
+            let mut args = vec!["cheeze-box", "tools", "fetch", "http://localhost/"];
+            args.insert(index, "--disable-color");
+            assert_eq!(
+                Cli::try_parse_from(args).unwrap()._disable_color,
+                Some(true)
+            );
+        }
+        let cli = Cli::try_parse_from([
+            "cheeze-box",
+            "tools",
+            "fetch",
+            "--disable-color=false",
+            "http://localhost/",
+        ])
+        .unwrap();
+        assert_eq!(cli._disable_color, Some(false));
+    }
 
     #[test]
     fn keeps_configuration_paths_from_both_sides_of_check() {

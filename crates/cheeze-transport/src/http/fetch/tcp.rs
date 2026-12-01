@@ -16,19 +16,13 @@ use hyper_util::{
         Client as HyperClient,
         connect::{Connected, Connection},
     },
-    rt::{TokioExecutor, TokioIo, TokioTimer},
+    rt::{TokioExecutor, TokioIo},
 };
-use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf},
-    time::timeout,
-};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tower_service::Service;
 use url::Url;
 
-use super::{
-    HANDSHAKE_TIMEOUT, RESPONSE_HEADER_TIMEOUT, destination, invalid, redirect, request, tls_name,
-    write_body,
-};
+use super::{destination, invalid, redirect, request, tls_name, write_body};
 use crate::{
     http::tls::{fetch_tls, secure_session},
     tcp::{Dialer, Session},
@@ -42,7 +36,7 @@ impl<D: Dialer + Clone + 'static> Client<D> {
     pub(super) fn new(dialer: D) -> Self {
         Self(
             HyperClient::builder(TokioExecutor::new())
-                .pool_timer(TokioTimer::new())
+                .pool_idle_timeout(None)
                 .pool_max_idle_per_host(2)
                 .build(Connector(dialer)),
         )
@@ -51,24 +45,23 @@ impl<D: Dialer + Clone + 'static> Client<D> {
     pub(super) async fn request(
         &self,
         url: &Url,
+        referer: Option<&str>,
         output: &mut (impl AsyncWrite + Unpin),
     ) -> io::Result<Option<Url>> {
-        let request = request(url, Empty::new())?;
-        let response = timeout(RESPONSE_HEADER_TIMEOUT, self.0.request(request))
-            .await?
-            .map_err(|error| {
-                // The client error's display omits details about the failed outbound hop.
-                let cause = std::error::Error::source(&error);
-                match cause {
-                    Some(cause) => io::Error::new(
-                        cause
-                            .downcast_ref::<io::Error>()
-                            .map_or(io::ErrorKind::Other, io::Error::kind),
-                        format!("{error}: {cause}"),
-                    ),
-                    None => io::Error::other(error),
-                }
-            })?;
+        let request = request(url, referer, Empty::new())?;
+        let response = self.0.request(request).await.map_err(|error| {
+            // The client error's display omits details about the failed outbound hop.
+            let cause = std::error::Error::source(&error);
+            match cause {
+                Some(cause) => io::Error::new(
+                    cause
+                        .downcast_ref::<io::Error>()
+                        .map_or(io::ErrorKind::Other, io::Error::kind),
+                    format!("{error}: {cause}"),
+                ),
+                None => io::Error::other(error),
+            }
+        })?;
         let (parts, body) = response.into_parts();
         if let Some(redirect) = redirect(url, parts.status, &parts.headers)? {
             if body.size_hint().lower() <= REDIRECT_BODY_LIMIT as u64 {
@@ -84,16 +77,13 @@ impl<D: Dialer + Clone + 'static> Client<D> {
 
 async fn discard_redirect_body(mut body: impl futures_util::TryStream<Ok = Bytes> + Unpin) {
     // A short redirect response can be drained so the TCP connection stays reusable.
-    let drain = async {
-        let mut total = 0;
-        while let Ok(Some(bytes)) = body.try_next().await {
-            total += bytes.len();
-            if total > REDIRECT_BODY_LIMIT {
-                break;
-            }
+    let mut total = 0;
+    while let Ok(Some(bytes)) = body.try_next().await {
+        total += bytes.len();
+        if total >= REDIRECT_BODY_LIMIT {
+            break;
         }
-    };
-    let _ = timeout(RESPONSE_HEADER_TIMEOUT, drain).await;
+    }
 }
 
 #[derive(Clone)]
@@ -116,7 +106,7 @@ impl<D: Dialer + Clone + 'static> Service<Uri> for Connector<D> {
             let session = dialer.connect(&target).await?;
             let (session, version) = if url.scheme() == "https" {
                 let tls = fetch_tls(tls_name(&url))?;
-                timeout(HANDSHAKE_TIMEOUT, secure_session(session, &tls)).await??
+                secure_session(session, &tls).await?
             } else {
                 (session, Version::HTTP_11)
             };
@@ -233,7 +223,7 @@ mod tests {
         let url = Url::parse("https://example.com:8443/a%2Fb?q=1#ignored").unwrap();
         for _ in 0..2 {
             let response = client
-                .request(request(&url, Empty::new()).unwrap())
+                .request(request(&url, None, Empty::new()).unwrap())
                 .await
                 .unwrap();
             assert_eq!(

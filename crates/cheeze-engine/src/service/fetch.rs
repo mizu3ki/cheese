@@ -24,7 +24,7 @@ struct OutboundDialer {
 impl Dialer for OutboundDialer {
     async fn connect(&self, destination: &Destination) -> io::Result<Session> {
         self.outbounds
-            .connect_tcp(&SystemDialer, self.outbound, destination)
+            .connect_tcp_for_fetch(&SystemDialer, self.outbound, destination)
             .await
     }
 }

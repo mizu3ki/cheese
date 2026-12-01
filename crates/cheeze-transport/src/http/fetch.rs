@@ -1,7 +1,7 @@
 mod http3;
 mod tcp;
 
-use std::{io, net::SocketAddr, pin::pin, time::Duration};
+use std::{io, net::SocketAddr, pin::pin};
 
 use async_compression::tokio::bufread::GzipDecoder;
 use futures_util::{Stream, TryStreamExt};
@@ -14,8 +14,6 @@ use url::{Host, Position, Url};
 use super::basic;
 use crate::tcp::{Destination, Dialer};
 
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-const RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_REQUESTS: usize = 10;
 
 /// Fetches URLs through one TCP dialer and keeps connections between requests.
@@ -40,8 +38,8 @@ impl<D: Dialer + Clone + 'static> FetchClient<D> {
             Url::parse(url)
         }
         .map_err(invalid)?;
-        follow_redirects(url, output, async |url, output| {
-            self.tcp.request(url, output).await
+        follow_redirects(url, output, async |url, referer, output| {
+            self.tcp.request(url, referer, output).await
         })
         .await
     }
@@ -59,11 +57,11 @@ impl<D: Dialer + Clone + 'static> FetchClient<D> {
             .ok_or_else(|| invalid("expected an http3:// URL"))?;
         // HTTP/3 uses the https scheme in the request and when resolving redirects.
         let url = Url::parse(&format!("https://{authority_and_path}")).map_err(invalid)?;
-        follow_redirects(url, output, async |url, output| {
+        follow_redirects(url, output, async |url, referer, output| {
             if url.scheme() != "https" {
                 return Err(invalid("HTTP/3 redirects must use HTTPS"));
             }
-            self.http3.request(url, output).await
+            self.http3.request(url, referer, output).await
         })
         .await
     }
@@ -72,11 +70,15 @@ impl<D: Dialer + Clone + 'static> FetchClient<D> {
 async fn follow_redirects<W: AsyncWrite + Unpin>(
     mut url: Url,
     output: &mut W,
-    mut request: impl AsyncFnMut(&Url, &mut W) -> io::Result<Option<Url>>,
+    mut request: impl AsyncFnMut(&Url, Option<&str>, &mut W) -> io::Result<Option<Url>>,
 ) -> io::Result<()> {
+    let mut referer = None;
     for _ in 0..MAX_REQUESTS {
-        match request(&url, output).await? {
-            Some(redirect) => url = redirect,
+        match request(&url, referer.as_deref(), output).await? {
+            Some(redirect) => {
+                referer = redirect_referer(&url, &redirect);
+                url = redirect;
+            }
             None => return Ok(()),
         }
     }
@@ -107,12 +109,24 @@ fn destination(url: &Url) -> io::Result<Destination> {
     )
 }
 
-fn request<B>(url: &Url, body: B) -> io::Result<Request<B>> {
-    let authority = &url[Position::BeforeHost..Position::AfterPort];
-    let path = &url[Position::BeforePath..Position::AfterQuery];
-    let mut request = Request::get(format!("{}://{authority}{path}", url.scheme()))
+fn url_without_userinfo(url: &Url, end: Position) -> String {
+    format!("{}://{}", url.scheme(), &url[Position::BeforeHost..end])
+}
+
+fn redirect_referer(previous: &Url, next: &Url) -> Option<String> {
+    if previous.scheme() == "https" && next.scheme() == "http" {
+        return None;
+    }
+    Some(url_without_userinfo(previous, Position::AfterFragment))
+}
+
+fn request<B>(url: &Url, referer: Option<&str>, body: B) -> io::Result<Request<B>> {
+    let mut request = Request::get(url_without_userinfo(url, Position::AfterQuery))
         .header(header::USER_AGENT, "curl/7.88.0")
         .header(header::ACCEPT_ENCODING, "gzip");
+    if let Some(referer) = referer {
+        request = request.header(header::REFERER, referer);
+    }
     if !url.username().is_empty() || url.password().is_some() {
         let value = basic::encode_authorization(
             percent_decode_str(url.username()),
@@ -172,10 +186,48 @@ fn invalid(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Er
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn sends_the_previous_url_as_referer_except_on_https_downgrade() {
+        let urls = [
+            "https://alice:secret@first.test/start?q=1#section",
+            "https://second.test/next",
+            "http://second.test/downgrade",
+            "http://second.test/final",
+        ]
+        .map(|url| Url::parse(url).unwrap());
+        let expected = [
+            None,
+            Some("https://first.test/start?q=1#section"),
+            None,
+            Some("http://second.test/downgrade"),
+        ];
+        let mut hops = 0;
+        follow_redirects(
+            urls[0].clone(),
+            &mut async_io::sink(),
+            async |url, referer, _| {
+                assert_eq!(url, &urls[hops]);
+                let request = request(url, referer, ())?;
+                assert_eq!(
+                    request
+                        .headers()
+                        .get(header::REFERER)
+                        .map(|value| value.to_str().unwrap()),
+                    expected[hops],
+                );
+                hops += 1;
+                Ok(urls.get(hops).cloned())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(hops, urls.len());
+    }
+
     #[test]
     fn keeps_url_credentials_out_of_the_request_target_and_cross_host_redirects() {
         let url = Url::parse("https://a%6Cice:pa%3Ass@example.test/start#fragment").unwrap();
-        let initial = request(&url, ()).unwrap();
+        let initial = request(&url, None, ()).unwrap();
         assert_eq!(initial.uri(), "https://example.test/start");
         assert_eq!(
             initial.headers()[header::AUTHORIZATION],
@@ -184,12 +236,12 @@ mod tests {
         assert!(initial.headers()[header::AUTHORIZATION].is_sensitive());
         assert_eq!(initial.headers()[header::ACCEPT_ENCODING], "gzip");
 
-        let relative = request(&url.join("/next").unwrap(), ()).unwrap();
+        let relative = request(&url.join("/next").unwrap(), None, ()).unwrap();
         assert_eq!(
             relative.headers()[header::AUTHORIZATION],
             initial.headers()[header::AUTHORIZATION]
         );
-        let other = request(&url.join("//other.test/next").unwrap(), ()).unwrap();
+        let other = request(&url.join("//other.test/next").unwrap(), None, ()).unwrap();
         assert!(!other.headers().contains_key(header::AUTHORIZATION));
     }
 }

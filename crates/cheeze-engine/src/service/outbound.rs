@@ -5,12 +5,15 @@ use cheeze_transport::{
     http, socks5,
     tcp::{Destination, Dialer, Session},
 };
+use tokio::time::timeout;
 
 use crate::config::{OutboundConfig, OutboundKind};
 
 use super::invalid;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const FETCH_SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
+const FETCH_PROXY_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub(super) struct Outbounds(Vec<Outbound>);
 
@@ -46,6 +49,23 @@ impl Outbound {
             detour,
             tls,
         })
+    }
+
+    async fn handshake(&self, session: Session, destination: &Destination) -> io::Result<Session> {
+        match &self.kind {
+            OutboundKind::Direct => Ok(session),
+            OutboundKind::Socks5 { credentials, .. } => {
+                socks5::connect_over_with_auth(session, destination, credentials.as_ref()).await
+            }
+            OutboundKind::Http { credentials, .. } => match &self.tls {
+                Some(tls) => {
+                    http::connect_over_tls(session, destination, credentials.as_ref(), tls).await
+                }
+                None => {
+                    http::connect_over_with_auth(session, destination, credentials.as_ref()).await
+                }
+            },
+        }
     }
 }
 
@@ -124,7 +144,27 @@ impl Outbounds {
         index: usize,
         target: &Destination,
     ) -> io::Result<Session> {
-        tokio::time::timeout(CONNECT_TIMEOUT, self.connect_chain(dialer, index, target)).await?
+        timeout(
+            CONNECT_TIMEOUT,
+            self.connect_chain(dialer, index, target, CONNECT_TIMEOUT, CONNECT_TIMEOUT),
+        )
+        .await?
+    }
+
+    pub async fn connect_tcp_for_fetch(
+        &self,
+        dialer: &impl Dialer,
+        index: usize,
+        target: &Destination,
+    ) -> io::Result<Session> {
+        self.connect_chain(
+            dialer,
+            index,
+            target,
+            FETCH_SOCKET_TIMEOUT,
+            FETCH_PROXY_HANDSHAKE_TIMEOUT,
+        )
+        .await
     }
 
     async fn connect_chain(
@@ -132,6 +172,8 @@ impl Outbounds {
         dialer: &impl Dialer,
         index: usize,
         target: &Destination,
+        socket_timeout: Duration,
+        handshake_timeout: Duration,
     ) -> io::Result<Session> {
         // Walk from the selected outbound back to the socket dial, then apply
         // handshakes in wire order on that same connection.
@@ -151,29 +193,14 @@ impl Outbounds {
             outbound = &self.0[detour];
         }
         tracing::debug!(outbound = outbound.tag, "dialing outbound socket");
-        let mut session = dialer
-            .connect(destination)
-            .await
+        let mut session = timeout(socket_timeout, dialer.connect(destination))
+            .await?
             .map_err(|error| hop_error(error, &outbound.tag, "dial"))?;
         for (hop, destination) in hops.into_iter().rev() {
             tracing::debug!(outbound = hop.tag, "establishing outbound tunnel");
-            session = match &hop.kind {
-                OutboundKind::Direct => continue,
-                OutboundKind::Socks5 { credentials, .. } => {
-                    socks5::connect_over_with_auth(session, destination, credentials.as_ref()).await
-                }
-                OutboundKind::Http { credentials, .. } => match &hop.tls {
-                    Some(tls) => {
-                        http::connect_over_tls(session, destination, credentials.as_ref(), tls)
-                            .await
-                    }
-                    None => {
-                        http::connect_over_with_auth(session, destination, credentials.as_ref())
-                            .await
-                    }
-                },
-            }
-            .map_err(|error| hop_error(error, &hop.tag, "handshake"))?;
+            session = timeout(handshake_timeout, hop.handshake(session, destination))
+                .await?
+                .map_err(|error| hop_error(error, &hop.tag, "handshake"))?;
         }
         Ok(session)
     }
