@@ -12,7 +12,10 @@ use tokio_util::io::StreamReader;
 use url::{Host, Position, Url};
 
 use super::basic;
-use crate::tcp::{Destination, Dialer};
+use crate::{
+    tcp::{Destination, Dialer},
+    udp,
+};
 
 const MAX_REQUESTS: usize = 10;
 
@@ -20,13 +23,15 @@ const MAX_REQUESTS: usize = 10;
 pub struct FetchClient<D> {
     tcp: tcp::Client<D>,
     http3: http3::Client,
+    dialer: D,
 }
 
 impl<D: Dialer + Clone + 'static> FetchClient<D> {
     pub fn new(dialer: D) -> Self {
         Self {
-            tcp: tcp::Client::new(dialer),
+            tcp: tcp::Client::new(dialer.clone()),
             http3: http3::Client::default(),
+            dialer,
         }
     }
 
@@ -44,12 +49,15 @@ impl<D: Dialer + Clone + 'static> FetchClient<D> {
         .await
     }
 
-    /// Streams a GET response for an explicit http3:// URL via direct UDP.
-    pub async fn fetch_http3_direct(
+    /// Streams a GET response for an explicit http3:// URL via the configured UDP path.
+    pub async fn fetch_http3(
         &self,
         url: &str,
         output: &mut (impl AsyncWrite + Unpin),
-    ) -> io::Result<()> {
+    ) -> io::Result<()>
+    where
+        D: udp::Dialer,
+    {
         let authority_and_path = url
             .split_once("://")
             .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("http3"))
@@ -61,7 +69,7 @@ impl<D: Dialer + Clone + 'static> FetchClient<D> {
             if url.scheme() != "https" {
                 return Err(invalid("HTTP/3 redirects must use HTTPS"));
             }
-            self.http3.request(url, referer, output).await
+            self.http3.request(url, referer, output, &self.dialer).await
         })
         .await
     }

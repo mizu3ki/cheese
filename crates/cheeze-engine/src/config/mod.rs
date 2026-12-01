@@ -15,7 +15,7 @@ pub use merge::MergeError;
 use serde_json::{Map, Value};
 pub use service::{
     InboundConfig, InboundKind, InboundTlsConfig, OutboundConfig, OutboundKind, OutboundTlsConfig,
-    ServiceConfig, ServiceConfigError,
+    ServiceConfig, ServiceConfigError, Socks5Network,
 };
 pub(crate) use service::{decode_outbounds, route_final};
 

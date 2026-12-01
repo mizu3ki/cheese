@@ -1,4 +1,8 @@
-//! SOCKS5 authentication negotiation and TCP CONNECT framing.
+//! SOCKS5 authentication, TCP CONNECT and UDP ASSOCIATE.
+
+mod udp;
+
+pub use udp::{UdpAssociation, udp_associate};
 
 use std::{
     future::Future,
@@ -97,10 +101,39 @@ pub async fn connect_over_with_auth(
     target: &Destination,
     credentials: Option<&Credentials>,
 ) -> io::Result<Session> {
+    let bound = match send_command(&mut stream, 1, "CONNECT", target, credentials).await? {
+        Destination::Ip(address) => Some(address),
+        Destination::Domain(..) => None,
+    };
+    stream.set_bound_addr(bound);
+    Ok(stream)
+}
+
+async fn send_command(
+    stream: &mut Session,
+    command: u8,
+    name: &str,
+    target: &Destination,
+    credentials: Option<&Credentials>,
+) -> io::Result<Destination> {
     let mut request = Vec::with_capacity(22);
-    request.extend([VERSION, 1, 0]);
+    request.extend([VERSION, command, 0]);
+    encode_address(&mut request, target)?;
+    negotiate_outbound(stream, credentials).await?;
+    stream.write_all(&request).await?;
+    let [version, code, reserved, address_type] = read_array(stream).await?;
+    if version != VERSION || reserved != 0 {
+        return Err(invalid("invalid SOCKS5 command response"));
+    }
+    if code != 0 {
+        return Err(connect_error(code, name));
+    }
+    read_address(stream, address_type).await
+}
+
+fn encode_address(request: &mut Vec<u8>, target: &Destination) -> io::Result<()> {
     match target {
-        Destination::Ip(address) => encode_ip(&mut request, *address),
+        Destination::Ip(address) => encode_ip(request, *address),
         Destination::Domain(host, port) => {
             let length = u8::try_from(host.len())
                 .ok()
@@ -111,21 +144,7 @@ pub async fn connect_over_with_auth(
             request.extend(port.to_be_bytes());
         }
     }
-    negotiate_outbound(&mut stream, credentials).await?;
-    stream.write_all(&request).await?;
-    let [version, code, reserved, address_type] = read_array(&mut stream).await?;
-    if version != VERSION || reserved != 0 {
-        return Err(invalid("invalid SOCKS5 CONNECT response"));
-    }
-    if code != 0 {
-        return Err(connect_error(code));
-    }
-    let bound = match read_address(&mut stream, address_type).await? {
-        Destination::Ip(address) => Some(address),
-        Destination::Domain(..) => None,
-    };
-    stream.set_bound_addr(bound);
-    Ok(stream)
+    Ok(())
 }
 
 async fn negotiate_outbound(
@@ -166,7 +185,7 @@ async fn negotiate_outbound(
     Ok(())
 }
 
-fn connect_error(code: u8) -> io::Error {
+fn connect_error(code: u8, command: &str) -> io::Error {
     let kind = match code {
         2 => io::ErrorKind::PermissionDenied,
         3 => io::ErrorKind::NetworkUnreachable,
@@ -176,7 +195,7 @@ fn connect_error(code: u8) -> io::Error {
     };
     io::Error::new(
         kind,
-        format!("SOCKS5 proxy rejected CONNECT with code {code}"),
+        format!("SOCKS5 proxy rejected {command} with code {code}"),
     )
 }
 

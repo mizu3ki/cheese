@@ -3,6 +3,7 @@ use std::{io, sync::Arc};
 use cheeze_transport::{
     http,
     tcp::{Destination, Dialer, Session, SystemDialer},
+    udp,
 };
 use tokio::io::AsyncWrite;
 
@@ -11,7 +12,6 @@ use crate::config::{Config, decode_outbounds, route_final};
 
 /// Fetches URLs through a configured outbound without binding proxy listeners.
 pub struct FetchClient {
-    dialer: OutboundDialer,
     client: http::FetchClient<OutboundDialer>,
 }
 
@@ -26,6 +26,12 @@ impl Dialer for OutboundDialer {
         self.outbounds
             .connect_tcp_for_fetch(&SystemDialer, self.outbound, destination)
             .await
+    }
+}
+
+impl udp::Dialer for OutboundDialer {
+    async fn open_udp(&self) -> io::Result<udp::Outbound> {
+        self.outbounds.open_udp(&SystemDialer, self.outbound).await
     }
 }
 
@@ -44,8 +50,8 @@ impl FetchClient {
             outbounds: Arc::new(outbounds),
             outbound,
         };
-        let client = http::FetchClient::new(dialer.clone());
-        Ok(Self { dialer, client })
+        let client = http::FetchClient::new(dialer);
+        Ok(Self { client })
     }
 
     /// Streams the final response body into the supplied writer.
@@ -54,10 +60,7 @@ impl FetchClient {
             .split_once(':')
             .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("http3"))
         {
-            self.dialer
-                .outbounds
-                .require_direct_udp(self.dialer.outbound)?;
-            return self.client.fetch_http3_direct(url, output).await;
+            return self.client.fetch_http3(url, output).await;
         }
         self.client.fetch(url, output).await
     }
@@ -73,13 +76,18 @@ mod tests {
             r#"{
                 "outbounds": [
                     {"type":"http","tag":"web","server":"invalid.example","server_port":8080},
-                    {"type":"socks","tag":"socks","server":"invalid.example","server_port":1080}
+                    {"type":"socks","tag":"socks","server":"invalid.example","server_port":1080,"network":"tcp"},
+                    {"type":"socks","tag":"chain","server":"invalid.example","server_port":1080,"detour":"web"}
                 ],
                 "route": {"final":"web"}
             }"#,
         )
         .unwrap();
-        for (selected, rejected_tag) in [(None, "web"), (Some("socks"), "socks")] {
+        for (selected, rejected_tag) in [
+            (None, "web"),
+            (Some("socks"), "socks"),
+            (Some("chain"), "chain"),
+        ] {
             let fetch = FetchClient::new(&config, selected).unwrap();
             let mut output = Vec::new();
             let error = fetch

@@ -4,10 +4,11 @@ use cheeze_tls::Client;
 use cheeze_transport::{
     http, socks5,
     tcp::{Destination, Dialer, Session},
+    udp,
 };
 use tokio::time::timeout;
 
-use crate::config::{OutboundConfig, OutboundKind};
+use crate::config::{OutboundConfig, OutboundKind, Socks5Network};
 
 use super::invalid;
 
@@ -123,19 +124,39 @@ impl Outbounds {
         }
     }
 
-    pub fn require_direct_udp(&self, index: usize) -> io::Result<()> {
+    pub async fn open_udp(&self, dialer: &impl Dialer, index: usize) -> io::Result<udp::Outbound> {
         let outbound = &self.0[index];
-        if !matches!(outbound.kind, OutboundKind::Direct) {
-            return Err(io::Error::new(
+        match &outbound.kind {
+            OutboundKind::Direct => Ok(udp::Outbound::Direct),
+            OutboundKind::Socks5 {
+                server,
+                credentials,
+                network,
+            } if *network != Socks5Network::Tcp
+                && outbound
+                    .detour
+                    .is_none_or(|index| matches!(self.0[index].kind, OutboundKind::Direct)) =>
+            {
+                tracing::debug!(outbound = outbound.tag, "opening SOCKS5 UDP association");
+                let control = timeout(FETCH_SOCKET_TIMEOUT, dialer.connect(server))
+                    .await?
+                    .map_err(|error| hop_error(error, &outbound.tag, "dial"))?;
+                let association = timeout(
+                    FETCH_PROXY_HANDSHAKE_TIMEOUT,
+                    socks5::udp_associate(control, credentials.as_ref()),
+                )
+                .await?
+                .map_err(|error| hop_error(error, &outbound.tag, "UDP association"))?;
+                Ok(udp::Outbound::Socks5(association))
+            }
+            _ => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 format!(
-                    "outbound {:?} does not support UDP required by HTTP/3",
+                    "outbound {:?} does not support UDP on this path",
                     outbound.tag
                 ),
-            ));
+            )),
         }
-        tracing::debug!(outbound = outbound.tag, "using direct UDP for HTTP/3");
-        Ok(())
     }
 
     pub async fn connect_tcp(
@@ -181,6 +202,18 @@ impl Outbounds {
         let mut outbound = &self.0[index];
         let mut destination = target;
         loop {
+            if matches!(
+                outbound.kind,
+                OutboundKind::Socks5 {
+                    network: Socks5Network::Udp,
+                    ..
+                }
+            ) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!("outbound {:?} does not support TCP", outbound.tag),
+                ));
+            }
             if let OutboundKind::Socks5 { server, .. } | OutboundKind::Http { server, .. } =
                 &outbound.kind
             {
@@ -334,6 +367,7 @@ mod tests {
                 kind: OutboundKind::Socks5 {
                     server: Destination::Ip(entry),
                     credentials: None,
+                    network: Socks5Network::Both,
                 },
                 detour: None,
                 tls: None,

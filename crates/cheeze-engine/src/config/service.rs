@@ -69,11 +69,19 @@ pub enum OutboundKind {
     Socks5 {
         server: Destination,
         credentials: Option<Credentials>,
+        network: Socks5Network,
     },
     Http {
         server: Destination,
         credentials: Option<Credentials>,
     },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Socks5Network {
+    Tcp,
+    Udp,
+    Both,
 }
 
 #[derive(Debug)]
@@ -220,20 +228,10 @@ fn outbound_kind(fields: &Map<String, Value>, path: &str) -> DecodeResult<Outbou
             if !matches!(string(fields, "version")?, None | Some("" | "5")) {
                 return Err(invalid(format!("{path}.version: expected SOCKS version 5")));
             }
-            let tcp = match section_field(fields, "network") {
-                None | Some(Value::Null) => true,
-                Some(Value::String(name)) => matches!(name.as_str(), "" | "tcp"),
-                Some(Value::Array(networks)) => {
-                    matches!(networks.as_slice(), [network] if network.as_str() == Some("tcp"))
-                }
-                _ => false,
-            };
-            if !tcp {
-                return Err(invalid(format!("{path}.network: expected tcp")));
-            }
             Ok(OutboundKind::Socks5 {
                 server: server(fields, path)?,
                 credentials: credentials(fields, path, Credentials::validate_socks5)?,
+                network: socks_network(section_field(fields, "network"), path)?,
             })
         }
         Some("http") => {
@@ -260,6 +258,35 @@ fn outbound_kind(fields: &Map<String, Value>, path: &str) -> DecodeResult<Outbou
             "{path}.type: expected direct, socks or http"
         ))),
     }
+}
+
+fn socks_network(value: Option<&Value>, path: &str) -> DecodeResult<Socks5Network> {
+    let invalid_network = || {
+        invalid(format!(
+            "{path}.network: expected tcp, udp, or an array of both"
+        ))
+    };
+    let entries = match value {
+        None | Some(Value::Null) => &[],
+        Some(Value::String(name)) if name.is_empty() => &[],
+        Some(value @ Value::String(_)) => std::slice::from_ref(value),
+        Some(Value::Array(entries)) => entries,
+        _ => return Err(invalid_network()),
+    };
+    let mut tcp = false;
+    let mut udp = false;
+    for entry in entries {
+        match entry.as_str() {
+            Some("tcp") => tcp = true,
+            Some("udp") => udp = true,
+            _ => return Err(invalid_network()),
+        }
+    }
+    Ok(match (tcp, udp) {
+        (true, false) => Socks5Network::Tcp,
+        (false, true) => Socks5Network::Udp,
+        _ => Socks5Network::Both,
+    })
 }
 
 fn inbound_tls(fields: &Map<String, Value>, path: &str) -> DecodeResult<Option<InboundTlsConfig>> {
@@ -523,7 +550,7 @@ mod tests {
         assert_eq!(socks.tag, "1");
         assert!(matches!(
             &socks.kind,
-            OutboundKind::Socks5 { server: Destination::Domain(host, 1080), credentials: None }
+            OutboundKind::Socks5 { server: Destination::Domain(host, 1080), credentials: None, .. }
                 if host == "proxy.example"
         ));
     }

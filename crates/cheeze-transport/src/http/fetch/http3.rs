@@ -1,3 +1,5 @@
+mod socks;
+
 use std::{collections::HashMap, io, net::SocketAddr, sync::Arc, time::Duration};
 
 use bytes::{Buf, Bytes};
@@ -15,7 +17,7 @@ use tokio::{
 use url::Url;
 
 use super::{destination, invalid, redirect, request, tls_name, write_body};
-use crate::tcp::Destination;
+use crate::{tcp::Destination, udp};
 
 type Sender = SendRequest<h3_quinn::OpenStreams, Bytes>;
 const QUIC_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -51,6 +53,7 @@ impl Client {
         url: &Url,
         referer: Option<&str>,
         output: &mut (impl AsyncWrite + Unpin),
+        dialer: &impl udp::Dialer,
     ) -> io::Result<Option<Url>> {
         let target = destination(url)?;
         let request = request(url, referer, ())?;
@@ -59,7 +62,9 @@ impl Client {
             .authority()
             .cloned()
             .ok_or_else(|| invalid("URL has no host"))?;
-        let mut sender = self.sender(authority, target, tls_name(url)).await?;
+        let mut sender = self
+            .sender(authority, target, tls_name(url), dialer)
+            .await?;
         let mut stream = sender
             .send_request(request)
             .await
@@ -93,6 +98,7 @@ impl Client {
         authority: Authority,
         target: Destination,
         server_name: &str,
+        dialer: &impl udp::Dialer,
     ) -> io::Result<Sender> {
         {
             let mut sessions = self.sessions.lock().await;
@@ -102,6 +108,7 @@ impl Client {
             }
         }
 
+        let path = dialer.open_udp().await?;
         let config = self
             .config
             .get_or_try_init(async || {
@@ -111,7 +118,13 @@ impl Client {
                 Ok::<_, io::Error>(ClientConfig::new(Arc::new(crypto)))
             })
             .await?;
-        let (endpoint, connection) = connect(config, target, server_name).await?;
+        let (endpoint, connection) = match path {
+            udp::Outbound::Direct => connect(config, target, server_name).await?,
+            udp::Outbound::Socks5(association) => {
+                let (endpoint, remote) = socks::endpoint(association, target)?;
+                connect_endpoint(config.clone(), endpoint, remote, server_name).await?
+            }
+        };
         let (mut driver, sender) = h3::client::new(h3_quinn::Connection::new(connection.clone()))
             .await
             .map_err(io::Error::other)?;
@@ -169,7 +182,15 @@ async fn connect_addr(
         SocketAddr::V4(_) => ([0, 0, 0, 0], 0).into(),
         SocketAddr::V6(_) => ([0; 8], 0).into(),
     };
-    let endpoint = Endpoint::client(local)?;
+    connect_endpoint(config, Endpoint::client(local)?, remote, server_name).await
+}
+
+async fn connect_endpoint(
+    config: ClientConfig,
+    endpoint: Endpoint,
+    remote: SocketAddr,
+    server_name: &str,
+) -> io::Result<(Endpoint, Connection)> {
     let connecting = endpoint
         .connect_with(config, remote, server_name)
         .map_err(io::Error::other)?;

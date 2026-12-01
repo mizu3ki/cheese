@@ -116,6 +116,16 @@ impl Session {
     pub fn bound_addr(&self) -> SocketAddr {
         self.bound_addr
     }
+
+    pub(crate) fn socket_addresses(&self) -> io::Result<(SocketAddr, SocketAddr)> {
+        match &self.stream {
+            SessionStream::Tcp(socket) => Ok((socket.local_addr()?, socket.peer_addr()?)),
+            SessionStream::Wrapped(_) => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "SOCKS5 UDP requires a direct TCP control socket",
+            )),
+        }
+    }
 }
 
 impl AsyncRead for Session {
