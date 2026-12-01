@@ -153,7 +153,7 @@ fn reports_unsupported_conditions_and_nested_actions_at_their_rule() {
             "route.rules[0]",
         ),
         (
-            r#"{"dns":{"rules":[{"match_response":true,"server":"local"}]}}"#,
+            r#"{"dns":{"rules":[{"race":true,"match_response":true,"server":"local"}]}}"#,
             "dns.rules[0]",
         ),
         (
@@ -170,4 +170,117 @@ fn reports_unsupported_conditions_and_nested_actions_at_their_rule() {
         let error = RuleProgram::from_config(&config, kind).unwrap_err();
         assert_eq!(error.path, location);
     }
+}
+
+const INLINE_RULE_SETS: &str = r#"{
+  "outbounds":[{"type":"direct","tag":"direct"}],
+  "dns":{"servers":[{"type":"local","tag":"local"}],"rules":[
+    {"rule_set":"query","domain":"outer.example","server":"local"},
+    {"rule_set":"source","rule_set_ip_cidr_match_source":true,"server":"local"}
+  ]},
+  "route":{
+    "rule_set":[
+      {"tag":"single","rules":[{"domain":"inner.example","network":"tcp"}]},
+      {"type":"inline","tag":"multiple","rules":[{"domain":"inner.example"},{"domain":"second.example"}]},
+      {"tag":"inverted","rules":[{"domain":"blocked.example","invert":true}]},
+      {"tag":"logical","rules":[{"type":"logical","mode":"and","rules":[{"domain":"inner.example"},{"network":"tcp"}]}]},
+      {"tag":"port","rules":[{"port":853}]},
+      {"tag":"source","rules":[{"ip_cidr":"192.0.2.0/24","domain":"outer.example"}]},
+      {"tag":"query","rules":[{"domain":"inner.example","query_type":"AAAA"}]}
+    ],
+    "rules":[
+      {"domain":"outer.example","rule_set":"single","outbound":"direct"},
+      {"domain":"outer.example","rule_set":"multiple","outbound":"direct"},
+      {"domain":"invert.example","rule_set":"inverted","outbound":"direct"},
+      {"domain":"outer.example","rule_set":"logical","outbound":"direct"},
+      {"domain":"ports.example","port":53,"rule_set":["single","port"],"outbound":"direct"}
+    ]
+  }
+}"#;
+
+#[test]
+fn inline_rule_set_grouping_depends_on_the_shape_of_each_set() {
+    let config = Config::parse(INLINE_RULE_SETS).unwrap();
+    let program = RuleProgram::from_config(&config, RuleKind::Route).unwrap();
+    let cases = [
+        ("inner.example", Network::Tcp, 443, Some(0)),
+        ("outer.example", Network::Tcp, 443, Some(0)),
+        ("outer.example", Network::Udp, 443, None),
+        ("second.example", Network::Udp, 443, None),
+        ("invert.example", Network::Udp, 443, Some(2)),
+        ("ports.example", Network::Udp, 853, Some(4)),
+        ("unrelated.example", Network::Udp, 853, None),
+    ];
+    for (domain, network, destination_port, expected) in cases {
+        let context = MatchContext {
+            domain: Some(domain),
+            network: Some(network),
+            destination_port,
+            ..Default::default()
+        };
+        let step = program.cursor().advance(&context);
+        match expected {
+            Some(index) => {
+                match_at(step, index, ActionKind::Route);
+            }
+            None => assert!(
+                matches!(step, Some(Step::Final(None))),
+                "{domain}: {step:?}"
+            ),
+        }
+    }
+}
+
+#[test]
+fn dns_reuses_inline_sets_and_applies_source_cidr_only_inside_the_set() {
+    let config = Config::parse(INLINE_RULE_SETS).unwrap();
+    let program = RuleProgram::from_config(&config, RuleKind::Dns).unwrap();
+    let mut context = MatchContext {
+        domain: Some("outer.example"),
+        dns_query_type: Some(DnsQueryType::Aaaa),
+        ..Default::default()
+    };
+    match_at(program.cursor().advance(&context), 0, ActionKind::Route);
+
+    context.dns_query_type = Some(DnsQueryType::A);
+    context.destination_ip = Some("192.0.2.9".parse().unwrap());
+    assert!(matches!(
+        program.cursor().advance(&context),
+        Some(Step::Final(None))
+    ));
+    context.source_ip = context.destination_ip.take();
+    match_at(program.cursor().advance(&context), 1, ActionKind::Route);
+}
+
+#[test]
+fn reports_unsupported_inline_fields_and_ruleset_types() {
+    for (definition, location) in [
+        (
+            r#"{"tag":"set","rules":[{"domain":"example.com","action":"reject"}]}"#,
+            "route.rule_set[0].rules[0]",
+        ),
+        (
+            r#"{"type":"remote","tag":"set","url":"https://example.com/rules.srs"}"#,
+            "route.rule_set[0]",
+        ),
+    ] {
+        let config = Config::parse(format!(r#"{{"route":{{"rule_set":[{definition}],"rules":[{{"rule_set":"set","outbound":"direct"}}]}}}}"#)).unwrap();
+        let error = RuleProgram::from_config(&config, RuleKind::Route).unwrap_err();
+        assert_eq!(error.path, location);
+    }
+}
+
+#[test]
+fn compiles_ascii_case_variants_of_rule_section_fields() {
+    let config = Config::parse(r#"{"ROUTE":{"RULE_SET":[{"tag":"set","rules":[{"domain":"example.com"}]}],"RULES":[{"rule_set":"set","outbound":"direct"}],"FINAL":"fallback"}}"#).unwrap();
+    let route = RuleProgram::from_config(&config, RuleKind::Route).unwrap();
+    let context = MatchContext {
+        domain: Some("example.com"),
+        ..Default::default()
+    };
+    match_at(route.cursor().advance(&context), 0, ActionKind::Route);
+    assert!(matches!(
+        route.cursor().advance(&MatchContext::default()),
+        Some(Step::Final(Some("fallback")))
+    ));
 }

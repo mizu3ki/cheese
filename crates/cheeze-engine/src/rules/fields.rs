@@ -64,10 +64,11 @@ impl DnsQueryType {
     ];
 
     pub fn from_name(name: &str) -> Option<Self> {
-        Self::NAMED
-            .iter()
-            .find(|(_, known)| *known == name)
-            .map(|(kind, _)| *kind)
+        let names = super::dns_types::RECORD_TYPES;
+        names
+            .binary_search_by_key(&name, |(name, _)| *name)
+            .ok()
+            .map(|index| Self::from(names[index].1))
     }
 
     pub const fn code(self) -> u16 {

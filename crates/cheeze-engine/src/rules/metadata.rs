@@ -1,0 +1,472 @@
+use std::net::IpAddr;
+
+use ipnet::IpNet;
+use regex::{Regex, RegexBuilder};
+use serde_json::Value;
+
+use super::{
+    MatchContext, RuleKind,
+    matcher::{list, prefix, text},
+};
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ProcessMetadata<'a> {
+    pub path: Option<&'a str>,
+    /// Basename as interpreted by the platform supplying the process metadata.
+    pub name: Option<&'a str>,
+    pub package_names: &'a [&'a str],
+    pub user: Option<&'a str>,
+    pub user_id: Option<i32>,
+    pub android: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InterfaceKind {
+    Wifi,
+    Cellular,
+    Ethernet,
+    Other,
+}
+
+impl InterfaceKind {
+    fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "wifi" => Ok(Self::Wifi),
+            "cellular" => Ok(Self::Cellular),
+            "ethernet" => Ok(Self::Ethernet),
+            "other" => Ok(Self::Other),
+            _ => Err(format!("unknown interface type {value:?}")),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Interface<'a> {
+    pub name: &'a str,
+    pub kind: InterfaceKind,
+    pub addresses: &'a [IpNet],
+    pub expensive: bool,
+    pub constrained: bool,
+    pub owned_by_engine: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NetworkMetadata<'a> {
+    pub default: Option<&'a Interface<'a>>,
+    pub available: &'a [Interface<'a>],
+    pub wifi_ssid: Option<&'a str>,
+    pub wifi_bssid: Option<&'a str>,
+}
+
+#[derive(Debug)]
+pub(super) enum MetadataPredicate {
+    Text(TextMatch, Vec<String>),
+    Regex(RegexField, Vec<Regex>),
+    UserId(Vec<i32>),
+    InterfaceType(Vec<InterfaceKind>),
+    NamedInterfaces(Vec<(String, Vec<IpNet>)>),
+    InterfaceTypes(Vec<(InterfaceKind, Vec<IpNet>)>),
+    DefaultAddresses(Vec<IpNet>),
+    Subnet(Vec<IpNet>),
+    IpVersion { version: u8, dns: bool },
+    Flag(Flag, bool),
+}
+
+impl MetadataPredicate {
+    pub(super) fn compile(
+        key: &str,
+        value: &Value,
+        kind: Option<RuleKind>,
+    ) -> Result<Option<Self>, String> {
+        if let Some(field) = TextMatch::for_key(key, kind) {
+            let values = list(value, |value| {
+                let value = text(value)?;
+                if matches!(field, TextMatch::SourceMac) {
+                    hardware_address(value)
+                } else {
+                    Ok(value.to_owned())
+                }
+            })?;
+            return Ok(Some(Self::Text(field, values)));
+        }
+        if let Some(field) = RegexField::for_key(key) {
+            return list(value, compile_regex).map(|patterns| Some(Self::Regex(field, patterns)));
+        }
+        if let Some(flag) = Flag::for_key(key, kind) {
+            return boolean(value).map(|value| Some(Self::Flag(flag, value)));
+        }
+        Ok(Some(match key {
+            "ip_version" if kind.is_some() => Self::IpVersion {
+                version: ip_version(value)?,
+                dns: kind == Some(RuleKind::Dns),
+            },
+            "user_id" if kind.is_some() => Self::UserId(list(value, user_id)?),
+            "network_type" => {
+                Self::InterfaceType(list(value, |value| InterfaceKind::parse(text(value)?))?)
+            }
+            "interface_address" if kind.is_some() => {
+                Self::NamedInterfaces(address_map(value, |key| Ok(key.to_owned()))?)
+            }
+            "network_interface_address" => {
+                Self::InterfaceTypes(address_map(value, InterfaceKind::parse)?)
+            }
+            "default_interface_address" => Self::DefaultAddresses(list(value, prefix)?),
+            "query_client_subnet" if kind == Some(RuleKind::Dns) => {
+                Self::Subnet(list(value, prefix)?)
+            }
+            _ => return Ok(None),
+        }))
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        match self {
+            Self::Text(_, values) => values.is_empty(),
+            Self::Regex(_, values) => values.is_empty(),
+            Self::UserId(values) => values.is_empty(),
+            Self::InterfaceType(values) => values.is_empty(),
+            Self::NamedInterfaces(values) => values.is_empty(),
+            Self::InterfaceTypes(values) => values.is_empty(),
+            Self::DefaultAddresses(values) | Self::Subnet(values) => values.is_empty(),
+            Self::Flag(_, enabled) => !enabled,
+            Self::IpVersion { version, .. } => *version == 0,
+        }
+    }
+
+    pub(super) fn matches(&self, context: &MatchContext<'_>, domain: Option<&str>) -> bool {
+        let interfaces = &context.interfaces;
+        match self {
+            Self::Text(field, values) => field.matches(values, context),
+            Self::Regex(field, patterns) => field.matches(patterns, context, domain),
+            Self::UserId(values) => context
+                .process
+                .user_id
+                .is_some_and(|id| id != -1 && values.contains(&id)),
+            Self::InterfaceType(kinds) => interfaces
+                .default
+                .is_some_and(|interface| kinds.contains(&interface.kind)),
+            Self::NamedInterfaces(items) => items.iter().all(|(name, expected)| {
+                interfaces
+                    .available
+                    .iter()
+                    .find(|interface| interface.name == name)
+                    .is_some_and(|interface| overlaps_any(expected, interface.addresses))
+            }),
+            Self::InterfaceTypes(items) => items.iter().all(|(kind, expected)| {
+                interfaces.available.iter().any(|interface| {
+                    !interface.owned_by_engine
+                        && interface.kind == *kind
+                        && overlaps_any(expected, interface.addresses)
+                })
+            }),
+            Self::DefaultAddresses(expected) => interfaces.default.is_some_and(|interface| {
+                expected
+                    .iter()
+                    .all(|address| overlaps_any(std::slice::from_ref(address), interface.addresses))
+            }),
+            Self::Subnet(prefixes) => context.query_client_subnet.is_some_and(|subnet| {
+                prefixes.iter().any(|prefix| {
+                    prefix.prefix_len() <= subnet.prefix_len() && prefix.contains(&subnet.addr())
+                })
+            }),
+            Self::IpVersion { version, dns } => {
+                let query = if *dns {
+                    context.dns_query_type.map(super::DnsQueryType::code)
+                } else {
+                    None
+                };
+                let metadata = match query {
+                    Some(1) => Some(4),
+                    Some(28) => Some(6),
+                    _ => context.ip_version,
+                };
+                metadata == Some(*version)
+                    || context
+                        .destination_ip
+                        .is_some_and(|ip| ip.is_ipv6() == (*version == 6))
+            }
+            Self::Flag(flag, _) => flag.matches(context),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(super) enum TextMatch {
+    Client,
+    ProcessName,
+    ProcessPath,
+    PackageName,
+    User,
+    WifiSsid,
+    WifiBssid,
+    SourceHostname,
+    SourceMac,
+    ClashMode,
+    PreferredBy,
+    Outbound,
+}
+
+impl TextMatch {
+    fn for_key(key: &str, kind: Option<RuleKind>) -> Option<Self> {
+        Some(match key {
+            "client" if kind == Some(RuleKind::Route) => Self::Client,
+            "process_name" => Self::ProcessName,
+            "process_path" => Self::ProcessPath,
+            "package_name" => Self::PackageName,
+            "wifi_ssid" => Self::WifiSsid,
+            "wifi_bssid" => Self::WifiBssid,
+            "user" if kind.is_some() => Self::User,
+            "source_hostname" if kind.is_some() => Self::SourceHostname,
+            "source_mac_address" if kind.is_some() => Self::SourceMac,
+            "clash_mode" if kind.is_some() => Self::ClashMode,
+            "preferred_by" if kind.is_some() => Self::PreferredBy,
+            "outbound" if kind == Some(RuleKind::Dns) => Self::Outbound,
+            _ => return None,
+        })
+    }
+
+    fn matches(&self, values: &[String], context: &MatchContext<'_>) -> bool {
+        let process = &context.process;
+        let contains = |candidate: &str| values.iter().any(|value| value == candidate);
+        let candidate = match self {
+            Self::Client => context.client,
+            Self::ProcessName => process.name.or_else(|| {
+                process.path.filter(|path| !path.is_empty()).map(|path| {
+                    path.trim_end_matches('/')
+                        .rsplit('/')
+                        .next()
+                        .filter(|name| !name.is_empty())
+                        .unwrap_or("/")
+                })
+            }),
+            Self::ProcessPath => {
+                return process
+                    .path
+                    .filter(|path| !path.is_empty())
+                    .is_some_and(contains)
+                    || process.android && process.package_names.iter().copied().any(contains);
+            }
+            Self::PackageName => return process.package_names.iter().copied().any(contains),
+            Self::User => process.user.filter(|user| !user.is_empty()),
+            Self::WifiSsid => Some(context.interfaces.wifi_ssid.unwrap_or_default()),
+            Self::WifiBssid => Some(context.interfaces.wifi_bssid.unwrap_or_default()),
+            Self::SourceHostname => context
+                .source_hostname
+                .filter(|hostname| !hostname.is_empty()),
+            Self::SourceMac => context.source_mac_address,
+            Self::ClashMode => {
+                return context
+                    .clash_mode
+                    .is_some_and(|mode| values.iter().any(|name| mode.eq_ignore_ascii_case(name)));
+            }
+            Self::PreferredBy => return context.preferred_by.iter().copied().any(contains),
+            Self::Outbound if contains("any") => {
+                return context
+                    .outbound
+                    .is_some_and(|outbound| !outbound.is_empty());
+            }
+            Self::Outbound => Some(context.outbound.unwrap_or_default()),
+        };
+        candidate.is_some_and(contains)
+    }
+}
+
+#[derive(Debug)]
+pub(super) enum RegexField {
+    Domain,
+    ProcessPath,
+    PackageName,
+}
+
+impl RegexField {
+    fn for_key(key: &str) -> Option<Self> {
+        Some(match key {
+            "domain_regex" => Self::Domain,
+            "process_path_regex" => Self::ProcessPath,
+            "package_name_regex" => Self::PackageName,
+            _ => return None,
+        })
+    }
+
+    fn matches(&self, regexes: &[Regex], context: &MatchContext<'_>, domain: Option<&str>) -> bool {
+        let matches = |candidate: &str| regexes.iter().any(|regex| regex.is_match(candidate));
+        match self {
+            Self::Domain => domain.is_some_and(matches),
+            Self::ProcessPath => context
+                .process
+                .path
+                .filter(|path| !path.is_empty())
+                .is_some_and(matches),
+            Self::PackageName => context.process.package_names.iter().copied().any(matches),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(super) enum Flag {
+    SourcePrivate,
+    DestinationPrivate,
+    Expensive,
+    Constrained,
+    Dnssec,
+}
+
+impl Flag {
+    fn for_key(key: &str, kind: Option<RuleKind>) -> Option<Self> {
+        Some(match key {
+            "source_ip_is_private" if kind.is_some() => Self::SourcePrivate,
+            "ip_is_private" if kind == Some(RuleKind::Route) => Self::DestinationPrivate,
+            "network_is_expensive" => Self::Expensive,
+            "network_is_constrained" => Self::Constrained,
+            "query_dnssec" if kind == Some(RuleKind::Dns) => Self::Dnssec,
+            _ => return None,
+        })
+    }
+
+    fn matches(&self, context: &MatchContext<'_>) -> bool {
+        match self {
+            Self::SourcePrivate => context.source_ip.is_some_and(is_private),
+            Self::DestinationPrivate => context.destination_ip.map_or_else(
+                || context.resolved_ips.iter().copied().any(is_private),
+                is_private,
+            ),
+            Self::Expensive => context
+                .interfaces
+                .default
+                .is_some_and(|interface| interface.expensive),
+            Self::Constrained => context
+                .interfaces
+                .default
+                .is_some_and(|interface| interface.constrained),
+            Self::Dnssec => context.query_dnssec,
+        }
+    }
+}
+
+pub(super) fn is_private(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(ip) => {
+            ip.is_private()
+                || ip.is_loopback()
+                || ip.is_multicast()
+                || ip.is_link_local()
+                || ip.is_unspecified()
+        }
+        IpAddr::V6(ip) => {
+            ip.is_unique_local()
+                || ip.is_loopback()
+                || ip.is_multicast()
+                || ip.is_unicast_link_local()
+                || ip.is_unspecified()
+        }
+    }
+}
+
+pub(super) fn boolean(value: &Value) -> Result<bool, String> {
+    if value.is_null() {
+        return Ok(false);
+    }
+    value.as_bool().ok_or_else(|| "expected a boolean".into())
+}
+
+fn ip_version(value: &Value) -> Result<u8, String> {
+    match value.as_i64() {
+        Some(4) => Ok(4),
+        Some(6) => Ok(6),
+        Some(value) if value <= 0 => Ok(0),
+        _ if value.is_null() => Ok(0),
+        _ => Err("expected IP version 4 or 6".into()),
+    }
+}
+
+fn user_id(value: &Value) -> Result<i32, String> {
+    value
+        .as_i64()
+        .and_then(|value| i32::try_from(value).ok())
+        .ok_or_else(|| "expected a signed 32-bit integer".into())
+}
+
+fn address_map<K>(
+    value: &Value,
+    key: impl Fn(&str) -> Result<K, String>,
+) -> Result<Vec<(K, Vec<IpNet>)>, String> {
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    super::object(value)?
+        .iter()
+        .map(|(name, value)| Ok((key(name)?, list(value, prefix)?)))
+        .collect()
+}
+
+fn overlaps_any(expected: &[IpNet], actual: &[IpNet]) -> bool {
+    expected.iter().any(|expected| {
+        actual.iter().any(|actual| {
+            expected.contains(&actual.network()) || actual.contains(&expected.network())
+        })
+    })
+}
+
+fn hardware_address(value: &str) -> Result<String, String> {
+    let separator = if value.contains(':') {
+        ':'
+    } else if value.contains('-') {
+        '-'
+    } else {
+        '.'
+    };
+    let width = if separator == '.' { 4 } else { 2 };
+    let groups: Vec<_> = value.split(separator).collect();
+    if groups
+        .iter()
+        .any(|group| group.len() != width || !group.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        || !matches!(groups.len() * width / 2, 6 | 8 | 20)
+    {
+        return Err(format!("invalid hardware address {value:?}"));
+    }
+    let hex = groups.concat().to_ascii_lowercase();
+    Ok((0..hex.len())
+        .step_by(2)
+        .map(|i| &hex[i..i + 2])
+        .collect::<Vec<_>>()
+        .join(":"))
+}
+
+fn compile_regex(value: &Value) -> Result<Regex, String> {
+    let expression = text(value)?;
+    let mut translated = String::new();
+    let mut chars = expression.chars();
+    let mut quoted = false;
+    while let Some(character) = chars.next() {
+        if character != '\\' || quoted {
+            if quoted && character == '\\' && chars.as_str().starts_with('E') {
+                chars.next();
+                quoted = false;
+            } else if quoted {
+                translated.push_str(&regex::escape(&character.to_string()));
+            } else {
+                translated.push(character);
+            }
+            continue;
+        }
+        match chars.next() {
+            Some('Q') => quoted = true,
+            Some('w') => translated.push_str("[A-Za-z0-9_]"),
+            Some('W') => translated.push_str("[^A-Za-z0-9_]"),
+            Some('d') => translated.push_str("[0-9]"),
+            Some('D') => translated.push_str("[^0-9]"),
+            Some('s') => translated.push_str(r"[ \t\n\r\f]"),
+            Some('S') => translated.push_str(r"[^ \t\n\r\f]"),
+            Some('b') => translated.push_str(r"(?-u:\b)"),
+            Some('B') => translated.push_str(r"(?-u:\B)"),
+            Some(other) => {
+                translated.push('\\');
+                translated.push(other);
+            }
+            None => translated.push('\\'),
+        }
+    }
+    RegexBuilder::new(&translated)
+        .octal(true)
+        .build()
+        .map_err(|error| format!("{expression:?}: {error}"))
+}
