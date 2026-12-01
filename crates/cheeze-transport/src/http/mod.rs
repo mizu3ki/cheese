@@ -31,7 +31,7 @@ use crate::{
     tcp::{self, ConnectError, ConnectRequest, Destination, Session, TcpStream},
 };
 pub use client::{connect_over, connect_over_tls, connect_over_with_auth};
-pub use fetch::FetchClient;
+pub use fetch::{FetchClient, FetchProtocol, fetch_routed, is_http3};
 use request::{prepare_forward, target};
 pub use tls::{client_tls, server_tls};
 

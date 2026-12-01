@@ -1,7 +1,7 @@
 mod http3;
 mod tcp;
 
-use std::{io, net::SocketAddr, pin::pin};
+use std::{io, net::SocketAddr, pin::pin, sync::Arc};
 
 use async_compression::tokio::bufread::GzipDecoder;
 use futures_util::{Stream, TryStreamExt};
@@ -37,12 +37,7 @@ impl<D: Dialer + Clone + 'static> FetchClient<D> {
 
     /// Streams a GET response using the configured TCP dialer.
     pub async fn fetch(&self, url: &str, output: &mut (impl AsyncWrite + Unpin)) -> io::Result<()> {
-        let url = if url.starts_with("//") {
-            Url::parse(&format!("http:{url}"))
-        } else {
-            Url::parse(url)
-        }
-        .map_err(invalid)?;
+        let url = parse_tcp_url(url)?;
         follow_redirects(url, output, async |url, referer, output| {
             self.tcp.request(url, referer, output).await
         })
@@ -58,13 +53,7 @@ impl<D: Dialer + Clone + 'static> FetchClient<D> {
     where
         D: udp::Dialer,
     {
-        let authority_and_path = url
-            .split_once("://")
-            .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("http3"))
-            .map(|(_, rest)| rest)
-            .ok_or_else(|| invalid("expected an http3:// URL"))?;
-        // HTTP/3 uses the https scheme in the request and when resolving redirects.
-        let url = Url::parse(&format!("https://{authority_and_path}")).map_err(invalid)?;
+        let url = parse_http3_url(url)?;
         follow_redirects(url, output, async |url, referer, output| {
             if url.scheme() != "https" {
                 return Err(invalid("HTTP/3 redirects must use HTTPS"));
@@ -73,6 +62,73 @@ impl<D: Dialer + Clone + 'static> FetchClient<D> {
         })
         .await
     }
+}
+
+#[derive(Clone, Copy)]
+pub enum FetchProtocol {
+    Http,
+    Https,
+    Http3,
+}
+
+/// Selects a policy and connection pool before each request, including redirects.
+pub async fn fetch_routed<D>(
+    input: &str,
+    output: &mut (impl AsyncWrite + Unpin),
+    select: impl AsyncFn(FetchProtocol, &Destination) -> io::Result<Arc<FetchClient<D>>>,
+) -> io::Result<()>
+where
+    D: Dialer + udp::Dialer + Clone + 'static,
+{
+    let http3 = is_http3(input);
+    let url = if http3 {
+        parse_http3_url(input)?
+    } else {
+        parse_tcp_url(input)?
+    };
+    follow_redirects(url, output, async |url, referer, output| {
+        let protocol = match (http3, url.scheme()) {
+            (true, "https") => FetchProtocol::Http3,
+            (true, _) => return Err(invalid("HTTP/3 redirects must use HTTPS")),
+            (false, "https") => FetchProtocol::Https,
+            (false, _) => FetchProtocol::Http,
+        };
+        let target = destination(url)?;
+        let client = select(protocol, &target).await?;
+        match protocol {
+            FetchProtocol::Http3 => {
+                client
+                    .http3
+                    .request(url, referer, output, &client.dialer)
+                    .await
+            }
+            _ => client.tcp.request(url, referer, output).await,
+        }
+    })
+    .await
+}
+
+pub fn is_http3(url: &str) -> bool {
+    url.split_once(':')
+        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("http3"))
+}
+
+fn parse_tcp_url(url: &str) -> io::Result<Url> {
+    if url.starts_with("//") {
+        Url::parse(&format!("http:{url}"))
+    } else {
+        Url::parse(url)
+    }
+    .map_err(invalid)
+}
+
+fn parse_http3_url(url: &str) -> io::Result<Url> {
+    let authority_and_path = url
+        .split_once("://")
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("http3"))
+        .map(|(_, rest)| rest)
+        .ok_or_else(|| invalid("expected an http3:// URL"))?;
+    Url::parse(&format!("https://{authority_and_path}")).map_err(invalid)
 }
 
 async fn follow_redirects<W: AsyncWrite + Unpin>(
