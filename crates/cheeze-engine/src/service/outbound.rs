@@ -341,7 +341,7 @@ impl Outbounds {
     ) -> Session {
         let outbounds = self.clone();
         let inbound = inbound.to_owned();
-        super::dns::ingress::session(|mut dns| async move {
+        super::session::bridge(|mut dns| async move {
             let context = MatchContext {
                 inbound: Some(&inbound),
                 source_ip: Some(peer.ip()),

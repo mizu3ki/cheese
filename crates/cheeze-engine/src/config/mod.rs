@@ -3,6 +3,7 @@
 //! This entry point parses the document syntax. Field decoding and engine
 //! validation are separate steps that can build on this representation.
 
+mod duration;
 mod log;
 mod merge;
 mod service;
@@ -12,6 +13,7 @@ use std::{borrow::Borrow, path::Path};
 pub use cheeze_rules::config_json::ParseError;
 pub(crate) use cheeze_rules::config_json::section_field;
 
+pub(crate) use duration::parse_duration;
 pub use log::{LogConfig, LogConfigError, LogLevel, LogOutput};
 pub use merge::MergeError;
 use serde_json::{Map, Value};

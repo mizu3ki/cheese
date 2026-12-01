@@ -1,5 +1,4 @@
 mod cache_config;
-pub(super) mod ingress;
 mod mapping;
 mod server;
 

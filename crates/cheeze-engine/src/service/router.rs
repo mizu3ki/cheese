@@ -4,7 +4,11 @@ use cheeze_rules::{Action, ActionKind, MatchContext, Network, RuleProgram, Step}
 use cheeze_transport::tcp::Destination;
 use serde_json::Value;
 
-use super::{invalid, outbound::Outbounds};
+use super::{
+    invalid,
+    outbound::Outbounds,
+    sniff::{Plan, Sniffed, Sniffer},
+};
 use crate::config::{dns_exchange_options, parse_domain_strategy};
 
 pub(super) struct Router {
@@ -22,7 +26,6 @@ pub(super) enum RouteError {
 pub(super) enum RouteDecision {
     Dial(Selection),
     HijackDns,
-    Sniff,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -38,7 +41,7 @@ impl Router {
         destination: &Destination,
         auth_user: Option<&str>,
         network: Network,
-        known_protocol: Option<&str>,
+        sniffer: &mut impl Sniffer,
     ) -> Result<RouteDecision, RouteError> {
         let fake_domain = self.mapped_destination(destination)?;
         let reverse_domain = match (destination, &fake_domain) {
@@ -49,16 +52,17 @@ impl Router {
             inbound,
             destination,
             auth_user,
-            network,
+            network.clone(),
             fake_domain.as_deref(),
             reverse_domain.as_deref(),
         );
         let mut resolved = Vec::new();
+        let mut sniffed = None;
         let mut cursor = self.rules.cursor();
         let tag = loop {
             let probe = MatchContext {
                 resolved_ips: &resolved,
-                ..context.clone()
+                ..with_sniffed(&context, sniffed.as_ref())
             };
             match cursor.advance(&probe) {
                 Some(Step::Match { action, .. }) => match action.kind() {
@@ -75,14 +79,20 @@ impl Router {
                     ActionKind::Resolve => {
                         if let Some(host) = context.destination_domain {
                             resolved = self
-                                .resolve(host, action, &context)
+                                .resolve(host, action, &probe)
                                 .await
                                 .map_err(RouteError::Resolve)?;
                         }
                     }
                     ActionKind::Sniff => {
-                        if !apply_sniff(action, known_protocol, &mut context)? {
-                            return Ok(RouteDecision::Sniff);
+                        if let Some(protocol) = probe.protocol {
+                            tracing::debug!(
+                                inbound = probe.inbound,
+                                protocol,
+                                "duplicate sniff skipped"
+                            );
+                        } else {
+                            sniffed = sniff_route(action, &context, &network, sniffer).await?;
                         }
                     }
                     ActionKind::Reject => return Err(RouteError::Rejected),
@@ -93,7 +103,7 @@ impl Router {
                 _ => return Err(RouteError::Unavailable),
             }
         };
-        self.selection(tag, &context, resolved)
+        self.selection(tag, &with_sniffed(&context, sniffed.as_ref()), resolved)
             .await
             .map(RouteDecision::Dial)
     }
@@ -209,29 +219,58 @@ fn match_context<'a>(
     }
 }
 
-fn apply_sniff<'a>(
-    action: &Action,
-    known_protocol: Option<&'a str>,
-    context: &mut MatchContext<'a>,
-) -> Result<bool, RouteError> {
-    let sniffers = action.parameters().get("sniffer");
-    let allowed = |protocol| match sniffers {
-        Some(Value::Array(entries)) if !entries.is_empty() => {
-            entries.iter().any(|entry| entry.as_str() == Some(protocol))
-        }
-        Some(Value::String(name)) if !name.is_empty() => name == protocol,
-        _ => true,
-    };
-    match known_protocol {
-        Some(protocol) => {
-            if !protocol.is_empty() && allowed(protocol) {
-                context.protocol = Some(protocol);
-            }
-            Ok(true)
-        }
-        None if allowed("dns") => Ok(false),
-        None => Err(RouteError::Unavailable),
+fn with_sniffed<'a>(context: &MatchContext<'a>, sniffed: Option<&'a Sniffed>) -> MatchContext<'a> {
+    let mut context = context.clone();
+    if let Some(sniffed) = sniffed {
+        context.protocol = Some(sniffed.protocol.name());
+        context.domain = sniffed.domain.as_deref().or(context.domain);
+        context.client = sniffed.client.as_deref();
     }
+    context
+}
+
+async fn sniff_route(
+    action: &Action,
+    context: &MatchContext<'_>,
+    network: &Network,
+    sniffer: &mut impl Sniffer,
+) -> Result<Option<Sniffed>, RouteError> {
+    let inbound = context.inbound;
+    let port = context.destination_port;
+    let transport = network.as_str();
+    if matches!(port, 25 | 465 | 587 | 143 | 993 | 110 | 995) {
+        tracing::debug!(
+            inbound,
+            network = transport,
+            port,
+            "sniff skipped on server-first port"
+        );
+        return Ok(None);
+    }
+    let plan = Plan::from_action(action, network).ok_or(RouteError::Unavailable)?;
+    if plan.is_empty() {
+        return Ok(None);
+    }
+    let result = sniffer.sniff(plan).await;
+    if let Some(found) = &result {
+        tracing::debug!(
+            inbound,
+            network = transport,
+            port,
+            protocol = found.protocol.name(),
+            domain = found.domain.as_deref(),
+            client = found.client.as_deref(),
+            "sniffed protocol"
+        );
+    } else {
+        tracing::debug!(
+            inbound,
+            network = transport,
+            port,
+            "sniff did not identify a protocol"
+        );
+    }
+    Ok(result)
 }
 
 fn apply_options<'a>(action: &'a Action, context: &mut MatchContext<'a>) -> Result<(), RouteError> {
@@ -295,7 +334,7 @@ mod tests {
                 &Destination::Domain("example.invalid".into(), 80),
                 None,
                 Network::Tcp,
-                None,
+                &mut None,
             )
             .await
         else {

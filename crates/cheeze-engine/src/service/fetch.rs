@@ -140,13 +140,13 @@ impl Routed {
         target: &Destination,
     ) -> io::Result<Arc<HttpClient>> {
         let (network, sniffed) = match protocol {
-            FetchProtocol::Http => (Network::Tcp, "http"),
-            FetchProtocol::Https => (Network::Tcp, "tls"),
-            FetchProtocol::Http3 => (Network::Udp, "quic"),
+            FetchProtocol::Http => (Network::Tcp, super::sniff::Protocol::Http),
+            FetchProtocol::Https => (Network::Tcp, super::sniff::Protocol::Tls),
+            FetchProtocol::Http3 => (Network::Udp, super::sniff::Protocol::Quic),
         };
         let decision = self
             .router
-            .select(None, target, None, network, Some(sniffed))
+            .select(None, target, None, network, &mut Some(sniffed))
             .await
             .map_err(|error| match error {
                 RouteError::Rejected => io::Error::new(

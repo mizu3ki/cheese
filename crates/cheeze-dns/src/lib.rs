@@ -33,6 +33,14 @@ pub fn is_query(message: &Message) -> bool {
         && message.queries.len() == 1
 }
 
+/// Checks that all bytes belong to one syntactically valid DNS message.
+pub fn is_complete_message(packet: &[u8]) -> bool {
+    use hickory_proto::serialize::binary::{BinDecodable, BinDecoder};
+
+    let mut decoder = BinDecoder::new(packet);
+    Message::read(&mut decoder).is_ok() && decoder.is_empty()
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub enum Strategy {
     #[default]

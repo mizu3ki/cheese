@@ -6,6 +6,8 @@ mod inbound;
 mod ntp;
 mod outbound;
 mod router;
+mod session;
+mod sniff;
 mod udp_forward;
 
 use std::{future::Future, io, net::SocketAddr, sync::Arc};
@@ -13,13 +15,18 @@ use std::{future::Future, io, net::SocketAddr, sync::Arc};
 use cheeze_rules::{ActionKind, Network, RuleKind, RuleProgram};
 use cheeze_transport::tcp::{ConnectError, ConnectRequest, Dialer, Session, SystemDialer};
 pub use fetch::FetchClient;
-use tokio::{io::AsyncWriteExt, sync::watch, task::JoinSet};
+use tokio::{
+    io::AsyncWriteExt,
+    sync::{oneshot, watch},
+    task::JoinSet,
+};
 
 use crate::config::{Config, NtpConfig};
 use inbound::Inbound;
 pub use inbound::InboundHandler;
 use outbound::Outbounds;
 use router::{RouteDecision, RouteError, Router};
+use sniff::{Sniffer, StreamSniffer};
 
 pub struct Service<D = SystemDialer> {
     inbounds: Vec<Inbound>,
@@ -30,7 +37,7 @@ pub struct Service<D = SystemDialer> {
 struct State<D> {
     router: Router,
     dialer: D,
-    sniff_udp: bool,
+    sniff_tcp: bool,
 }
 
 impl Service<SystemDialer> {
@@ -53,7 +60,7 @@ impl<D: Dialer + 'static> Service<D> {
             ntp.validate(&outbounds)?;
         }
         let rules = RuleProgram::from_config(config, RuleKind::Route).map_err(invalid)?;
-        let sniff_udp = rules.has_action(ActionKind::Sniff);
+        let sniff_tcp = rules.has_action(ActionKind::Sniff);
         let mut inbounds = Vec::with_capacity(options.inbounds.len());
         for inbound in options.inbounds {
             inbounds.push(Inbound::bind(inbound, clock.clone()).await?);
@@ -67,7 +74,7 @@ impl<D: Dialer + 'static> Service<D> {
                     outbounds: Arc::new(outbounds),
                 },
                 dialer,
-                sniff_udp,
+                sniff_tcp,
             }),
         })
     }
@@ -132,31 +139,44 @@ impl<D: Dialer + 'static> State<D> {
         peer: SocketAddr,
         request: ConnectRequest,
     ) -> Result<Session, ConnectError> {
-        let decision = self.tcp_route(inbound_tag, peer, &request, None).await?;
-        if !matches!(decision, RouteDecision::Sniff) {
+        if !self.sniff_tcp {
+            let decision = self
+                .tcp_route(inbound_tag, peer, &request, &mut None)
+                .await?;
             return self
                 .connect_route(inbound_tag, peer, request, decision)
                 .await;
         }
+        let (ready, outcome) = oneshot::channel();
         let inbound = inbound_tag.to_owned();
         let state = self.clone();
-        Ok(dns::ingress::session(|mut client| async move {
-            let mut prefix = Vec::new();
-            let known_protocol = dns::ingress::sniff(&mut client, &mut prefix).await;
-            let Ok(decision) = state
-                .tcp_route(&inbound, peer, &request, Some(known_protocol))
+        let bridge = session::bridge(|stream| async move {
+            let mut sniffer = StreamSniffer {
+                stream,
+                prefix: Vec::new(),
+                ready: Some(ready),
+            };
+            let upstream = match state
+                .tcp_route(&inbound, peer, &request, &mut sniffer)
                 .await
-            else {
-                return;
+            {
+                Ok(decision) => state.connect_route(&inbound, peer, request, decision).await,
+                Err(error) => Err(error),
             };
-            let Ok(mut upstream) = state.connect_route(&inbound, peer, request, decision).await
-            else {
-                return;
-            };
-            if upstream.write_all(&prefix).await.is_ok() {
-                let _ = cheeze_transport::tcp::relay(&mut client, &mut upstream).await;
+            if let Some(ready) = sniffer.ready.take() {
+                // No sniff action ran. Let the inbound report any dial error before replying.
+                let _ = ready.send(upstream.map(Some));
+            } else if let Ok(mut upstream) = upstream
+                && upstream.write_all(&sniffer.prefix).await.is_ok()
+            {
+                let _ = cheeze_transport::tcp::relay(&mut sniffer.stream, &mut upstream).await;
             }
-        }))
+        });
+        // Keep the bridge alive while routing. Dropping it aborts the routing task.
+        Ok(outcome
+            .await
+            .map_err(|_| ConnectError::Unavailable)??
+            .unwrap_or(bridge))
     }
 
     async fn tcp_route(
@@ -164,7 +184,7 @@ impl<D: Dialer + 'static> State<D> {
         inbound_tag: &str,
         peer: SocketAddr,
         request: &ConnectRequest,
-        known_protocol: Option<&str>,
+        sniffer: &mut impl Sniffer,
     ) -> Result<RouteDecision, ConnectError> {
         self.router
             .select(
@@ -172,7 +192,7 @@ impl<D: Dialer + 'static> State<D> {
                 &request.destination,
                 request.auth_user.as_deref(),
                 Network::Tcp,
-                known_protocol,
+                sniffer,
             )
             .await
             .map_err(|error| match error {
@@ -197,7 +217,6 @@ impl<D: Dialer + 'static> State<D> {
                     .outbounds
                     .dns_stream(inbound_tag, peer, request.auth_user));
             }
-            RouteDecision::Sniff => return Err(ConnectError::Unavailable),
         };
         let mut error = io::Error::new(io::ErrorKind::NotFound, "no route target");
         for target in &selection.targets {

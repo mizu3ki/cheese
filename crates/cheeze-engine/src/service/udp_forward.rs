@@ -13,9 +13,10 @@ use tokio::{
 };
 
 use super::{
-    State, dns,
+    State,
     outbound::Outbounds,
     router::{RouteDecision, RouteError, Selection},
+    sniff::DatagramSniffer,
 };
 
 const FLOW_IDLE: Duration = Duration::from_secs(300);
@@ -125,10 +126,9 @@ impl<S: DatagramSession> Flow<S> {
         first: Vec<u8>,
         queue: mpsc::Receiver<Vec<u8>>,
     ) -> io::Result<()> {
-        let protocol = if state.sniff_udp && dns::ingress::is_dns(&first) {
-            "dns"
-        } else {
-            ""
+        let mut sniffer = DatagramSniffer {
+            pending: vec![first],
+            queue,
         };
         let decision = state
             .router
@@ -137,20 +137,25 @@ impl<S: DatagramSession> Flow<S> {
                 &self.key.destination,
                 self.association.auth_user(),
                 Network::Udp,
-                Some(protocol),
+                &mut sniffer,
             )
             .await;
+        let DatagramSniffer { pending, queue } = sniffer;
         match decision {
             Ok(RouteDecision::Dial(selection)) => {
-                let upstream = open(state, selection, &first).await?;
+                let upstream = open(state, selection, &pending[0]).await?;
+                for packet in &pending[1..] {
+                    upstream.send(packet).await?;
+                }
                 self.relay(upstream, queue).await
             }
             Ok(RouteDecision::HijackDns) => {
-                self.serve_dns(&state.router.outbounds, first, queue).await
+                self.serve_dns(&state.router.outbounds, pending, queue)
+                    .await
             }
             Err(RouteError::Resolve(error)) => Err(error),
             Err(RouteError::Rejected) => Ok(()),
-            Ok(RouteDecision::Sniff) | Err(RouteError::Unavailable) => Err(io::Error::new(
+            Err(RouteError::Unavailable) => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "UDP route action or outbound unavailable",
             )),
@@ -190,11 +195,13 @@ impl<S: DatagramSession> Flow<S> {
     async fn serve_dns(
         self: &Arc<Self>,
         outbounds: &Arc<Outbounds>,
-        first: Vec<u8>,
+        pending: Vec<Vec<u8>>,
         mut queue: mpsc::Receiver<Vec<u8>>,
     ) -> io::Result<()> {
         let mut exchanges = JoinSet::new();
-        self.start_exchange(outbounds, first, &mut exchanges);
+        for packet in pending {
+            self.start_exchange(outbounds, packet, &mut exchanges);
+        }
         let idle = sleep(FLOW_IDLE);
         tokio::pin!(idle);
         loop {

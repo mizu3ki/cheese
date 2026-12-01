@@ -14,7 +14,10 @@ cheeze-dns = { path = "../cheeze-dns" }
 cheeze-rules = { path = "../cheeze-rules" }
 cheeze-tls = { path = "../cheeze-tls" }
 cheeze-transport = { path = "../cheeze-transport" }
+http = "1"
+httparse = "1"
 ipnet = "2"
+quic-parser = { version = "0.1.5", default-features = false, features = ["aws-lc-rs"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
