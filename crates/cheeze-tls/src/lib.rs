@@ -1,8 +1,11 @@
 //! Certificate configuration and TLS handshakes over existing byte streams.
 
+mod verify;
+
 use std::{io, path::Path, sync::Arc};
 
-use rustls::{ClientConfig, CommonState, RootCertStore, ServerConfig, crypto::aws_lc_rs};
+pub use rustls::{ClientConfig, ServerConfig};
+use rustls::{CommonState, RootCertStore, crypto::aws_lc_rs};
 pub use rustls::{pki_types::UnixTime, time_provider::TimeProvider};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -18,13 +21,68 @@ pub fn client_config_with_time(
     certificate_path: Option<&Path>,
     clock: Option<Arc<dyn TimeProvider>>,
 ) -> io::Result<ClientConfig> {
-    let roots = match certificate_path {
-        Some(path) => {
+    client_config_with_pem(certificate_path.map(Pem::File), clock, false)
+}
+
+#[derive(Clone, Copy)]
+pub enum Pem<'a> {
+    File(&'a Path),
+    Inline(&'a [u8]),
+}
+
+pub fn client_config_with_pem(
+    certificate: Option<Pem<'_>>,
+    clock: Option<Arc<dyn TimeProvider>>,
+    insecure: bool,
+) -> io::Result<ClientConfig> {
+    client_config_with_verification(certificate, clock, insecure, CertificatePins::default())
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CertificatePins {
+    pub certificate: Vec<[u8; 32]>,
+    pub public_key: Vec<[u8; 32]>,
+}
+
+impl CertificatePins {
+    pub fn is_empty(&self) -> bool {
+        self.certificate.is_empty() && self.public_key.is_empty()
+    }
+}
+
+pub fn client_config_with_verification(
+    certificate: Option<Pem<'_>>,
+    clock: Option<Arc<dyn TimeProvider>>,
+    insecure: bool,
+    pins: CertificatePins,
+) -> io::Result<ClientConfig> {
+    if certificate.is_some() && !pins.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "certificate pins conflict with custom certificate roots",
+        ));
+    }
+    let provider = Arc::new(aws_lc_rs::default_provider());
+    let builder = match clock {
+        Some(clock) => ClientConfig::builder_with_details(provider.clone(), clock),
+        None => ClientConfig::builder_with_provider(provider.clone()),
+    };
+    let builder = builder
+        .with_safe_default_protocol_versions()
+        .map_err(io::Error::other)?;
+    if insecure || !pins.is_empty() {
+        return Ok(builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(verify::Custom { provider, pins }))
+            .with_no_client_auth());
+    }
+    let roots = match certificate {
+        Some(pem) => {
             let mut roots = RootCertStore::empty();
-            for cert in certificates(path)? {
+            for cert in certificates(pem)? {
                 roots
                     .add(cert)
-                    .map_err(|error| file_error(path, io::Error::other(error)))?;
+                    .map_err(|error| pem.context(io::Error::other(error)))?;
             }
             roots
         }
@@ -40,16 +98,7 @@ pub fn client_config_with_time(
             roots
         }
     };
-    let provider = Arc::new(aws_lc_rs::default_provider());
-    let builder = match clock {
-        Some(clock) => ClientConfig::builder_with_details(provider, clock),
-        None => ClientConfig::builder_with_provider(provider),
-    };
-    Ok(builder
-        .with_safe_default_protocol_versions()
-        .map_err(io::Error::other)?
-        .with_root_certificates(roots)
-        .with_no_client_auth())
+    Ok(builder.with_root_certificates(roots).with_no_client_auth())
 }
 
 pub fn server_config(certificate_path: &Path, key_path: &Path) -> io::Result<ServerConfig> {
@@ -61,9 +110,20 @@ pub fn server_config_with_time(
     key_path: &Path,
     clock: Option<Arc<dyn TimeProvider>>,
 ) -> io::Result<ServerConfig> {
-    let certificates = certificates(certificate_path)?;
-    let key = PrivateKeyDer::from_pem_file(key_path)
-        .map_err(|error| file_error(key_path, pem_error(error)))?;
+    server_config_with_pem(Pem::File(certificate_path), Pem::File(key_path), clock)
+}
+
+pub fn server_config_with_pem(
+    certificate: Pem<'_>,
+    key: Pem<'_>,
+    clock: Option<Arc<dyn TimeProvider>>,
+) -> io::Result<ServerConfig> {
+    let certificates = certificates(certificate)?;
+    let key = match key {
+        Pem::File(path) => PrivateKeyDer::from_pem_file(path),
+        Pem::Inline(pem) => PrivateKeyDer::from_pem_slice(pem),
+    }
+    .map_err(|error| key.context(pem_error(error)))?;
     let provider = Arc::new(aws_lc_rs::default_provider());
     let builder = match clock {
         Some(clock) => ServerConfig::builder_with_details(provider, clock),
@@ -137,15 +197,28 @@ fn log_handshake(side: &str, server_name: Option<&str>, state: &CommonState) {
     );
 }
 
-fn certificates(path: &Path) -> io::Result<Vec<CertificateDer<'static>>> {
-    let certs = CertificateDer::pem_file_iter(path)
-        .and_then(Iterator::collect::<Result<Vec<_>, _>>)
-        .map_err(|error| file_error(path, pem_error(error)))?;
+impl Pem<'_> {
+    fn context(self, error: io::Error) -> io::Error {
+        match self {
+            Self::File(path) => file_error(path, error),
+            Self::Inline(_) => error,
+        }
+    }
+}
+
+fn certificates(pem: Pem<'_>) -> io::Result<Vec<CertificateDer<'static>>> {
+    let certs = match pem {
+        Pem::File(path) => {
+            CertificateDer::pem_file_iter(path).and_then(Iterator::collect::<Result<Vec<_>, _>>)
+        }
+        Pem::Inline(bytes) => CertificateDer::pem_slice_iter(bytes).collect::<Result<Vec<_>, _>>(),
+    }
+    .map_err(|error| pem.context(pem_error(error)))?;
     if certs.is_empty() {
-        return Err(file_error(
-            path,
-            io::Error::new(io::ErrorKind::InvalidData, "no PEM certificates"),
-        ));
+        return Err(pem.context(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "no PEM certificates",
+        )));
     }
     Ok(certs)
 }

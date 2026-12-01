@@ -3,7 +3,7 @@
 mod basic;
 mod client;
 mod fetch;
-mod request;
+pub(crate) mod request;
 mod tls;
 
 use std::{future::Future, io, pin::Pin, time::Duration};
@@ -205,4 +205,11 @@ fn empty(status: StatusCode) -> Response<Body> {
     let mut response = Response::new(body);
     *response.status_mut() = status;
     response
+}
+
+pub(crate) async fn connect_tls_session(session: Session, host: &str) -> io::Result<Session> {
+    let config = tls::client_tls(host, None)?;
+    tls::secure_session(session, &config)
+        .await
+        .map(|(session, _)| session)
 }

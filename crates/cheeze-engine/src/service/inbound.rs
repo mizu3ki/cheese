@@ -3,17 +3,25 @@ use std::{io, net::SocketAddr, sync::Arc};
 use cheeze_tls::{Server, TimeProvider};
 use cheeze_transport::{
     auth::Credentials,
-    http,
+    http, hysteria2,
     inbound::{DatagramSession, Handler},
     socks5,
-    tcp::{ConnectError, ConnectRequest, Dialer, Session, TcpListener, TcpStream},
+    tcp::{ConnectError, ConnectRequest, Destination, Dialer, Session, TcpListener, TcpStream},
 };
 use tokio::{sync::watch, task::JoinSet};
 
 use super::{State, udp_forward};
 use crate::config::{InboundConfig, InboundKind};
 
-pub(super) struct Inbound {
+pub(super) enum Inbound {
+    Tcp(TcpInbound),
+    Hysteria2 {
+        server: hysteria2::Server,
+        tag: Arc<str>,
+    },
+}
+
+pub(super) struct TcpInbound {
     listener: TcpListener,
     settings: Arc<InboundSettings>,
 }
@@ -41,6 +49,7 @@ impl InboundSettings {
             (InboundKind::Http, Some(tls)) => {
                 http::serve_with_tls(client, &self.users, connect, tls).await
             }
+            (InboundKind::Hysteria2, _) => unreachable!("Hysteria 2 has a QUIC listener"),
         }
     }
 }
@@ -71,8 +80,78 @@ impl<D: Dialer + 'static> Handler for InboundHandler<D> {
     }
 }
 
+struct MasqueradeDialer<D>(Arc<State<D>>);
+
+impl<D: Dialer> Dialer for MasqueradeDialer<D> {
+    async fn connect(&self, destination: &Destination) -> io::Result<Session> {
+        self.0
+            .router
+            .outbounds
+            .connect_direct(&self.0.dialer, destination)
+            .await
+    }
+}
+
 impl Inbound {
     pub async fn bind(
+        options: InboundConfig,
+        clock: Option<Arc<dyn TimeProvider>>,
+    ) -> io::Result<Self> {
+        let mut options = options;
+        if let Some(hysteria2) = options.hysteria2.take() {
+            let tls = cheeze_tls::server_config_with_pem(
+                hysteria2.tls.certificate.as_pem(),
+                hysteria2.tls.key.as_pem(),
+                clock,
+            )?;
+            let server = hysteria2::Server::bind(options.listen, tls, hysteria2.server).map_err(
+                |error| {
+                    io::Error::new(
+                        error.kind(),
+                        format!("bind hysteria2 inbound {:?}: {error}", options.tag),
+                    )
+                },
+            )?;
+            return Ok(Self::Hysteria2 {
+                server,
+                tag: options.tag.into(),
+            });
+        }
+        TcpInbound::bind(options, clock).await.map(Self::Tcp)
+    }
+
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        match self {
+            Self::Tcp(inbound) => inbound.listener.local_addr(),
+            Self::Hysteria2 { server, .. } => server.local_addr(),
+        }
+    }
+
+    pub async fn run<D: Dialer + 'static>(
+        self,
+        state: Arc<State<D>>,
+        mut shutdown: watch::Receiver<()>,
+    ) -> io::Result<()> {
+        match self {
+            Self::Tcp(inbound) => inbound.run(state, shutdown).await,
+            Self::Hysteria2 { server, tag } => {
+                tracing::info!(inbound = "hysteria2", %tag, listen = %server.local_addr()?, "proxy listener started");
+                server
+                    .serve_until(
+                        InboundHandler::new(state.clone(), tag),
+                        MasqueradeDialer(state),
+                        async {
+                            let _ = shutdown.changed().await;
+                        },
+                    )
+                    .await
+            }
+        }
+    }
+}
+
+impl TcpInbound {
+    async fn bind(
         options: InboundConfig,
         clock: Option<Arc<dyn TimeProvider>>,
     ) -> io::Result<Self> {
@@ -112,16 +191,12 @@ impl Inbound {
         })
     }
 
-    pub fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.listener.local_addr()
-    }
-
-    pub async fn run<D: Dialer + 'static>(
+    async fn run<D: Dialer + 'static>(
         self,
         state: Arc<State<D>>,
         mut shutdown: watch::Receiver<()>,
     ) -> io::Result<()> {
-        tracing::info!(inbound = self.settings.kind.name(), tag = %self.settings.tag, listen = %self.local_addr()?, "proxy listener started");
+        tracing::info!(inbound = self.settings.kind.name(), tag = %self.settings.tag, listen = %self.listener.local_addr()?, "proxy listener started");
         let mut clients = JoinSet::new();
         let result = loop {
             tokio::select! {

@@ -1,0 +1,94 @@
+//! Hysteria 2 TCP and UDP proxying over QUIC.
+
+mod client;
+mod congestion;
+mod obfs;
+mod packet;
+mod server;
+mod socket;
+mod wire;
+
+use std::{io, time::Duration};
+
+pub use client::{Client, UdpSession};
+pub use congestion::BbrProfile;
+pub use obfs::Obfuscation;
+pub use server::{Masquerade, Server, ServerOptions, User};
+pub use socket::PortHopping;
+
+const AUTH_URL: &str = "https://hysteria/auth";
+const AUTH: &str = "hysteria-auth";
+const BANDWIDTH: &str = "hysteria-cc-rx";
+const UDP: &str = "hysteria-udp";
+const ALPN: &[u8] = b"h3";
+const AUTH_OK: u16 = 233;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const UDP_TIMEOUT: Duration = Duration::from_secs(300);
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Bandwidth {
+    /// Maximum transmission rate in bytes per second, or zero for automatic control.
+    pub up: u64,
+    /// Maximum reception rate in bytes per second, or zero when unknown.
+    pub down: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct QuicOptions {
+    pub idle_timeout: Duration,
+    pub keep_alive: Duration,
+    pub stream_receive_window: u64,
+    pub connection_receive_window: u64,
+    pub max_streams: u32,
+    pub initial_mtu: u16,
+    pub disable_mtu_discovery: bool,
+    pub bbr_profile: BbrProfile,
+    pub brutal_debug: bool,
+}
+
+impl Default for QuicOptions {
+    fn default() -> Self {
+        Self {
+            idle_timeout: Duration::from_secs(30),
+            keep_alive: Duration::from_secs(10),
+            stream_receive_window: 8 * 1024 * 1024,
+            connection_receive_window: 20 * 1024 * 1024,
+            max_streams: 1024,
+            initial_mtu: 1200,
+            disable_mtu_discovery: false,
+            bbr_profile: BbrProfile::Standard,
+            brutal_debug: false,
+        }
+    }
+}
+
+impl QuicOptions {
+    fn transport(&self) -> io::Result<quinn::TransportConfig> {
+        let mut transport = quinn::TransportConfig::default();
+        transport
+            .congestion_controller_factory(std::sync::Arc::new(congestion::Factory(
+                self.bbr_profile,
+                self.brutal_debug,
+            )))
+            .max_idle_timeout(Some(self.idle_timeout.try_into().map_err(invalid)?))
+            .keep_alive_interval(Some(self.keep_alive))
+            .stream_receive_window(
+                quinn::VarInt::from_u64(self.stream_receive_window).map_err(invalid)?,
+            )
+            .receive_window(
+                quinn::VarInt::from_u64(self.connection_receive_window).map_err(invalid)?,
+            )
+            .max_concurrent_bidi_streams(self.max_streams.into())
+            .initial_mtu(self.initial_mtu)
+            .datagram_receive_buffer_size(Some(2 * 1024 * 1024))
+            .datagram_send_buffer_size(2 * 1024 * 1024);
+        if self.disable_mtu_discovery {
+            transport.mtu_discovery_config(None);
+        }
+        Ok(transport)
+    }
+}
+
+fn invalid(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, error)
+}

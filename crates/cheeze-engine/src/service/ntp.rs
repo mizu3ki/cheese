@@ -133,17 +133,14 @@ impl Service {
         };
         match path {
             udp::Outbound::Direct(addresses) => query_direct(addresses).await,
-            udp::Outbound::Socks5(association, target) => {
+            path => {
+                let session = path.connect().await?;
                 let request = packet::request(SystemTime::now())?;
                 let sent = Instant::now();
-                association.send_to(&request, &target).await?;
+                session.send(&request).await?;
                 let mut reply = [0; 512];
-                loop {
-                    let (size, source) = association.recv_from(&mut reply).await?;
-                    if udp::matches_source(&target, &source) {
-                        return packet::offset(&request, &reply[..size], sent.elapsed());
-                    }
-                }
+                let size = session.recv(&mut reply).await?;
+                packet::offset(&request, &reply[..size], sent.elapsed())
             }
         }
     }

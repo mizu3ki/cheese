@@ -14,10 +14,25 @@ use quinn::{
 
 use crate::{socks5::UdpAssociation, tcp::Destination};
 
-pub(super) fn endpoint(
+pub(crate) fn endpoint(
     association: UdpAssociation,
     target: Destination,
 ) -> io::Result<(Endpoint, SocketAddr)> {
+    let (socket, remote) = socket(association, target, false)?;
+    let endpoint = Endpoint::new_with_abstract_socket(
+        Default::default(),
+        None,
+        socket,
+        Arc::new(TokioRuntime),
+    )?;
+    Ok((endpoint, remote))
+}
+
+pub(crate) fn socket(
+    association: UdpAssociation,
+    target: Destination,
+    hopping: bool,
+) -> io::Result<(Arc<dyn AsyncUdpSocket>, SocketAddr)> {
     let relay = association.relay_addr()?;
     let port = match &target {
         Destination::Ip(ip) => ip.port(),
@@ -29,18 +44,15 @@ pub(super) fn endpoint(
         Destination::Ip(address) if address.is_ipv4() == relay.is_ipv4() => address,
         _ => SocketAddr::new(relay.ip(), port),
     };
-    let socket = Arc::new(Socket {
-        association,
-        target,
+    Ok((
+        Arc::new(Socket {
+            association,
+            target,
+            remote,
+            hopping,
+        }),
         remote,
-    });
-    let endpoint = Endpoint::new_with_abstract_socket(
-        Default::default(),
-        None,
-        socket,
-        Arc::new(TokioRuntime),
-    )?;
-    Ok((endpoint, remote))
+    ))
 }
 
 #[derive(Debug)]
@@ -48,11 +60,36 @@ struct Socket {
     association: UdpAssociation,
     target: Destination,
     remote: SocketAddr,
+    hopping: bool,
 }
 
 impl Socket {
     fn accepts(&self, source: &Destination) -> bool {
-        crate::udp::matches_source(&self.target, source)
+        if !self.hopping {
+            return crate::udp::matches_source(&self.target, source);
+        }
+        let port = match source {
+            Destination::Ip(address) => address.port(),
+            Destination::Domain(_, port) => *port,
+        };
+        crate::udp::matches_source(&self.target_at(port), source)
+    }
+    fn target_at(&self, port: u16) -> Destination {
+        match &self.target {
+            Destination::Ip(address) => Destination::Ip(SocketAddr::new(address.ip(), port)),
+            Destination::Domain(host, _) => Destination::Domain(host.clone(), port),
+        }
+    }
+
+    fn source(&self, source: &Destination) -> SocketAddr {
+        if !self.hopping {
+            return self.remote;
+        }
+        let port = match source {
+            Destination::Ip(address) => address.port(),
+            Destination::Domain(_, port) => *port,
+        };
+        SocketAddr::new(self.remote.ip(), port)
     }
 }
 
@@ -65,14 +102,23 @@ impl AsyncUdpSocket for Socket {
     }
 
     fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
-        if transmit.destination != self.remote {
+        if transmit.destination != self.remote
+            && (!self.hopping || transmit.destination.ip() != self.remote.ip())
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "unexpected QUIC peer for SOCKS5 UDP",
             ));
         }
-        self.association
-            .try_send_to(transmit.contents, &self.target)
+        if self.hopping {
+            self.association.try_send_to(
+                transmit.contents,
+                &self.target_at(transmit.destination.port()),
+            )
+        } else {
+            self.association
+                .try_send_to(transmit.contents, &self.target)
+        }
     }
 
     fn poll_recv(
@@ -88,7 +134,7 @@ impl AsyncUdpSocket for Socket {
             match ready!(self.association.poll_recv_from(cx, buf)) {
                 Ok((len, source)) if len != 0 && self.accepts(&source) => {
                     *meta = RecvMeta {
-                        addr: self.remote,
+                        addr: self.source(&source),
                         len,
                         stride: len,
                         ecn: None,

@@ -9,7 +9,6 @@ use cheeze_dns::{
 };
 use cheeze_rules::{MatchContext, Network};
 use cheeze_transport::{
-    socks5::UdpAssociation,
     tcp::{Destination, Dialer, SystemDialer},
     udp,
 };
@@ -192,16 +191,7 @@ impl Remote {
 async fn exchange_udp_path(path: udp::Outbound, query: &Message) -> io::Result<Message> {
     match path {
         udp::Outbound::Direct(addresses) => exchange_udp_addresses(&addresses, query).await,
-        udp::Outbound::Socks5(association, target) => {
-            exchange_over_udp(
-                &ProxyDatagram {
-                    association,
-                    target,
-                },
-                query,
-            )
-            .await
-        }
+        path => exchange_over_udp(&ProxyDatagram(path.connect().await?), query).await,
     }
 }
 
@@ -230,23 +220,15 @@ async fn exchange_udp_addresses(addresses: &[SocketAddr], query: &Message) -> io
     Err(last)
 }
 
-struct ProxyDatagram {
-    association: UdpAssociation,
-    target: Destination,
-}
+struct ProxyDatagram(udp::Session);
 
 impl Datagram for ProxyDatagram {
     async fn send(&self, message: &[u8]) -> io::Result<()> {
-        self.association.send_to(message, &self.target).await
+        self.0.send(message).await
     }
 
     async fn recv(&self, message: &mut [u8]) -> io::Result<usize> {
-        loop {
-            let (len, source) = self.association.recv_from(message).await?;
-            if udp::matches_source(&self.target, &source) {
-                return Ok(len);
-            }
-        }
+        self.0.recv(message).await
     }
 }
 

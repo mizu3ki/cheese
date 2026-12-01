@@ -58,7 +58,7 @@ pub(super) fn prepare_forward<B>(request: &mut Request<B>) -> Result<(), ()> {
     Ok(())
 }
 
-pub(super) fn strip_hop_headers(headers: &mut HeaderMap) {
+pub(crate) fn strip_hop_headers(headers: &mut HeaderMap) {
     let nominated: Vec<_> = headers
         .get_all(header::CONNECTION)
         .iter()

@@ -11,7 +11,7 @@ use cheeze_dns::ExchangeOptions;
 use cheeze_rules::MatchContext;
 use cheeze_tls::{Client, TimeProvider};
 use cheeze_transport::{
-    http, socks5,
+    http, hysteria2, socks5,
     tcp::{Destination, Dialer, Session},
     udp,
 };
@@ -39,6 +39,7 @@ struct Outbound {
     kind: OutboundKind,
     detour: Option<usize>,
     tls: Option<Client>,
+    hysteria2: Option<hysteria2::Client>,
     resolver: Option<DomainResolverConfig>,
 }
 
@@ -49,41 +50,27 @@ impl Outbound {
         dns: Option<&DnsRuntime>,
         clock: Option<Arc<dyn TimeProvider>>,
     ) -> io::Result<Self> {
-        let resolver = config.domain_resolver;
-        if let Some(resolver) = &resolver {
+        if let Some(resolver) = &config.domain_resolver {
             dns.ok_or_else(|| invalid("domain_resolver requires a dns configuration"))?
                 .validate_tag(&resolver.server)
                 .map_err(|error| hop_error(error, &config.tag, "domain_resolver"))?;
         }
-        let tls = config
-            .tls
-            .map(|tls| {
-                let OutboundKind::Http { server, .. } = &config.kind else {
-                    return Err(invalid("TLS is only supported on HTTP outbounds"));
-                };
-                let name = match tls.server_name.as_deref() {
-                    Some(name) => Cow::Borrowed(name),
-                    None => match server {
-                        Destination::Ip(address) => Cow::Owned(address.ip().to_string()),
-                        Destination::Domain(host, _) => Cow::Borrowed(host.as_str()),
-                    },
-                };
-                http::client_tls_with_time(&name, tls.certificate_path.as_deref(), clock)
-                    .map_err(|error| hop_error(error, &config.tag, "TLS"))
-            })
-            .transpose()?;
+        let (tls, hysteria2) =
+            prepare_tls(&config, clock).map_err(|error| hop_error(error, &config.tag, "TLS"))?;
         Ok(Self {
             tag: config.tag,
             kind: config.kind,
             detour,
             tls,
-            resolver,
+            hysteria2,
+            resolver: config.domain_resolver,
         })
     }
 
     async fn handshake(&self, session: Session, destination: &Destination) -> io::Result<Session> {
         match &self.kind {
             OutboundKind::Direct => Ok(session),
+            OutboundKind::Hysteria2 { .. } => unreachable!("QUIC opens its own TCP tunnel"),
             OutboundKind::Socks5 { credentials, .. } => {
                 socks5::connect_over_with_auth(session, destination, credentials.as_ref()).await
             }
@@ -155,6 +142,55 @@ impl Outbound {
     }
 }
 
+fn prepare_tls(
+    config: &OutboundConfig,
+    clock: Option<Arc<dyn TimeProvider>>,
+) -> io::Result<(Option<Client>, Option<hysteria2::Client>)> {
+    if let OutboundKind::Hysteria2 { server, options } = &config.kind {
+        let name = tls_name(options.tls.server_name.as_deref(), server);
+        let mut tls = cheeze_tls::client_config_with_verification(
+            options.tls.certificate.as_ref().map(|pem| pem.as_pem()),
+            clock,
+            options.tls.insecure,
+            options.tls.pins.clone(),
+        )?;
+        tls.enable_sni = !options.tls.disable_sni;
+        let client = hysteria2::Client::new(
+            tls,
+            name.into_owned(),
+            &options.password,
+            options.bandwidth,
+            options.quic.clone(),
+            options.obfs.clone(),
+            options.hopping.clone(),
+        )?;
+        return Ok((None, Some(client)));
+    }
+    let Some(tls) = &config.tls else {
+        return Ok((None, None));
+    };
+    let OutboundKind::Http { server, .. } = &config.kind else {
+        return Err(invalid("unsupported outbound TLS"));
+    };
+    let name = tls_name(tls.server_name.as_deref(), server);
+    Ok((
+        Some(http::client_tls_with_time(
+            &name,
+            tls.certificate_path.as_deref(),
+            clock,
+        )?),
+        None,
+    ))
+}
+
+fn tls_name<'a>(name: Option<&'a str>, server: &'a Destination) -> Cow<'a, str> {
+    match (name, server) {
+        (Some(name), _) => Cow::Borrowed(name),
+        (None, Destination::Ip(address)) => Cow::Owned(address.ip().to_string()),
+        (None, Destination::Domain(host, _)) => Cow::Borrowed(host),
+    }
+}
+
 impl Outbounds {
     pub fn new(configs: Vec<OutboundConfig>, config: Option<&Config>) -> io::Result<Self> {
         Self::with_time(configs, config, None)
@@ -223,11 +259,88 @@ impl Outbounds {
         }
     }
 
+    pub(super) async fn connect_direct(
+        &self,
+        dialer: &impl Dialer,
+        target: &Destination,
+    ) -> io::Result<Session> {
+        let Destination::Domain(host, port) = target else {
+            return dialer.connect(target).await;
+        };
+        let addresses = self
+            .lookup_dial(
+                host,
+                None,
+                &MatchContext {
+                    network: Some(cheeze_rules::Network::Tcp),
+                    destination_domain: Some(host),
+                    destination_port: *port,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        dial_addresses(
+            dialer,
+            addresses
+                .into_iter()
+                .map(|ip| SocketAddr::new(ip, *port))
+                .collect(),
+        )
+        .await
+    }
+
     pub(super) fn tag(&self, index: usize) -> &str {
         &self.0[index].tag
     }
 
     pub async fn open_udp(
+        &self,
+        dialer: &impl Dialer,
+        index: usize,
+        target: &Destination,
+    ) -> io::Result<udp::Outbound> {
+        let outbound = &self.0[index];
+        if let OutboundKind::Hysteria2 { server, options } = &outbound.kind {
+            if options.network == Socks5Network::Tcp {
+                return Err(unsupported_network(&outbound.tag, "UDP"));
+            }
+            let client = outbound.hysteria2.as_ref().expect("prepared Hysteria 2");
+            let session = client
+                .open_udp(target.clone(), async || {
+                    self.carrier(dialer, outbound, server).await
+                })
+                .await
+                .map_err(|error| hop_error(error, &outbound.tag, "Hysteria 2 UDP"))?;
+            return Ok(udp::Outbound::Hysteria2(session));
+        }
+        self.open_udp_base(dialer, index, target).await
+    }
+
+    async fn carrier(
+        &self,
+        dialer: &impl Dialer,
+        outbound: &Outbound,
+        server: &Destination,
+    ) -> io::Result<udp::Outbound> {
+        if let Some(detour) = outbound.detour {
+            return Box::pin(self.open_udp(dialer, detour, server)).await;
+        }
+        let addresses = outbound
+            .dial_addresses(
+                server,
+                self,
+                outbound.resolver.as_ref(),
+                &MatchContext {
+                    outbound: Some(&outbound.tag),
+                    network: Some(cheeze_rules::Network::Udp),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        Ok(udp::Outbound::Direct(addresses))
+    }
+
+    async fn open_udp_base(
         &self,
         dialer: &impl Dialer,
         index: usize,
@@ -511,7 +624,25 @@ impl Outbounds {
         let mut outbound = &self.0[index];
         let mut destination = target;
         let mut resolver = None;
-        loop {
+        let mut session = loop {
+            if let OutboundKind::Hysteria2 { server, options } = &outbound.kind {
+                if options.network == Socks5Network::Udp {
+                    return Err(unsupported_network(&outbound.tag, "TCP"));
+                }
+                let client = outbound.hysteria2.as_ref().expect("prepared Hysteria 2");
+                let target = if let Some(resolver) = resolver {
+                    self.resolve_tunnel_target(outbound, destination, Some(resolver))
+                        .await?
+                } else {
+                    None
+                };
+                break client
+                    .connect_tcp(target.as_ref().unwrap_or(destination), async || {
+                        self.carrier(dialer, outbound, server).await
+                    })
+                    .await
+                    .map_err(|error| hop_error(error, &outbound.tag, "Hysteria 2 TCP"))?;
+            }
             if matches!(
                 outbound.kind,
                 OutboundKind::Socks5 {
@@ -532,14 +663,13 @@ impl Outbounds {
                 resolver = outbound.resolver.as_ref();
             }
             let Some(detour) = outbound.detour else {
-                break;
+                tracing::debug!(outbound = outbound.tag, target = ?destination, "dialing outbound socket");
+                break outbound
+                    .dial(dialer, destination, socket_timeout, self, resolver)
+                    .await?;
             };
             outbound = &self.0[detour];
-        }
-        tracing::debug!(outbound = outbound.tag, target = ?destination, "dialing outbound socket");
-        let mut session = outbound
-            .dial(dialer, destination, socket_timeout, self, resolver)
-            .await?;
+        };
         for (hop, destination, resolver) in hops.into_iter().rev() {
             tracing::debug!(outbound = hop.tag, target = ?destination, "establishing outbound tunnel");
             let resolved = self
@@ -594,6 +724,13 @@ async fn dial_addresses(dialer: &impl Dialer, addresses: Vec<SocketAddr>) -> io:
         }
     }
     Err(error)
+}
+
+fn unsupported_network(tag: &str, network: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!("outbound {tag:?} does not support {network}"),
+    )
 }
 
 fn hop_error(error: io::Error, tag: &str, operation: &str) -> io::Error {

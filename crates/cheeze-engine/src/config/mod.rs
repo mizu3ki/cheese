@@ -18,9 +18,9 @@ pub use log::{LogConfig, LogConfigError, LogLevel, LogOutput};
 pub use merge::MergeError;
 use serde_json::{Map, Value};
 pub use service::{
-    DomainResolverConfig, DomainStrategy, InboundConfig, InboundKind, InboundTlsConfig,
-    OutboundConfig, OutboundKind, OutboundTlsConfig, ServiceConfig, ServiceConfigError,
-    Socks5Network,
+    DomainResolverConfig, DomainStrategy, Hysteria2Inbound, Hysteria2Outbound, InboundConfig,
+    InboundKind, InboundTlsConfig, OutboundConfig, OutboundKind, OutboundTlsConfig, ServiceConfig,
+    ServiceConfigError, Socks5Network,
 };
 pub(crate) use service::{
     NtpConfig, decode_outbounds, dns_exchange_options, domain_resolver, parse_domain_strategy,

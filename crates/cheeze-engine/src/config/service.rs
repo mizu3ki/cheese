@@ -12,10 +12,12 @@ use serde_json::{Map, Value};
 
 use super::section_field;
 
+mod hysteria2;
 mod ntp;
+pub use hysteria2::{Hysteria2Inbound, Hysteria2Outbound};
 pub(crate) use ntp::NtpConfig;
 
-/// The inbound and outbound settings understood by the TCP service.
+/// The inbound and outbound settings understood by the proxy service.
 #[derive(Debug)]
 pub struct ServiceConfig {
     pub inbounds: Vec<InboundConfig>,
@@ -29,12 +31,14 @@ pub struct InboundConfig {
     pub tag: String,
     pub users: Vec<Credentials>,
     pub tls: Option<InboundTlsConfig>,
+    pub hysteria2: Option<Hysteria2Inbound>,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub enum InboundKind {
     Socks,
     Http,
+    Hysteria2,
 }
 
 impl InboundKind {
@@ -42,6 +46,7 @@ impl InboundKind {
         match self {
             Self::Socks => "socks",
             Self::Http => "http",
+            Self::Hysteria2 => "hysteria2",
         }
     }
 }
@@ -97,6 +102,10 @@ pub enum OutboundKind {
         server: Destination,
         credentials: Option<Credentials>,
     },
+    Hysteria2 {
+        server: Destination,
+        options: Box<Hysteria2Outbound>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -122,7 +131,7 @@ type DecodeResult<T> = Result<T, ServiceConfigError>;
 impl ServiceConfig {
     pub(super) fn decode(document: &Map<String, Value>) -> DecodeResult<Self> {
         if !components(document, "endpoints")?.is_empty() {
-            return Err(invalid("endpoints are not supported by the TCP service"));
+            return Err(invalid("endpoints are not supported by the proxy service"));
         }
         let entries = components(document, "inbounds")?;
         if entries.is_empty() {
@@ -174,15 +183,29 @@ impl InboundConfig {
         let kind = match string("type")? {
             Some("socks") => InboundKind::Socks,
             Some("http") => InboundKind::Http,
-            _ => return Err(invalid(format!("{path}.type: expected socks or http"))),
+            Some("hysteria2") => InboundKind::Hysteria2,
+            _ => {
+                return Err(invalid(format!(
+                    "{path}.type: expected socks, http or hysteria2"
+                )));
+            }
         };
         let supported: &[&str] = match kind {
             InboundKind::Socks => &["type", "tag", "listen", "listen_port", "users"],
             InboundKind::Http => &["type", "tag", "listen", "listen_port", "users", "tls"],
+            InboundKind::Hysteria2 => hysteria2::INBOUND_FIELDS,
         };
         validate_fields(inbound, &path, supported)?;
-        let users = users(inbound, &path, kind)?;
-        let tls = inbound_tls(inbound, &path)?;
+        let (users, hysteria2) = if matches!(kind, InboundKind::Hysteria2) {
+            (Vec::new(), Some(hysteria2::inbound(inbound, &path)?))
+        } else {
+            (users(inbound, &path, kind)?, None)
+        };
+        let tls = if hysteria2.is_some() {
+            None
+        } else {
+            inbound_tls(inbound, &path)?
+        };
         let ip = string("listen")?
             .map(str::parse::<IpAddr>)
             .transpose()
@@ -199,6 +222,7 @@ impl InboundConfig {
             tag,
             users,
             tls,
+            hysteria2,
         })
     }
 }
@@ -215,7 +239,11 @@ impl OutboundConfig {
             .map_err(|error| invalid(format!("{path}.{error}")))?
             .filter(|tag| !tag.is_empty())
             .map(str::to_owned);
-        let tls = outbound_tls(fields, &path)?;
+        let tls = if matches!(kind, OutboundKind::Hysteria2 { .. }) {
+            None
+        } else {
+            outbound_tls(fields, &path)?
+        };
         let domain_resolver = decode_domain_resolver(fields, &path)?;
         Ok(Self {
             tag,
@@ -369,8 +397,9 @@ fn outbound_kind(fields: &Map<String, Value>, path: &str) -> DecodeResult<Outbou
                 credentials: credentials(fields, path, Credentials::validate_http_basic)?,
             })
         }
+        Some("hysteria2") => hysteria2::outbound(fields, path),
         _ => Err(invalid(format!(
-            "{path}.type: expected direct, socks or http"
+            "{path}.type: expected direct, socks, http or hysteria2"
         ))),
     }
 }
@@ -475,6 +504,7 @@ fn users(
     let validate = match kind {
         InboundKind::Socks => Credentials::validate_socks5,
         InboundKind::Http => Credentials::validate_http_basic,
+        InboundKind::Hysteria2 => unreachable!("Hysteria 2 users are decoded separately"),
     };
     let users = components(fields, "users")
         .map_err(|error| invalid(format!("{path}.{error}")))?

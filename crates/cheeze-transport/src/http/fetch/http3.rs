@@ -1,5 +1,3 @@
-mod socks;
-
 use std::{collections::HashMap, io, net::SocketAddr, sync::Arc, time::Duration};
 
 use bytes::{Buf, Bytes};
@@ -123,9 +121,13 @@ impl Client {
             })
             .await?;
         let (endpoint, connection) = match path {
+            udp::Outbound::Hysteria2(tunnel) => {
+                let (endpoint, remote) = crate::quic::tunnel::endpoint(tunnel)?;
+                connect_endpoint(config.clone(), endpoint, remote, server_name).await?
+            }
             udp::Outbound::Direct(addresses) => connect(config, addresses, server_name).await?,
             udp::Outbound::Socks5(association, target) => {
-                let (endpoint, remote) = socks::endpoint(association, target)?;
+                let (endpoint, remote) = crate::quic::socks::endpoint(association, target)?;
                 connect_endpoint(config.clone(), endpoint, remote, server_name).await?
             }
         };

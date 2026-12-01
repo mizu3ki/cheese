@@ -6,7 +6,13 @@ edition = "2024"
 [dependencies]
 async-compression = { version = "0.4", features = ["gzip", "tokio"] }
 base64 = "0.22"
+blake2 = "0.10"
+
 bytes = "1"
+fastrand = "2"
+getrandom = "0.4"
+
+
 cheeze-tls = { path = "../cheeze-tls" }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 h3 = "0.0.8"
@@ -16,8 +22,10 @@ hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "tokio"] }
 percent-encoding = "2"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+quinn-proto = { version = "0.11", default-features = false }
+
 subtle = "2"
-tokio = { version = "1", features = ["io-util", "macros", "net", "sync", "time"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["io", "rt"] }
 tower-service = "0.3"
 url = "2"
