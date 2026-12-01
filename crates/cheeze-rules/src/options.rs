@@ -1,8 +1,8 @@
 use serde_json::{Map, Value};
 
-use crate::config::section_field;
+use crate::config_json::section_field;
 
-use super::{CompileError, Config, RuleKind};
+use super::{CompileError, RuleKind};
 
 /// The fields shared by the Route and DNS sections that feed the rule compiler.
 pub(super) struct RuleSection<'a> {
@@ -11,9 +11,12 @@ pub(super) struct RuleSection<'a> {
 }
 
 impl<'a> RuleSection<'a> {
-    pub(super) fn decode(config: &'a Config, kind: RuleKind) -> Result<Self, CompileError> {
+    pub(super) fn decode(
+        document: &'a Map<String, Value>,
+        kind: RuleKind,
+    ) -> Result<Self, CompileError> {
         let section = kind.section();
-        let fields = section_field(config.document(), section)
+        let fields = section_field(document, section)
             .filter(|value| !value.is_null())
             .map(|value| object(value).map_err(|error| CompileError::new(section, error)))
             .transpose()?;

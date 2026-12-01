@@ -2,11 +2,11 @@ use std::{borrow::Cow, collections::HashMap, sync::Arc};
 
 use serde_json::{Map, Value};
 
-use crate::config::section_field;
+use crate::config_json::{self, section_field};
 
 use super::options::{list, optional_rules};
 use super::srs::AdGuard;
-use super::{CompileError, Config, Matcher, object, string};
+use super::{CompileError, Matcher, object, string};
 
 #[derive(Clone, Copy, Debug)]
 pub enum RuleSetSource<'a> {
@@ -114,11 +114,11 @@ pub(super) struct RuleSets<'a> {
 }
 
 impl<'a> RuleSets<'a> {
-    pub(super) fn from_config(
-        config: &'a Config,
+    pub(super) fn from_document(
+        document: &'a Map<String, Value>,
         sources: &'a [(&'a str, RuleSetSource<'a>)],
     ) -> Result<Self, CompileError> {
-        let definitions = section_field(config.document(), "route")
+        let definitions = section_field(document, "route")
             .and_then(Value::as_object)
             .and_then(|route| section_field(route, "rule_set"));
         let definitions = optional_rules(definitions)
@@ -198,12 +198,12 @@ impl<'a> RuleSets<'a> {
             .ok_or_else(|| format!("no content supplied for rule-set {tag:?}"))?;
         let values = match (format, source) {
             (RuleSetFormat::Source, RuleSetSource::Json(source)) => {
-                let config = Config::parse(source).map_err(|error| error.to_string())?;
-                let version = section_field(config.document(), "version").and_then(Value::as_u64);
+                let document = config_json::parse(source).map_err(|error| error.to_string())?;
+                let version = section_field(&document, "version").and_then(Value::as_u64);
                 if !matches!(version, Some(1..=5)) {
                     return Err("expected rule-set JSON version 1 through 5".into());
                 }
-                optional_rules(section_field(config.document(), "rules"))?.to_vec()
+                optional_rules(section_field(&document, "rules"))?.to_vec()
             }
             (RuleSetFormat::Binary, RuleSetSource::Srs(data)) => {
                 let decoded = super::srs::decode(data)?;

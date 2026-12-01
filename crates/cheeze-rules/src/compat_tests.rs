@@ -5,7 +5,7 @@ use super::*;
 
 #[test]
 fn route_options_override_destination_used_by_later_rules() {
-    let config = Config::parse(r#"{"route":{"rules":[
+    let config = config_json::parse(r#"{"route":{"rules":[
         {"inbound":"tun","action":"route-options","override_address":"updated.example","override_port":853},
         {"domain":"updated.example","port":853,"outbound":"direct"}
     ]}}"#).unwrap();
@@ -35,14 +35,14 @@ fn rejects_empty_route_options_and_go_incompatible_port_ranges() {
         r#"{"network":"tcp","action":"route-options","udp_connect":false,"override_port":0}"#,
         r#"{"port_range":"+53:443","outbound":"direct"}"#,
     ] {
-        let config = Config::parse(format!(r#"{{"route":{{"rules":[{rule}]}}}}"#)).unwrap();
+        let config = config_json::parse(format!(r#"{{"route":{{"rules":[{rule}]}}}}"#)).unwrap();
         assert!(RuleProgram::from_config(&config, RuleKind::Route).is_err());
     }
 }
 
 #[test]
 fn metadata_predicates_use_supplied_snapshots_and_go_regex_character_classes() {
-    let config = Config::parse(
+    let config = config_json::parse(
         r#"{"route":{"rules":[{
       "domain_regex":"^\\w+\\.test$",
       "source_ip_is_private":true,"ip_version":4,"client":"firefox",
@@ -122,7 +122,7 @@ const DNS_RESPONSES: &str = r#"{
 
 #[test]
 fn dns_can_match_and_select_an_injected_named_response() {
-    let config = Config::parse(DNS_RESPONSES).unwrap();
+    let config = config_json::parse(DNS_RESPONSES).unwrap();
     let program = RuleProgram::from_config(&config, RuleKind::Dns).unwrap();
     assert_eq!(
         DnsQueryType::from_name("CAA"),
@@ -173,7 +173,7 @@ fn dns_can_match_and_select_an_injected_named_response() {
 
 #[test]
 fn dns_record_matching_cannot_read_zone_includes() {
-    let config = Config::parse(
+    let config = config_json::parse(
         r#"{"dns":{"rules":[{"match_response":true,
         "response_answer":"$INCLUDE /does-not-exist","action":"reject"}]}}"#,
     )
@@ -194,7 +194,7 @@ const SRS_FIXTURES: &[&str] = &[
 
 #[test]
 fn reads_upstream_srs_versions_from_memory() {
-    let config = Config::parse(
+    let config = config_json::parse(
         r#"{"route":{"rule_set":[{"type":"local","tag":"set","path":"rules.srs"}],
         "rules":[{"rule_set":"set","outbound":"direct"}]}}"#,
     )
@@ -242,7 +242,7 @@ fn reads_upstream_srs_versions_from_memory() {
 
 #[test]
 fn consumes_external_source_rule_sets_without_reading_their_url() {
-    let config = Config::parse(r#"{"route":{"rule_set":[{"type":"remote","tag":"set","url":"https://example.com/rules.json?rev=5"}],
+    let config = config_json::parse(r#"{"route":{"rule_set":[{"type":"remote","tag":"set","url":"https://example.com/rules.json?rev=5"}],
         "rules":[{"rule_set":"set","outbound":"direct"}]}}"#).unwrap();
     let source = RuleSetSource::Json(r#"{"version":5,"rules":[{"domain_suffix":"example.org"}]}"#);
     let program =
@@ -259,7 +259,7 @@ fn consumes_external_source_rule_sets_without_reading_their_url() {
 
 #[test]
 fn matches_upstream_binary_adguard_rules() {
-    let config = Config::parse(
+    let config = config_json::parse(
         r#"{"route":{"rule_set":[{"type":"local","tag":"set","path":"filter.srs"}],
         "rules":[{"rule_set":"set","outbound":"direct"}]}}"#,
     )
@@ -297,7 +297,7 @@ fn matches_upstream_binary_adguard_rules() {
 
 #[test]
 fn legacy_dns_filters_injected_addresses_before_commit() {
-    let config = Config::parse(r#"{"dns":{"rules":[
+    let config = config_json::parse(r#"{"dns":{"rules":[
         {"type":"logical","mode":"and","rules":[{"domain":"example.com"},{"ip_cidr":"192.0.2.0/24"}],"server":"one"},
         {"action":"reject"}
     ]}}"#).unwrap();
@@ -350,7 +350,7 @@ fn legacy_dns_filters_injected_addresses_before_commit() {
 
 #[test]
 fn dns_references_must_follow_their_evaluate_action() {
-    let config = Config::parse(
+    let config = config_json::parse(
         r#"{"dns":{"rules":[
         {"match_response":"later","action":"respond"},
         {"action":"evaluate","server":"server","tag":"later"}
@@ -391,7 +391,7 @@ fn next_dns_query(
 
 #[test]
 fn racing_dns_prefers_a_ready_match_and_cancels_losing_queries() {
-    let config = Config::parse(DNS_RACE).unwrap();
+    let config = config_json::parse(DNS_RACE).unwrap();
     let program = RuleProgram::from_config(&config, RuleKind::Dns).unwrap();
     let context = MatchContext::default();
     assert!(matches!(
@@ -426,7 +426,7 @@ fn racing_dns_prefers_a_ready_match_and_cancels_losing_queries() {
 
 #[test]
 fn speculative_route_waits_for_race_misses_and_reuses_its_query() {
-    let config = Config::parse(DNS_RACE).unwrap();
+    let config = config_json::parse(DNS_RACE).unwrap();
     let program = RuleProgram::from_config(&config, RuleKind::Dns).unwrap();
     let context = MatchContext::default();
     let mut cursor = program.dns_cursor().unwrap();
@@ -450,7 +450,7 @@ fn speculative_route_waits_for_race_misses_and_reuses_its_query() {
 
 #[test]
 fn ordered_dns_waits_for_the_bound_response() {
-    let config = Config::parse(DNS_RESPONSES).unwrap();
+    let config = config_json::parse(DNS_RESPONSES).unwrap();
     let program = RuleProgram::from_config(&config, RuleKind::Dns).unwrap();
     let context = MatchContext {
         dns_query_type: Some(DnsQueryType::A),

@@ -1,10 +1,10 @@
 use std::net::SocketAddr;
 
+use cheeze_rules::{Action, ActionKind, MatchContext, Network, RuleProgram, Step};
 use cheeze_transport::tcp::Destination;
 use serde_json::Value;
 
 use super::outbound::Outbounds;
-use crate::rules::{Action, ActionKind, MatchContext, Network, RuleProgram, Step};
 
 pub(super) struct Router {
     pub rules: RuleProgram,
@@ -99,8 +99,9 @@ fn apply_options<'a>(action: &'a Action, context: &mut MatchContext<'a>) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Config;
     use crate::config::{OutboundConfig, OutboundKind};
-    use crate::{config::Config, rules::RuleKind};
+    use cheeze_rules::RuleKind;
 
     #[test]
     fn matches_later_rules_against_the_overridden_destination() {

@@ -39,7 +39,7 @@ fn match_at<'a>(step: Option<Step<'a>>, expected: usize, kind: ActionKind) -> &'
 
 #[test]
 fn route_can_match_new_metadata_after_a_continuing_action() {
-    let config = Config::parse(POLICIES).unwrap();
+    let config = config_json::parse(POLICIES).unwrap();
     let program = RuleProgram::from_config(&config, RuleKind::Route).unwrap();
     let mut cursor = program.cursor();
     let mut context = MatchContext {
@@ -58,7 +58,7 @@ fn route_can_match_new_metadata_after_a_continuing_action() {
 
 #[test]
 fn route_combines_address_and_port_alternatives_but_requires_each_group() {
-    let config = Config::parse(POLICIES).unwrap();
+    let config = config_json::parse(POLICIES).unwrap();
     let program = RuleProgram::from_config(&config, RuleKind::Route).unwrap();
     let ips = ["203.0.113.9".parse().unwrap()];
     let mut context = MatchContext {
@@ -85,7 +85,7 @@ fn route_combines_address_and_port_alternatives_but_requires_each_group() {
 
 #[test]
 fn dns_supports_query_type_names_and_codes_and_nested_inversion() {
-    let config = Config::parse(POLICIES).unwrap();
+    let config = config_json::parse(POLICIES).unwrap();
     let program = RuleProgram::from_config(&config, RuleKind::Dns).unwrap();
     let mut cursor = program.cursor();
     let mut query = MatchContext {
@@ -118,7 +118,7 @@ fn enums_preserve_custom_network_names_and_dns_codes() {
         "route":{"rules":[{"network":["icmp","custom"],"outbound":"direct"}]},
         "dns":{"rules":[{"query_type":[0,65280,"AAAA"],"server":"local"}]}
     }"#;
-    let config = Config::parse(source).unwrap();
+    let config = config_json::parse(source).unwrap();
     let route = RuleProgram::from_config(&config, RuleKind::Route).unwrap();
     let dns = RuleProgram::from_config(&config, RuleKind::Dns).unwrap();
 
@@ -142,7 +142,6 @@ fn enums_preserve_custom_network_names_and_dns_codes() {
         dns.cursor().advance(&context),
         Some(Step::Final(None))
     ));
-    assert_eq!(config.source(), source);
 }
 
 #[test]
@@ -161,7 +160,7 @@ fn reports_unsupported_conditions_and_nested_actions_at_their_rule() {
             "route.rules[0].rules[0]",
         ),
     ] {
-        let config = Config::parse(source).unwrap();
+        let config = config_json::parse(source).unwrap();
         let kind = if location.starts_with("dns.") {
             RuleKind::Dns
         } else {
@@ -200,7 +199,7 @@ const INLINE_RULE_SETS: &str = r#"{
 
 #[test]
 fn inline_rule_set_grouping_depends_on_the_shape_of_each_set() {
-    let config = Config::parse(INLINE_RULE_SETS).unwrap();
+    let config = config_json::parse(INLINE_RULE_SETS).unwrap();
     let program = RuleProgram::from_config(&config, RuleKind::Route).unwrap();
     let cases = [
         ("inner.example", Network::Tcp, 443, Some(0)),
@@ -233,7 +232,7 @@ fn inline_rule_set_grouping_depends_on_the_shape_of_each_set() {
 
 #[test]
 fn dns_reuses_inline_sets_and_applies_source_cidr_only_inside_the_set() {
-    let config = Config::parse(INLINE_RULE_SETS).unwrap();
+    let config = config_json::parse(INLINE_RULE_SETS).unwrap();
     let program = RuleProgram::from_config(&config, RuleKind::Dns).unwrap();
     let mut context = MatchContext {
         domain: Some("outer.example"),
@@ -264,7 +263,7 @@ fn reports_unsupported_inline_fields_and_ruleset_types() {
             "route.rule_set[0]",
         ),
     ] {
-        let config = Config::parse(format!(r#"{{"route":{{"rule_set":[{definition}],"rules":[{{"rule_set":"set","outbound":"direct"}}]}}}}"#)).unwrap();
+        let config = config_json::parse(format!(r#"{{"route":{{"rule_set":[{definition}],"rules":[{{"rule_set":"set","outbound":"direct"}}]}}}}"#)).unwrap();
         let error = RuleProgram::from_config(&config, RuleKind::Route).unwrap_err();
         assert_eq!(error.path, location);
     }
@@ -272,7 +271,7 @@ fn reports_unsupported_inline_fields_and_ruleset_types() {
 
 #[test]
 fn compiles_ascii_case_variants_of_rule_section_fields() {
-    let config = Config::parse(r#"{"ROUTE":{"RULE_SET":[{"tag":"set","rules":[{"domain":"example.com"}]}],"RULES":[{"rule_set":"set","outbound":"direct"}],"FINAL":"fallback"}}"#).unwrap();
+    let config = config_json::parse(r#"{"ROUTE":{"RULE_SET":[{"tag":"set","rules":[{"domain":"example.com"}]}],"RULES":[{"rule_set":"set","outbound":"direct"}],"FINAL":"fallback"}}"#).unwrap();
     let route = RuleProgram::from_config(&config, RuleKind::Route).unwrap();
     let context = MatchContext {
         domain: Some("example.com"),
@@ -287,7 +286,7 @@ fn compiles_ascii_case_variants_of_rule_section_fields() {
 
 #[test]
 fn decodes_rule_sections_without_validating_unrelated_config() {
-    let config = Config::parse(
+    let config = config_json::parse(
         r#"{
             "route": {"rules": [], "final": "ignored"},
             "ROUTE": {"rules": null, "final": null, "unknown": true},
@@ -307,7 +306,7 @@ fn decodes_rule_sections_without_validating_unrelated_config() {
 
 #[test]
 fn decodes_rule_set_content_only_for_referenced_tags() {
-    let config = Config::parse(
+    let config = config_json::parse(
         r#"{
             "route": {
                 "rule_set": [

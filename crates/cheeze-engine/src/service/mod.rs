@@ -7,14 +7,12 @@ mod router;
 
 use std::{future::Future, io, net::SocketAddr, sync::Arc};
 
+use cheeze_rules::{RuleKind, RuleProgram};
 use cheeze_transport::tcp::{ConnectError, ConnectRequest, Dialer, Session, SystemDialer};
 pub use fetch::FetchClient;
 use tokio::{sync::watch, task::JoinSet};
 
-use crate::{
-    config::Config,
-    rules::{RuleKind, RuleProgram},
-};
+use crate::config::Config;
 use inbound::Inbound;
 use outbound::Outbounds;
 use router::{RouteError, Router};

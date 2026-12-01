@@ -1,5 +1,11 @@
 [workspace]
-members = ["crates/cheeze-box", "crates/cheeze-engine", "crates/cheeze-tls", "crates/cheeze-transport"]
+members = [
+    "crates/cheeze-box",
+    "crates/cheeze-engine",
+    "crates/cheeze-rules",
+    "crates/cheeze-tls",
+    "crates/cheeze-transport",
+]
 resolver = "3"
 
 [workspace.lints.clippy]

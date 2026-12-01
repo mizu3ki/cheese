@@ -6,9 +6,11 @@
 mod log;
 mod merge;
 mod service;
-mod syntax;
 
-use std::{error::Error, fmt, path::Path};
+use std::{borrow::Borrow, path::Path};
+
+pub use cheeze_rules::config_json::ParseError;
+pub(crate) use cheeze_rules::config_json::section_field;
 
 pub use log::{LogConfig, LogConfigError, LogLevel, LogOutput};
 pub use merge::MergeError;
@@ -31,10 +33,7 @@ impl Config {
     /// A top-level JSON null is treated as an empty configuration.
     pub fn parse(source: impl Into<String>) -> Result<Self, ParseError> {
         let source = source.into();
-        let json = syntax::normalize(&source)?;
-        let document = serde_json::from_slice::<Option<_>>(&json)
-            .map_err(ParseError::Json)?
-            .unwrap_or_default();
+        let document = cheeze_rules::config_json::parse(&source)?;
         Ok(Self { source, document })
     }
 
@@ -71,41 +70,9 @@ impl Config {
     }
 }
 
-// Top-level and section structs are decoded by Go's case-insensitive field lookup.
-pub(crate) fn section_field<'a>(fields: &'a Map<String, Value>, name: &str) -> Option<&'a Value> {
-    fields
-        .iter()
-        .rev()
-        .find(|(key, _)| key.eq_ignore_ascii_case(name))
-        .map(|(_, value)| value)
-}
-
-#[derive(Debug)]
-pub enum ParseError {
-    Json(serde_json::Error),
-    UnterminatedBlockComment { line: usize, column: usize },
-}
-
-impl fmt::Display for ParseError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Json(error) => error.fmt(formatter),
-            Self::UnterminatedBlockComment { line, column } => {
-                write!(
-                    formatter,
-                    "unterminated block comment at line {line} column {column}"
-                )
-            }
-        }
-    }
-}
-
-impl Error for ParseError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Json(error) => Some(error),
-            Self::UnterminatedBlockComment { .. } => None,
-        }
+impl Borrow<Map<String, Value>> for Config {
+    fn borrow(&self) -> &Map<String, Value> {
+        self.document()
     }
 }
 

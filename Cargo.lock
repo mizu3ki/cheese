@@ -181,17 +181,26 @@ dependencies = [
 name = "cheeze-engine"
 version = "0.1.0"
 dependencies = [
- "base64",
+ "cheeze-rules",
  "cheeze-tls",
  "cheeze-transport",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "cheeze-rules"
+version = "0.1.0"
+dependencies = [
+ "base64",
  "flate2",
  "hickory-proto",
  "ipnet",
  "regex",
  "serde_json",
- "tokio",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]

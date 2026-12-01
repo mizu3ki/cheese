@@ -4,6 +4,7 @@
 //! continues the walk may change the metadata passed to the next call.
 
 mod action;
+pub mod config_json;
 mod dns_response;
 mod dns_scheduler;
 mod dns_types;
@@ -14,11 +15,9 @@ mod options;
 mod rule_set;
 mod srs;
 
-use std::{error::Error, fmt, net::IpAddr};
+use std::{borrow::Borrow, error::Error, fmt, net::IpAddr};
 
-use serde_json::Value;
-
-use crate::config::Config;
+use serde_json::{Map, Value};
 
 pub use action::{Action, ActionKind};
 pub use dns_response::{DnsRecord, DnsResponse};
@@ -91,20 +90,24 @@ pub struct RuleProgram {
 impl RuleProgram {
     /// Compiles one rule list. Unsupported rule features produce a compile error
     /// with the rule location so they cannot be silently skipped.
-    pub fn from_config(config: &Config, kind: RuleKind) -> Result<Self, CompileError> {
+    pub fn from_config(
+        config: &impl Borrow<Map<String, Value>>,
+        kind: RuleKind,
+    ) -> Result<Self, CompileError> {
         Self::with_rule_sets(config, kind, &[])
     }
 
     /// Compiles rules using caller-supplied content for local and remote rule-sets.
     /// Content is keyed by rule-set tag, after any tag-template expansion.
     pub fn with_rule_sets(
-        config: &Config,
+        config: &impl Borrow<Map<String, Value>>,
         kind: RuleKind,
         sources: &[(&str, RuleSetSource<'_>)],
     ) -> Result<Self, CompileError> {
         let section = kind.section();
-        let options = RuleSection::decode(config, kind)?;
-        let mut rule_sets = RuleSets::from_config(config, sources)?;
+        let document = config.borrow();
+        let options = RuleSection::decode(document, kind)?;
+        let mut rule_sets = RuleSets::from_document(document, sources)?;
         let rules = options
             .rules
             .iter()

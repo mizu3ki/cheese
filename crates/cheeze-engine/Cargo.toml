@@ -10,13 +10,9 @@ workspace = true
 logging = ["dep:tracing-subscriber"]
 
 [dependencies]
-base64 = "0.22"
+cheeze-rules = { path = "../cheeze-rules" }
 cheeze-tls = { path = "../cheeze-tls" }
 cheeze-transport = { path = "../cheeze-transport" }
-flate2 = "1"
-hickory-proto = { version = "0.26", default-features = false, features = ["std"] }
-ipnet = "2"
-regex = "1"
 serde_json = { version = "1", features = ["preserve_order"] }
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
