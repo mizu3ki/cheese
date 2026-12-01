@@ -284,3 +284,43 @@ fn compiles_ascii_case_variants_of_rule_section_fields() {
         Some(Step::Final(Some("fallback")))
     ));
 }
+
+#[test]
+fn decodes_rule_sections_without_validating_unrelated_config() {
+    let config = Config::parse(
+        r#"{
+            "route": {"rules": [], "final": "ignored"},
+            "ROUTE": {"rules": null, "final": null, "unknown": true},
+            "dns": {"rules": "invalid", "final": "dns-default"},
+            "outbounds": [{"type": "unknown"}]
+        }"#,
+    )
+    .unwrap();
+    let route = RuleProgram::from_config(&config, RuleKind::Route).unwrap();
+    assert!(matches!(
+        route.cursor().advance(&MatchContext::default()),
+        Some(Step::Final(None))
+    ));
+    let error = RuleProgram::from_config(&config, RuleKind::Dns).unwrap_err();
+    assert_eq!(error.path, "dns.rules");
+}
+
+#[test]
+fn decodes_rule_set_content_only_for_referenced_tags() {
+    let config = Config::parse(
+        r#"{
+            "route": {
+                "rule_set": [
+                    {"tag": "unused", "type": "unknown"},
+                    {"tag": "bad", "type": "local", "path": 123}
+                ]
+            },
+            "dns": {"rules": [{"rule_set": "bad", "server": "local"}]}
+        }"#,
+    )
+    .unwrap();
+    RuleProgram::from_config(&config, RuleKind::Route).unwrap();
+    let error = RuleProgram::from_config(&config, RuleKind::Dns).unwrap_err();
+    assert_eq!(error.path, "route.rule_set[1]");
+    assert_eq!(error.message, "path: expected a string");
+}

@@ -5,10 +5,13 @@ use serde_json::{Map, Value};
 
 use super::dns_response::{ResponseBinding, ResponsePredicate};
 use super::metadata::MetadataPredicate;
+use super::options::{
+    LogicalMode, RuleConditionOptions, RuleShape, TextField, TextMatchOptions, list,
+    optional_rules, text,
+};
 use super::srs::{ADGUARD_FIELD, AdGuard};
 use super::{
     ActionKind, CompileError, DnsQueryType, MatchContext, Network, RuleKind, RuleSets, object,
-    optional_rules, string,
 };
 
 #[derive(Debug)]
@@ -46,18 +49,11 @@ impl Matcher {
         adguard: &[Arc<AdGuard>],
     ) -> Result<Self, CompileError> {
         let local_error = |error: String| CompileError::new(path, error);
-        let type_name = string(fields, "type")
-            .map_err(local_error)?
-            .unwrap_or_default();
-        let invert = match fields.get("invert") {
-            None | Some(Value::Null) => false,
-            Some(Value::Bool(invert)) => *invert,
-            _ => return Err(CompileError::new(path, "invert: expected a boolean")),
-        };
+        let options = RuleConditionOptions::decode(fields).map_err(local_error)?;
         let mut binding = None;
         let mut accept_empty = false;
-        let condition = match type_name {
-            "" | "default" => {
+        let condition = match options.shape {
+            RuleShape::Default => {
                 if kind == Some(RuleKind::Dns) {
                     binding = ResponseBinding::compile(fields.get("match_response"))
                         .map_err(local_error)?;
@@ -88,17 +84,11 @@ impl Matcher {
                 }
                 Condition::Default(Box::new(groups))
             }
-            "logical" => compile_logical(fields, kind, action, path, rule_sets, adguard)?,
-            _ => {
-                return Err(CompileError::new(
-                    path,
-                    format!("unsupported rule type {type_name:?}"),
-                ));
-            }
+            RuleShape::Logical => compile_logical(fields, kind, action, path, rule_sets, adguard)?,
         };
         Ok(Self {
             condition,
-            invert,
+            invert: options.invert,
             binding,
             accept_empty,
         })
@@ -291,14 +281,12 @@ fn compile_logical(
             Matcher::compile(fields, kind, None, &child_path, rule_sets, adguard)
         })
         .collect::<Result<Vec<_>, _>>()?;
-    match string(fields, "mode").map_err(|error| CompileError::new(path, error))? {
-        Some("and") => Ok(Condition::And(children)),
-        Some("or") => Ok(Condition::Or(children)),
-        _ => Err(CompileError::new(
-            path,
-            "logical mode must be 'and' or 'or'",
-        )),
-    }
+    Ok(
+        match LogicalMode::decode(fields).map_err(|error| CompileError::new(path, error))? {
+            LogicalMode::And => Condition::And(children),
+            LogicalMode::Or => Condition::Or(children),
+        },
+    )
 }
 
 fn structural_field(key: &str, kind: Option<RuleKind>, action: Option<ActionKind>) -> bool {
@@ -607,21 +595,9 @@ impl Predicate {
         if let Some(predicate) = MetadataPredicate::compile(key, value, kind)? {
             return Ok(Self::Metadata(predicate));
         }
-        if let Some(field) = TextField::from_key(key) {
-            if kind.is_none()
-                && matches!(
-                    field,
-                    TextField::Inbound | TextField::Protocol | TextField::AuthUser
-                )
-            {
-                return Err("unsupported headless match field".into());
-            }
-            let values = list(value, |value| text(value).map(str::to_owned))?;
-            if matches!(field, TextField::Domain | TextField::DomainSuffix)
-                && values.iter().any(String::is_empty)
-            {
-                return Err("empty domain is not supported".into());
-            }
+        if let Some(TextMatchOptions { field, values }) =
+            TextMatchOptions::decode(key, value, kind)?
+        {
             return Ok(Self::Text(field, values));
         }
         match key {
@@ -720,29 +696,7 @@ impl Predicate {
     }
 }
 
-#[derive(Debug)]
-enum TextField {
-    Inbound,
-    Protocol,
-    AuthUser,
-    Domain,
-    DomainSuffix,
-    DomainKeyword,
-}
-
 impl TextField {
-    fn from_key(key: &str) -> Option<Self> {
-        Some(match key {
-            "inbound" => Self::Inbound,
-            "protocol" => Self::Protocol,
-            "auth_user" => Self::AuthUser,
-            "domain" => Self::Domain,
-            "domain_suffix" => Self::DomainSuffix,
-            "domain_keyword" => Self::DomainKeyword,
-            _ => return None,
-        })
-    }
-
     fn matches(&self, values: &[String], context: &MatchContext<'_>, domain: Option<&str>) -> bool {
         let candidate = match self {
             Self::Inbound => context.inbound,
@@ -770,21 +724,6 @@ fn domain_suffix(domain: &str, suffix: &str) -> bool {
                 .strip_suffix(suffix)
                 .is_some_and(|prefix| prefix.ends_with('.'))
     }
-}
-
-pub(super) fn list<T>(
-    value: &Value,
-    parse: impl Fn(&Value) -> Result<T, String>,
-) -> Result<Vec<T>, String> {
-    match value {
-        Value::Null => Ok(Vec::new()),
-        Value::Array(values) => values.iter().map(parse).collect(),
-        value => parse(value).map(|single| vec![single]),
-    }
-}
-
-pub(super) fn text(value: &Value) -> Result<&str, String> {
-    value.as_str().ok_or_else(|| "expected a string".into())
 }
 
 fn integer(value: &Value) -> Result<u16, String> {

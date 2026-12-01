@@ -13,8 +13,8 @@ use serde_json::Value;
 
 use super::{
     ActionKind, CompileError, MatchContext, Rule,
-    matcher::{list, text},
     metadata::is_private,
+    options::{list, text},
 };
 
 pub(super) fn legacy_mode(rules: &[Rule]) -> Result<bool, CompileError> {

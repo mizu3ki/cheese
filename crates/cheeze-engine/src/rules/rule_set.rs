@@ -2,8 +2,9 @@ use std::{borrow::Cow, collections::HashMap, sync::Arc};
 
 use serde_json::{Map, Value};
 
+use super::options::{list, optional_rules, section_field};
 use super::srs::AdGuard;
-use super::{CompileError, Config, Matcher, object, optional_rules, section_field, string};
+use super::{CompileError, Config, Matcher, object, string};
 
 #[derive(Clone, Copy, Debug)]
 pub enum RuleSetSource<'a> {
@@ -17,9 +18,95 @@ struct LoadedSet<'a> {
     adguard: Vec<Arc<AdGuard>>,
 }
 
+#[derive(Clone, Copy)]
+struct RuleSetConfig<'a> {
+    kind: RuleSetKind<'a>,
+    fields: &'a Map<String, Value>,
+}
+
+#[derive(Clone, Copy)]
+enum RuleSetKind<'a> {
+    Inline,
+    Local,
+    Remote,
+    Unsupported(&'a str),
+}
+
+enum RuleSetContent<'a> {
+    Inline(&'a [Value]),
+    External(RuleSetFormat<'a>),
+}
+
+#[derive(Clone, Copy)]
+enum RuleSetFormat<'a> {
+    Source,
+    Binary,
+    Unsupported(&'a str),
+}
+
+impl<'a> RuleSetFormat<'a> {
+    fn name(self) -> &'a str {
+        match self {
+            Self::Source => "source",
+            Self::Binary => "binary",
+            Self::Unsupported(name) => name,
+        }
+    }
+}
+
+impl<'a> RuleSetConfig<'a> {
+    fn decode(value: &'a Value) -> Result<(Self, Vec<&'a str>), String> {
+        let fields = object(value)?;
+        let tags = tags(fields.get("tag"))?;
+        let kind = match string(fields, "type")?.unwrap_or_default() {
+            "" | "inline" => RuleSetKind::Inline,
+            "local" => RuleSetKind::Local,
+            "remote" => RuleSetKind::Remote,
+            name => RuleSetKind::Unsupported(name),
+        };
+        if tags.is_empty() || tags.iter().any(|tag| tag.is_empty()) {
+            return Err("missing rule-set tag".into());
+        }
+        if tags.len() > 1 && matches!(kind, RuleSetKind::Inline) {
+            return Err("inline rule-set does not support multiple tags".into());
+        }
+        Ok((Self { kind, fields }, tags))
+    }
+
+    // A declaration's content is decoded when a rule references its tag.
+    fn content(self) -> Result<RuleSetContent<'a>, String> {
+        let locator = match self.kind {
+            RuleSetKind::Inline => {
+                let rules = optional_rules(self.fields.get("rules"))?;
+                if rules.is_empty() {
+                    return Err("empty inline rule-set".into());
+                }
+                return Ok(RuleSetContent::Inline(rules));
+            }
+            RuleSetKind::Local => "path",
+            RuleSetKind::Remote => "url",
+            RuleSetKind::Unsupported(name) => {
+                return Err(format!("unsupported rule-set type {name:?}"));
+            }
+        };
+        let path =
+            string(self.fields, locator)?.ok_or_else(|| format!("missing rule-set {locator}"))?;
+        let format = string(self.fields, "format")?
+            .filter(|format| !format.is_empty())
+            .map(|format| match format {
+                "source" => RuleSetFormat::Source,
+                "binary" => RuleSetFormat::Binary,
+                name => RuleSetFormat::Unsupported(name),
+            })
+            .or_else(|| guess_format(path))
+            .ok_or("missing rule-set format")?;
+        Ok(RuleSetContent::External(format))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct RuleSets<'a> {
-    definitions: HashMap<&'a str, (usize, &'a Map<String, Value>)>,
+    definitions: HashMap<&'a str, (usize, RuleSetConfig<'a>)>,
     compiled: HashMap<&'a str, Arc<[Matcher]>>,
     sources: &'a [(&'a str, RuleSetSource<'a>)],
 }
@@ -40,20 +127,14 @@ impl<'a> RuleSets<'a> {
         };
         for (index, value) in definitions.iter().enumerate() {
             let path = format!("route.rule_set[{index}]");
-            let fields = object(value).map_err(|error| CompileError::new(&path, error))?;
-            let tags = tags(fields.get("tag")).map_err(|error| CompileError::new(&path, error))?;
-            let kind = string(fields, "type").map_err(|error| CompileError::new(&path, error))?;
-            if tags.is_empty() || tags.iter().any(|tag| tag.is_empty()) {
-                return Err(CompileError::new(path, "missing rule-set tag"));
-            }
-            if tags.len() > 1 && matches!(kind, None | Some("" | "inline")) {
-                return Err(CompileError::new(
-                    path,
-                    "inline rule-set does not support multiple tags",
-                ));
-            }
+            let (definition, tags) =
+                RuleSetConfig::decode(value).map_err(|error| CompileError::new(&path, error))?;
             for tag in tags {
-                if result.definitions.insert(tag, (index, fields)).is_some() {
+                if result
+                    .definitions
+                    .insert(tag, (index, definition))
+                    .is_some()
+                {
                     return Err(CompileError::new(
                         &path,
                         format!("duplicate rule-set tag {tag:?}"),
@@ -72,16 +153,25 @@ impl<'a> RuleSets<'a> {
         if let Some(compiled) = self.compiled.get(tag) {
             return Ok(Arc::clone(compiled));
         }
-        let Some((&tag, &(index, fields))) = self.definitions.get_key_value(tag) else {
+        let Some((&tag, &(index, definition))) = self.definitions.get_key_value(tag) else {
             return Err(CompileError::new(
                 reference,
                 format!("rule-set {tag:?} not found"),
             ));
         };
         let path = format!("route.rule_set[{index}]");
-        let loaded = self
-            .values(tag, fields)
+        let content = definition
+            .content()
             .map_err(|error| CompileError::new(&path, error))?;
+        let loaded = match content {
+            RuleSetContent::Inline(rules) => LoadedSet {
+                values: Cow::Borrowed(rules),
+                ..Default::default()
+            },
+            RuleSetContent::External(format) => self
+                .load_external(tag, format)
+                .map_err(|error| CompileError::new(&path, error))?,
+        };
         let compiled: Arc<[Matcher]> = loaded
             .values
             .iter()
@@ -97,29 +187,7 @@ impl<'a> RuleSets<'a> {
         Ok(compiled)
     }
 
-    fn values(&self, tag: &str, fields: &'a Map<String, Value>) -> Result<LoadedSet<'a>, String> {
-        let kind = string(fields, "type")?.unwrap_or_default();
-        let locator = match kind {
-            "" | "inline" => {
-                let values = optional_rules(fields.get("rules"))?;
-                return if values.is_empty() {
-                    Err("empty inline rule-set".into())
-                } else {
-                    Ok(LoadedSet {
-                        values: Cow::Borrowed(values),
-                        ..Default::default()
-                    })
-                };
-            }
-            "local" => "path",
-            "remote" => "url",
-            _ => return Err(format!("unsupported rule-set type {kind:?}")),
-        };
-        let path = string(fields, locator)?.ok_or_else(|| format!("missing rule-set {locator}"))?;
-        let format = string(fields, "format")?
-            .filter(|format| !format.is_empty())
-            .or_else(|| guess_format(path))
-            .ok_or("missing rule-set format")?;
+    fn load_external(&self, tag: &str, format: RuleSetFormat<'_>) -> Result<LoadedSet<'a>, String> {
         let source = self
             .sources
             .iter()
@@ -127,7 +195,7 @@ impl<'a> RuleSets<'a> {
             .map(|(_, source)| *source)
             .ok_or_else(|| format!("no content supplied for rule-set {tag:?}"))?;
         let values = match (format, source) {
-            ("source", RuleSetSource::Json(source)) => {
+            (RuleSetFormat::Source, RuleSetSource::Json(source)) => {
                 let config = Config::parse(source).map_err(|error| error.to_string())?;
                 let version = section_field(config.document(), "version").and_then(Value::as_u64);
                 if !matches!(version, Some(1..=5)) {
@@ -135,7 +203,7 @@ impl<'a> RuleSets<'a> {
                 }
                 optional_rules(section_field(config.document(), "rules"))?.to_vec()
             }
-            ("binary", RuleSetSource::Srs(data)) => {
+            (RuleSetFormat::Binary, RuleSetSource::Srs(data)) => {
                 let decoded = super::srs::decode(data)?;
                 return Ok(LoadedSet {
                     values: Cow::Owned(decoded.rules),
@@ -144,7 +212,8 @@ impl<'a> RuleSets<'a> {
             }
             _ => {
                 return Err(format!(
-                    "supplied rule-set content does not match format {format:?}"
+                    "supplied rule-set content does not match format {:?}",
+                    format.name()
                 ));
             }
         };
@@ -155,24 +224,24 @@ impl<'a> RuleSets<'a> {
     }
 }
 
-fn guess_format(locator: &str) -> Option<&'static str> {
+fn guess_format(locator: &str) -> Option<RuleSetFormat<'static>> {
     let locator = locator.split(['?', '#']).next()?;
     if locator.ends_with(".json") {
-        Some("source")
+        Some(RuleSetFormat::Source)
     } else if locator.ends_with(".srs") {
-        Some("binary")
+        Some(RuleSetFormat::Binary)
     } else {
         None
     }
 }
 
 pub(super) fn tags(value: Option<&Value>) -> Result<Vec<&str>, String> {
-    fn text(value: &Value) -> Result<&str, String> {
-        value.as_str().ok_or_else(|| "expected a string tag".into())
-    }
-    match value {
-        None | Some(Value::Null) => Ok(Vec::new()),
-        Some(Value::Array(values)) => values.iter().map(text).collect(),
-        Some(value) => text(value).map(|value| vec![value]),
-    }
+    value.map_or_else(
+        || Ok(Vec::new()),
+        |value| {
+            list(value, |tag| {
+                tag.as_str().ok_or_else(|| "expected a string tag".into())
+            })
+        },
+    )
 }

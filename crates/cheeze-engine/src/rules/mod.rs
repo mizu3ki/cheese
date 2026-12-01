@@ -10,12 +10,13 @@ mod dns_types;
 mod fields;
 mod matcher;
 mod metadata;
+mod options;
 mod rule_set;
 mod srs;
 
 use std::{error::Error, fmt, net::IpAddr};
 
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use crate::config::Config;
 
@@ -25,6 +26,7 @@ pub use dns_scheduler::{DnsCursor, DnsDecision, DnsQueryId, DnsStep};
 pub use fields::{DnsQueryType, Network};
 use matcher::Matcher;
 pub use metadata::{Interface, InterfaceKind, NetworkMetadata, ProcessMetadata};
+use options::{RuleSection, object, string};
 pub use rule_set::RuleSetSource;
 use rule_set::RuleSets;
 
@@ -101,21 +103,10 @@ impl RuleProgram {
         sources: &[(&str, RuleSetSource<'_>)],
     ) -> Result<Self, CompileError> {
         let section = kind.section();
-        let fields = section_field(config.document(), section)
-            .filter(|value| !value.is_null())
-            .map(|value| object(value).map_err(|error| CompileError::new(section, error)))
-            .transpose()?;
-        let final_tag = fields
-            .map(|fields| optional_string(section_field(fields, "final"), "final"))
-            .transpose()
-            .map_err(|error| CompileError::new(format!("{section}.final"), error))?
-            .flatten()
-            .filter(|tag| !tag.is_empty())
-            .map(str::to_owned);
-        let values = optional_rules(fields.and_then(|fields| section_field(fields, "rules")))
-            .map_err(|error| CompileError::new(format!("{section}.rules"), error))?;
+        let options = RuleSection::decode(config, kind)?;
         let mut rule_sets = RuleSets::from_config(config, sources)?;
-        let rules = values
+        let rules = options
+            .rules
             .iter()
             .enumerate()
             .map(|(index, value)| {
@@ -134,7 +125,7 @@ impl RuleProgram {
         let has_race = kind == RuleKind::Dns && rules.iter().any(|rule| rule.action.is_race());
         Ok(Self {
             rules,
-            final_tag,
+            final_tag: options.final_tag.map(str::to_owned),
             legacy_dns,
             kind,
             has_race,
@@ -315,39 +306,6 @@ impl fmt::Display for CompileError {
 }
 
 impl Error for CompileError {}
-
-fn object(value: &Value) -> Result<&Map<String, Value>, String> {
-    value.as_object().ok_or_else(|| "expected an object".into())
-}
-
-fn string<'a>(fields: &'a Map<String, Value>, name: &str) -> Result<Option<&'a str>, String> {
-    optional_string(fields.get(name), name)
-}
-
-fn optional_string<'a>(value: Option<&'a Value>, name: &str) -> Result<Option<&'a str>, String> {
-    match value {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(value)) => Ok(Some(value)),
-        _ => Err(format!("{name}: expected a string")),
-    }
-}
-
-// Top-level and section structs are decoded by Go's case-insensitive field lookup.
-fn section_field<'a>(fields: &'a Map<String, Value>, name: &str) -> Option<&'a Value> {
-    fields
-        .iter()
-        .rev()
-        .find(|(key, _)| key.eq_ignore_ascii_case(name))
-        .map(|(_, value)| value)
-}
-
-fn optional_rules(value: Option<&Value>) -> Result<&[Value], String> {
-    match value {
-        None | Some(Value::Null) => Ok(&[]),
-        Some(Value::Array(rules)) => Ok(rules),
-        _ => Err("expected an array".into()),
-    }
-}
 
 #[cfg(test)]
 mod compat_tests;

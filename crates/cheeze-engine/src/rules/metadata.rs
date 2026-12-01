@@ -6,7 +6,8 @@ use serde_json::Value;
 
 use super::{
     MatchContext, RuleKind,
-    matcher::{list, prefix, text},
+    matcher::prefix,
+    options::{list, text},
 };
 
 #[derive(Clone, Copy, Debug, Default)]
