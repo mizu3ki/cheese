@@ -1,0 +1,12 @@
+[package]
+name = "cheeze-dns"
+version = "0.1.0"
+edition = "2024"
+
+[lints]
+workspace = true
+
+[dependencies]
+cheeze-rules = { path = "../cheeze-rules" }
+hickory-proto = { version = "0.26", default-features = false, features = ["std"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "time"] }

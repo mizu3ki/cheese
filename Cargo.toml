@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/cheeze-box",
+    "crates/cheeze-dns",
     "crates/cheeze-engine",
     "crates/cheeze-rules",
     "crates/cheeze-tls",

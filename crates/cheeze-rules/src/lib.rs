@@ -20,7 +20,7 @@ use std::{borrow::Borrow, error::Error, fmt, net::IpAddr};
 use serde_json::{Map, Value};
 
 pub use action::{Action, ActionKind};
-pub use dns_response::{DnsRecord, DnsResponse};
+pub use dns_response::{DnsRecord, DnsResponse, PredefinedResponse};
 pub use dns_scheduler::{DnsCursor, DnsDecision, DnsQueryId, DnsStep};
 pub use fields::{DnsQueryType, Network};
 use matcher::Matcher;
@@ -88,6 +88,10 @@ pub struct RuleProgram {
 }
 
 impl RuleProgram {
+    pub fn rule_count(&self) -> usize {
+        self.rules.len()
+    }
+
     /// Compiles one rule list. Unsupported rule features produce a compile error
     /// with the rule location so they cannot be silently skipped.
     pub fn from_config(

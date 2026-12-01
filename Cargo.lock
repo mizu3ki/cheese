@@ -178,6 +178,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cheeze-dns"
+version = "0.1.0"
+dependencies = [
+ "cheeze-rules",
+ "hickory-proto",
+ "tokio",
+]
+
+[[package]]
 name = "cheeze-engine"
 version = "0.1.0"
 dependencies = [

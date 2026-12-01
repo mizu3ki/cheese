@@ -5,6 +5,12 @@ use super::{Action, ActionKind, DnsResponse, MatchContext, Rule, RuleProgram, no
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DnsQueryId(usize);
 
+impl DnsQueryId {
+    pub fn index(self) -> usize {
+        self.0
+    }
+}
+
 #[derive(Debug)]
 pub enum DnsDecision<'program> {
     Rule {

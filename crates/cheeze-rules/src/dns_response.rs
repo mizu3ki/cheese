@@ -112,6 +112,40 @@ pub struct DnsResponse<'a> {
     pub additional: &'a [DnsRecord],
 }
 
+pub struct PredefinedResponse {
+    pub rcode: u16,
+    pub answer: Vec<DnsRecord>,
+    pub authority: Vec<DnsRecord>,
+    pub additional: Vec<DnsRecord>,
+}
+
+impl PredefinedResponse {
+    pub fn from_action(action: &super::Action) -> Result<Self, String> {
+        let fields = action.parameters();
+        let records = |field| {
+            fields
+                .get(field)
+                .map(|value| list(value, parse_record))
+                .transpose()
+                .map(Option::unwrap_or_default)
+        };
+        let rcode = fields
+            .get("rcode")
+            .map(parse_rcode)
+            .transpose()?
+            .unwrap_or(0);
+        Ok(Self {
+            rcode: u16::try_from(rcode)
+                .ok()
+                .filter(|code| *code <= 4095)
+                .ok_or_else(|| "invalid predefined response code".to_string())?,
+            answer: records("answer")?,
+            authority: records("ns")?,
+            additional: records("extra")?,
+        })
+    }
+}
+
 impl DnsResponse<'_> {
     pub(super) fn any_address(&self, mut matches: impl FnMut(IpAddr) -> bool) -> bool {
         self.rcode == 0
