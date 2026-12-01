@@ -7,4 +7,5 @@ edition = "2024"
 workspace = true
 
 [dependencies]
+ipnet = "2"
 serde_json = { version = "1", features = ["preserve_order"] }
