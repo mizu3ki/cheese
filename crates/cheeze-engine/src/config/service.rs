@@ -56,7 +56,7 @@ pub struct OutboundConfig {
     pub domain_resolver: Option<DomainResolverConfig>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct DomainResolverConfig {
     pub server: String,
     pub strategy: Option<DomainStrategy>,
@@ -230,11 +230,18 @@ fn decode_domain_resolver(
     fields: &Map<String, Value>,
     path: &str,
 ) -> DecodeResult<Option<DomainResolverConfig>> {
-    let Some(value) = section_field(fields, "domain_resolver").filter(|value| !value.is_null())
-    else {
+    domain_resolver(fields, "domain_resolver", path)
+}
+
+pub(crate) fn domain_resolver(
+    fields: &Map<String, Value>,
+    key: &str,
+    path: &str,
+) -> DecodeResult<Option<DomainResolverConfig>> {
+    let Some(value) = section_field(fields, key).filter(|value| !value.is_null()) else {
         return Ok(None);
     };
-    let path = format!("{path}.domain_resolver");
+    let path = format!("{path}.{key}");
     let (server, strategy) = match value {
         Value::String(server) if server.is_empty() => return Ok(None),
         Value::String(server) => (Some(server.as_str()), None),
@@ -282,6 +289,7 @@ fn outbound_kind(fields: &Map<String, Value>, path: &str) -> DecodeResult<Outbou
                     "version",
                     "network",
                     "detour",
+                    "domain_resolver",
                     "username",
                     "password",
                 ],
@@ -305,6 +313,7 @@ fn outbound_kind(fields: &Map<String, Value>, path: &str) -> DecodeResult<Outbou
                     "server",
                     "server_port",
                     "detour",
+                    "domain_resolver",
                     "username",
                     "password",
                     "tls",

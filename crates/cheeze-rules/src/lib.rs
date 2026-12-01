@@ -92,6 +92,10 @@ impl RuleProgram {
         self.rules.len()
     }
 
+    pub fn has_action(&self, kind: ActionKind) -> bool {
+        self.rules.iter().any(|rule| rule.action.kind() == kind)
+    }
+
     /// Compiles one rule list. Unsupported rule features produce a compile error
     /// with the rule location so they cannot be silently skipped.
     pub fn from_config(
@@ -184,6 +188,14 @@ pub enum Step<'a> {
 impl<'a> RuleCursor<'a> {
     /// Returns the next action in rule order, or the final destination once.
     pub fn advance(&mut self, context: &MatchContext<'_>) -> Option<Step<'a>> {
+        self.advance_filtered(context, |_| true)
+    }
+
+    pub fn advance_filtered(
+        &mut self,
+        context: &MatchContext<'_>,
+        eligible: impl Fn(&Action) -> bool,
+    ) -> Option<Step<'a>> {
         if self.done {
             return None;
         }
@@ -199,6 +211,9 @@ impl<'a> RuleCursor<'a> {
         }
         let domain = normalized_domain(context);
         for (index, rule) in self.program.rules.iter().enumerate().skip(self.next) {
+            if !eligible(&rule.action) {
+                continue;
+            }
             let address_limit = self.program.legacy_dns && rule.matcher.has_address_limit();
             let matched = if self.program.legacy_dns {
                 (!address_limit

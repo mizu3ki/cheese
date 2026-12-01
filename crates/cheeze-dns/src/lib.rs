@@ -10,17 +10,26 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
     pin::Pin,
+    sync::Arc,
     time::Duration,
 };
 
 pub use hickory_proto::op::Message;
+pub use hickory_proto::rr::{RData, Record, RecordType};
 use hickory_proto::{
     op::{MessageType, OpCode, Query, ResponseCode},
-    rr::{DNSClass, Name, RData, RecordType},
+    rr::{DNSClass, Name},
 };
 use tokio::time::timeout;
+pub use wire::{Datagram, exchange_over_tcp, exchange_over_udp};
 
 const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub fn is_query(message: &Message) -> bool {
+    message.metadata.message_type == MessageType::Query
+        && message.metadata.op_code == OpCode::Query
+        && message.queries.len() == 1
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub enum Strategy {
@@ -31,23 +40,30 @@ pub enum Strategy {
     Ipv6Only,
 }
 
-/// A recursive UDP upstream with TCP fallback for truncated replies.
-#[derive(Clone, Copy, Debug)]
+/// A DNS upstream. Its transport may use the system sockets or a caller's dialer.
+#[derive(Clone)]
 pub struct Resolver {
-    server: SocketAddr,
+    exchange: Arc<dyn Fn(Message) -> ExchangeFuture<'static> + Send + Sync>,
 }
 
 impl Resolver {
     pub fn new(server: SocketAddr) -> Self {
-        Self { server }
+        Self::with_exchange(move |query| {
+            Box::pin(async move { wire::exchange(server, &query).await })
+        })
+    }
+
+    pub fn with_exchange(
+        exchange: impl Fn(Message) -> ExchangeFuture<'static> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            exchange: Arc::new(exchange),
+        }
     }
 
     /// Exchanges one DNS message with the upstream and returns its complete response.
     pub async fn exchange(&self, query: &Message) -> io::Result<Message> {
-        if query.metadata.message_type != MessageType::Query
-            || query.metadata.op_code != OpCode::Query
-            || query.queries.len() != 1
-        {
+        if !is_query(query) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "expected one DNS question",
@@ -55,8 +71,14 @@ impl Resolver {
         }
         let mut upstream_query = query.clone();
         upstream_query.metadata.id = Message::query().metadata.id;
-        let mut response =
-            timeout(QUERY_TIMEOUT, wire::exchange(self.server, &upstream_query)).await??;
+        let id = upstream_query.metadata.id;
+        let mut response = timeout(QUERY_TIMEOUT, (self.exchange)(upstream_query)).await??;
+        if response.metadata.id != id {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "DNS response ID mismatch",
+            ));
+        }
         response.metadata.id = query.metadata.id;
         Ok(response)
     }

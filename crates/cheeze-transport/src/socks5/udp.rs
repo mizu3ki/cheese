@@ -11,18 +11,75 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, ReadBuf},
     net::{UdpSocket, lookup_host},
-    task::JoinHandle,
+    task::{JoinHandle, JoinSet},
 };
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
-use super::{encode_address, invalid, send_command};
+use super::{encode_address, invalid, reply, send_command};
 use crate::{
     auth::Credentials,
-    tcp::{Destination, Session},
+    tcp::{ConnectRequest, Destination, Session, TcpStream},
 };
 
 const MAX_DATAGRAM: usize = u16::MAX as usize;
 const RECEIVE_BUDGET: usize = 16;
+
+pub(super) async fn serve_association<F>(
+    mut control: TcpStream,
+    request: ConnectRequest,
+    exchange: impl Fn(SocketAddr, ConnectRequest, Vec<u8>) -> F,
+) -> io::Result<()>
+where
+    F: Future<Output = io::Result<Option<Vec<u8>>>> + Send + 'static,
+{
+    let peer = control.peer_addr()?;
+    let mut local = control.local_addr()?;
+    local.set_port(0);
+    let socket = UdpSocket::bind(local).await?;
+    reply(&mut control, Ok(socket.local_addr()?)).await?;
+    let source_port = match request.destination {
+        Destination::Ip(address) => address.port(),
+        Destination::Domain(_, port) => port,
+    };
+    let mut client = None;
+    let mut packet = vec![0; MAX_DATAGRAM];
+    let mut queries = JoinSet::new();
+    loop {
+        tokio::select! {
+            _ = control.read_u8() => return Ok(()),
+            result = socket.recv_from(&mut packet), if queries.len() < RECEIVE_BUDGET => {
+                let (len, source) = result?;
+                if source.ip() != peer.ip()
+                    || (source_port != 0 && source_port != source.port())
+                    || client.is_some_and(|client| client != source)
+                {
+                    continue;
+                }
+                let Some((destination, payload)) = decode(&packet[..len]) else { continue };
+                client = Some(source);
+                let query = exchange(
+                    source,
+                    ConnectRequest {
+                        destination: destination.clone(),
+                        auth_user: request.auth_user.clone(),
+                    },
+                    payload.to_vec(),
+                );
+                queries.spawn(async move { (source, destination, query.await) });
+            }
+            result = queries.join_next(), if !queries.is_empty() => {
+                if let Some(Ok((source, destination, Ok(Some(payload))))) = result {
+                    let mut reply = vec![0, 0, 0];
+                    encode_address(&mut reply, &destination)?;
+                    if reply.len() + payload.len() <= MAX_DATAGRAM {
+                        reply.extend(payload);
+                        socket.send_to(&reply, source).await?;
+                    }
+                }
+            }
+        }
+    }
+}
 
 pub struct UdpAssociation {
     socket: UdpSocket,
@@ -47,8 +104,20 @@ impl fmt::Debug for UdpAssociation {
 
 /// Establishes a SOCKS5 UDP relay on a direct TCP control connection.
 pub async fn udp_associate(
+    control: Session,
+    credentials: Option<&Credentials>,
+) -> io::Result<UdpAssociation> {
+    udp_associate_with(control, credentials, async |host, port| {
+        Ok(lookup_host((host, port)).await?.collect())
+    })
+    .await
+}
+
+/// Establishes an association using the caller's DNS policy for a named relay.
+pub async fn udp_associate_with(
     mut control: Session,
     credentials: Option<&Credentials>,
+    resolve: impl AsyncFnOnce(&str, u16) -> io::Result<Vec<SocketAddr>> + Send,
 ) -> io::Result<UdpAssociation> {
     let (local, peer) = control.socket_addresses()?;
     // We cannot know the public UDP address or port before talking to the relay.
@@ -65,7 +134,7 @@ pub async fn udp_associate(
         credentials,
     )
     .await?;
-    let relay = relay_address(bound, peer).await?;
+    let relay = relay_address(bound, peer, resolve).await?;
     let local = if local.is_ipv4() == relay.is_ipv4() {
         let mut local = local;
         local.set_port(0);
@@ -187,7 +256,11 @@ impl Drop for UdpAssociation {
     }
 }
 
-async fn relay_address(bound: Destination, peer: SocketAddr) -> io::Result<SocketAddr> {
+async fn relay_address(
+    bound: Destination,
+    peer: SocketAddr,
+    resolve: impl AsyncFnOnce(&str, u16) -> io::Result<Vec<SocketAddr>>,
+) -> io::Result<SocketAddr> {
     let relay = match bound {
         Destination::Ip(bound) if bound.ip().is_unspecified() => {
             let mut relay = peer;
@@ -196,7 +269,7 @@ async fn relay_address(bound: Destination, peer: SocketAddr) -> io::Result<Socke
         }
         Destination::Ip(bound) => bound,
         Destination::Domain(host, port) => {
-            let addresses: Vec<_> = lookup_host((host.as_str(), port)).await?.collect();
+            let addresses = resolve(&host, port).await?;
             addresses
                 .iter()
                 .copied()

@@ -194,6 +194,7 @@ dependencies = [
  "cheeze-rules",
  "cheeze-tls",
  "cheeze-transport",
+ "ipnet",
  "serde_json",
  "tokio",
  "tracing",

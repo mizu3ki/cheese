@@ -18,6 +18,13 @@ pub(super) enum RouteError {
     Resolve(io::Error),
 }
 
+#[derive(Debug)]
+pub(super) enum RouteDecision {
+    Dial(Selection),
+    HijackDns,
+    Sniff,
+}
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(super) struct Selection {
     pub outbound: usize,
@@ -32,22 +39,20 @@ impl Router {
         auth_user: Option<&str>,
         network: Network,
         known_protocol: Option<&str>,
-    ) -> Result<Selection, RouteError> {
-        let (destination_ip, destination_domain, destination_port) = match destination {
-            Destination::Ip(address) => (Some(address.ip()), None, address.port()),
-            Destination::Domain(host, port) => (None, Some(host.as_str()), *port),
+    ) -> Result<RouteDecision, RouteError> {
+        let fake_domain = self.mapped_destination(destination)?;
+        let reverse_domain = match (destination, &fake_domain) {
+            (Destination::Ip(address), None) => self.outbounds.reverse_domain(address.ip()),
+            _ => None,
         };
-        let mut context = MatchContext {
-            inbound: inbound.map(|(tag, _)| tag),
+        let mut context = match_context(
+            inbound,
+            destination,
             auth_user,
-            source_ip: inbound.map(|(_, peer)| peer.ip()),
-            source_port: inbound.map_or(0, |(_, peer)| peer.port()),
-            network: Some(network),
-            destination_ip,
-            destination_domain,
-            destination_port,
-            ..Default::default()
-        };
+            network,
+            fake_domain.as_deref(),
+            reverse_domain.as_deref(),
+        );
         let mut resolved = Vec::new();
         let mut cursor = self.rules.cursor();
         let tag = loop {
@@ -76,21 +81,31 @@ impl Router {
                         }
                     }
                     ActionKind::Sniff => {
-                        if let Some(protocol) = known_protocol {
-                            context.protocol = Some(protocol);
-                            context.domain = destination_domain;
-                        } else {
-                            return Err(RouteError::Unavailable);
+                        if !apply_sniff(action, known_protocol, &mut context)? {
+                            return Ok(RouteDecision::Sniff);
                         }
                     }
                     ActionKind::Reject => return Err(RouteError::Rejected),
+                    ActionKind::HijackDns => return Ok(RouteDecision::HijackDns),
                     _ => return Err(RouteError::Unavailable),
                 },
                 Some(Step::Final(tag)) => break tag,
                 _ => return Err(RouteError::Unavailable),
             }
         };
-        self.selection(tag, &context, resolved).await
+        self.selection(tag, &context, resolved)
+            .await
+            .map(RouteDecision::Dial)
+    }
+
+    fn mapped_destination(&self, destination: &Destination) -> Result<Option<String>, RouteError> {
+        match destination {
+            Destination::Ip(address) => self
+                .outbounds
+                .fake_domain(address.ip())
+                .map_err(RouteError::Resolve),
+            Destination::Domain(..) => Ok(None),
+        }
     }
 
     async fn selection(
@@ -157,6 +172,58 @@ impl Router {
     }
 }
 
+fn match_context<'a>(
+    inbound: Option<(&'a str, SocketAddr)>,
+    destination: &'a Destination,
+    auth_user: Option<&'a str>,
+    network: Network,
+    fake_domain: Option<&'a str>,
+    reverse_domain: Option<&'a str>,
+) -> MatchContext<'a> {
+    let (destination_ip, destination_domain, destination_port) = match destination {
+        Destination::Ip(address) if fake_domain.is_some() => (None, fake_domain, address.port()),
+        Destination::Ip(address) => (Some(address.ip()), None, address.port()),
+        Destination::Domain(host, port) => (None, Some(host.as_str()), *port),
+    };
+    MatchContext {
+        inbound: inbound.map(|(tag, _)| tag),
+        auth_user,
+        source_ip: inbound.map(|(_, peer)| peer.ip()),
+        source_port: inbound.map_or(0, |(_, peer)| peer.port()),
+        network: Some(network),
+        destination_ip,
+        domain: reverse_domain,
+        destination_domain,
+        destination_port,
+        ..Default::default()
+    }
+}
+
+fn apply_sniff<'a>(
+    action: &Action,
+    known_protocol: Option<&'a str>,
+    context: &mut MatchContext<'a>,
+) -> Result<bool, RouteError> {
+    let sniffers = action.parameters().get("sniffer");
+    let allowed = |protocol| match sniffers {
+        Some(Value::Array(entries)) if !entries.is_empty() => {
+            entries.iter().any(|entry| entry.as_str() == Some(protocol))
+        }
+        Some(Value::String(name)) if !name.is_empty() => name == protocol,
+        _ => true,
+    };
+    match known_protocol {
+        Some(protocol) => {
+            if !protocol.is_empty() && allowed(protocol) {
+                context.protocol = Some(protocol);
+            }
+            Ok(true)
+        }
+        None if allowed("dns") => Ok(false),
+        None => Err(RouteError::Unavailable),
+    }
+}
+
 fn apply_options<'a>(action: &'a Action, context: &mut MatchContext<'a>) -> Result<(), RouteError> {
     for (key, value) in action.parameters() {
         let supported = match key.as_str() {
@@ -212,7 +279,7 @@ mod tests {
                 .unwrap(),
             ),
         };
-        let Ok(selection) = router
+        let Ok(RouteDecision::Dial(selection)) = router
             .select(
                 Some(("socks", "127.0.0.1:12345".parse().unwrap())),
                 &Destination::Domain("example.invalid".into(), 80),

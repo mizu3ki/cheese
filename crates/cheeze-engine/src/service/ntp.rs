@@ -103,9 +103,7 @@ impl Service {
         let detour = self.detour(outbounds)?;
         let path = match (&self.options.server, &self.options.resolver, detour) {
             (Destination::Domain(host, port), Some(resolver), _) => {
-                let addresses = self
-                    .resolve(outbounds, host, Some((&resolver.server, resolver.strategy)))
-                    .await?;
+                let addresses = self.resolve(outbounds, host, Some(resolver)).await?;
                 let addresses = addresses.into_iter().map(|ip| SocketAddr::new(ip, *port));
                 if let Some(index) = detour {
                     let target = addresses
@@ -150,15 +148,12 @@ impl Service {
         &self,
         outbounds: &Outbounds,
         host: &str,
-        resolver: Option<(&str, Option<crate::config::DomainStrategy>)>,
+        resolver: Option<&crate::config::DomainResolverConfig>,
     ) -> io::Result<Vec<IpAddr>> {
-        let (tag, strategy) =
-            resolver.map_or((None, None), |(tag, strategy)| (Some(tag), strategy));
         outbounds
-            .resolve(
+            .lookup_dial(
                 host,
-                tag,
-                strategy,
+                resolver,
                 &MatchContext {
                     network: Some(Network::Udp),
                     destination_domain: Some(host),

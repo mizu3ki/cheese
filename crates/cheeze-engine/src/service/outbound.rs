@@ -14,44 +14,46 @@ use cheeze_transport::{
     tcp::{Destination, Dialer, Session},
     udp,
 };
-use serde_json::Value;
-use tokio::{net::lookup_host, time::timeout};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::lookup_host,
+    time::timeout,
+};
 
 use crate::config::{
-    Config, DomainStrategy, OutboundConfig, OutboundKind, Socks5Network, section_field,
+    Config, DomainResolverConfig, DomainStrategy, OutboundConfig, OutboundKind, Socks5Network,
 };
 
-use super::{
-    dns::{ConfiguredResolver, DnsRuntime},
-    invalid,
-};
+use super::{dns::DnsRuntime, invalid};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const FETCH_SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
 const FETCH_PROXY_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
-pub(super) struct Outbounds(Vec<Outbound>, Option<DnsRuntime>);
+#[derive(Clone)]
+pub(super) struct Outbounds(Arc<[Outbound]>, Option<Arc<DnsRuntime>>);
 
 struct Outbound {
     tag: String,
     kind: OutboundKind,
     detour: Option<usize>,
     tls: Option<Client>,
-    resolver: Option<ConfiguredResolver>,
+    resolver: Option<DomainResolverConfig>,
 }
 
 impl Outbound {
     fn prepare(
         config: OutboundConfig,
         detour: Option<usize>,
-        dns: Option<&Value>,
+        dns: Option<&DnsRuntime>,
         clock: Option<Arc<dyn TimeProvider>>,
     ) -> io::Result<Self> {
-        let resolver = config
-            .domain_resolver
-            .map(|resolver| ConfiguredResolver::new(resolver, dns))
-            .transpose()
-            .map_err(|error| hop_error(error, &config.tag, "domain_resolver"))?;
+        let resolver = config.domain_resolver;
+        if let Some(resolver) = &resolver {
+            dns.ok_or_else(|| invalid("domain_resolver requires a dns configuration"))?
+                .validate_tag(&resolver.server)
+                .map_err(|error| hop_error(error, &config.tag, "domain_resolver"))?;
+        }
         let tls = config
             .tls
             .map(|tls| {
@@ -100,16 +102,16 @@ impl Outbound {
         dialer: &impl Dialer,
         target: &Destination,
         socket_timeout: Duration,
-        dns: Option<&DnsRuntime>,
+        outbounds: &Outbounds,
+        resolver: Option<&DomainResolverConfig>,
     ) -> io::Result<Session> {
         let result = async {
-            if matches!(target, Destination::Domain(..))
-                && (self.resolver.is_some() || dns.is_some())
-            {
+            if matches!(target, Destination::Domain(..)) && outbounds.1.is_some() {
                 let addresses = self
-                    .udp_addresses(
+                    .dial_addresses(
                         target,
-                        dns,
+                        outbounds,
+                        resolver.or(self.resolver.as_ref()),
                         &MatchContext {
                             outbound: Some(&self.tag),
                             network: Some(cheeze_rules::Network::Tcp),
@@ -126,31 +128,28 @@ impl Outbound {
         result.map_err(|error| hop_error(error, &self.tag, "dial"))
     }
 
-    async fn udp_addresses(
+    async fn dial_addresses(
         &self,
         target: &Destination,
-        dns: Option<&DnsRuntime>,
+        outbounds: &Outbounds,
+        resolver: Option<&DomainResolverConfig>,
         context: &MatchContext<'_>,
     ) -> io::Result<Vec<SocketAddr>> {
         match target {
             Destination::Ip(address) => Ok(vec![*address]),
-            Destination::Domain(host, port) => match (&self.resolver, dns) {
-                (Some(resolver), _) => resolver.lookup(host, *port).await,
-                (None, Some(dns)) => {
-                    let context = MatchContext {
-                        destination_domain: Some(host),
-                        destination_port: *port,
-                        ..context.clone()
-                    };
-                    Ok(dns
-                        .lookup(host, None, None, &context)
-                        .await?
-                        .into_iter()
-                        .map(|ip| SocketAddr::new(ip, *port))
-                        .collect())
-                }
-                (None, None) => Ok(lookup_host((host.as_str(), *port)).await?.collect()),
-            },
+            Destination::Domain(host, port) => {
+                let context = MatchContext {
+                    destination_domain: Some(host),
+                    destination_port: *port,
+                    ..context.clone()
+                };
+                Ok(outbounds
+                    .lookup_dial(host, resolver, &context)
+                    .await?
+                    .into_iter()
+                    .map(|ip| SocketAddr::new(ip, *port))
+                    .collect())
+            }
         }
     }
 }
@@ -165,7 +164,7 @@ impl Outbounds {
         config: Option<&Config>,
         clock: Option<Arc<dyn TimeProvider>>,
     ) -> io::Result<Self> {
-        let dns = config.and_then(|config| section_field(config.document(), "dns"));
+        let dns = config.map(DnsRuntime::new).transpose()?.flatten();
         if configs.is_empty() {
             configs.push(OutboundConfig {
                 tag: "direct".into(),
@@ -207,12 +206,13 @@ impl Outbounds {
         let entries = configs
             .into_iter()
             .zip(detours)
-            .map(|(config, detour)| Outbound::prepare(config, detour, dns, clock.clone()))
+            .map(|(config, detour)| Outbound::prepare(config, detour, dns.as_ref(), clock.clone()))
             .collect::<io::Result<Vec<_>>>()?;
-        Ok(Self(
-            entries,
-            config.map(DnsRuntime::new).transpose()?.flatten(),
-        ))
+        let outbounds = Self(entries.into(), dns.map(Arc::new));
+        if let Some(dns) = &outbounds.1 {
+            dns.validate_detours(&outbounds)?;
+        }
+        Ok(outbounds)
     }
 
     pub fn index(&self, tag: Option<&str>) -> Option<usize> {
@@ -232,9 +232,10 @@ impl Outbounds {
         match &outbound.kind {
             OutboundKind::Direct => Ok(udp::Outbound::Direct(
                 outbound
-                    .udp_addresses(
+                    .dial_addresses(
                         target,
-                        self.1.as_ref(),
+                        self,
+                        outbound.resolver.as_ref(),
                         &MatchContext {
                             outbound: Some(&outbound.tag),
                             network: Some(cheeze_rules::Network::Udp),
@@ -255,11 +256,39 @@ impl Outbounds {
                 tracing::debug!(outbound = outbound.tag, "opening SOCKS5 UDP association");
                 let entry = outbound.detour.map_or(outbound, |index| &self.0[index]);
                 let control = entry
-                    .dial(dialer, server, FETCH_SOCKET_TIMEOUT, self.1.as_ref())
+                    .dial(
+                        dialer,
+                        server,
+                        FETCH_SOCKET_TIMEOUT,
+                        self,
+                        outbound.resolver.as_ref(),
+                    )
                     .await?;
                 let association = timeout(
                     FETCH_PROXY_HANDSHAKE_TIMEOUT,
-                    socks5::udp_associate(control, credentials.as_ref()),
+                    socks5::udp_associate_with(
+                        control,
+                        credentials.as_ref(),
+                        async |host, port| {
+                            let addresses = self
+                                .lookup_dial(
+                                    host,
+                                    outbound.resolver.as_ref(),
+                                    &MatchContext {
+                                        outbound: Some(&outbound.tag),
+                                        network: Some(cheeze_rules::Network::Udp),
+                                        destination_domain: Some(host),
+                                        destination_port: port,
+                                        ..Default::default()
+                                    },
+                                )
+                                .await?;
+                            Ok(addresses
+                                .into_iter()
+                                .map(|ip| SocketAddr::new(ip, port))
+                                .collect())
+                        },
+                    ),
                 )
                 .await?
                 .map_err(|error| hop_error(error, &outbound.tag, "UDP association"))?;
@@ -275,6 +304,99 @@ impl Outbounds {
         }
     }
 
+    pub fn fake_domain(&self, address: IpAddr) -> io::Result<Option<String>> {
+        match &self.1 {
+            Some(dns) => dns.fake_domain(address),
+            None => Ok(None),
+        }
+    }
+
+    pub fn reverse_domain(&self, address: IpAddr) -> Option<String> {
+        self.1.as_ref()?.reverse_domain(address)
+    }
+
+    pub async fn exchange_dns(
+        &self,
+        packet: &[u8],
+        context: &MatchContext<'_>,
+    ) -> io::Result<Vec<u8>> {
+        let query = cheeze_dns::Message::from_vec(packet).map_err(io::Error::other)?;
+        if !cheeze_dns::is_query(&query) {
+            return Err(invalid("expected one DNS question"));
+        }
+        let response = if let Some(dns) = &self.1 {
+            dns.exchange(self, &query, context).await?
+        } else {
+            super::dns::local_resolver().exchange(&query).await?
+        };
+        response.to_vec().map_err(io::Error::other)
+    }
+
+    pub fn dns_stream(
+        &self,
+        inbound: &str,
+        peer: SocketAddr,
+        auth_user: Option<String>,
+    ) -> Session {
+        let outbounds = self.clone();
+        let inbound = inbound.to_owned();
+        super::dns::ingress::session(|mut dns| async move {
+            let context = MatchContext {
+                inbound: Some(&inbound),
+                source_ip: Some(peer.ip()),
+                source_port: peer.port(),
+                auth_user: auth_user.as_deref(),
+                network: Some(cheeze_rules::Network::Tcp),
+                protocol: Some("dns"),
+                ..Default::default()
+            };
+            while let Ok(size) = timeout(CONNECT_TIMEOUT, dns.read_u16()).await {
+                let Ok(size) = size else { break };
+                let mut packet = vec![0; usize::from(size)];
+                if !matches!(
+                    timeout(CONNECT_TIMEOUT, dns.read_exact(&mut packet)).await,
+                    Ok(Ok(_))
+                ) {
+                    break;
+                }
+                match outbounds.exchange_dns(&packet, &context).await {
+                    Ok(reply) => {
+                        let Ok(size) = u16::try_from(reply.len()) else {
+                            break;
+                        };
+                        if dns.write_u16(size).await.is_err()
+                            || dns.write_all(&reply).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        tracing::debug!(%error, "intercepted TCP DNS query failed");
+                        break;
+                    }
+                }
+            }
+        })
+    }
+
+    pub async fn lookup_dial(
+        &self,
+        host: &str,
+        resolver: Option<&DomainResolverConfig>,
+        context: &MatchContext<'_>,
+    ) -> io::Result<Vec<IpAddr>> {
+        if let Some(dns) = &self.1 {
+            return dns.lookup_dial(self, host, resolver, context).await;
+        }
+        self.resolve(
+            host,
+            resolver.map(|entry| entry.server.as_str()),
+            resolver.and_then(|entry| entry.strategy),
+            context,
+        )
+        .await
+    }
+
     pub async fn resolve(
         &self,
         host: &str,
@@ -283,7 +405,7 @@ impl Outbounds {
         context: &MatchContext<'_>,
     ) -> io::Result<Vec<IpAddr>> {
         if let Some(dns) = &self.1 {
-            return dns.lookup(host, tag, strategy, context).await;
+            return dns.lookup(self, host, tag, strategy, context).await;
         }
         if tag.is_some() {
             return Err(invalid(
@@ -330,7 +452,7 @@ impl Outbounds {
             ..context.clone()
         };
         Ok(outbound
-            .udp_addresses(target, self.1.as_ref(), &context)
+            .dial_addresses(target, self, outbound.resolver.as_ref(), &context)
             .await?
             .into_iter()
             .map(|addr| addr.ip())
@@ -379,6 +501,7 @@ impl Outbounds {
         let mut hops = Vec::new();
         let mut outbound = &self.0[index];
         let mut destination = target;
+        let mut resolver = None;
         loop {
             if matches!(
                 outbound.kind,
@@ -395,8 +518,9 @@ impl Outbounds {
             if let OutboundKind::Socks5 { server, .. } | OutboundKind::Http { server, .. } =
                 &outbound.kind
             {
-                hops.push((outbound, destination));
+                hops.push((outbound, destination, resolver));
                 destination = server;
+                resolver = outbound.resolver.as_ref();
             }
             let Some(detour) = outbound.detour else {
                 break;
@@ -405,15 +529,50 @@ impl Outbounds {
         }
         tracing::debug!(outbound = outbound.tag, "dialing outbound socket");
         let mut session = outbound
-            .dial(dialer, destination, socket_timeout, self.1.as_ref())
+            .dial(dialer, destination, socket_timeout, self, resolver)
             .await?;
-        for (hop, destination) in hops.into_iter().rev() {
+        for (hop, destination, resolver) in hops.into_iter().rev() {
             tracing::debug!(outbound = hop.tag, "establishing outbound tunnel");
-            session = timeout(handshake_timeout, hop.handshake(session, destination))
-                .await?
-                .map_err(|error| hop_error(error, &hop.tag, "handshake"))?;
+            let resolved = self
+                .resolve_tunnel_target(hop, destination, resolver)
+                .await?;
+            session = timeout(
+                handshake_timeout,
+                hop.handshake(session, resolved.as_ref().unwrap_or(destination)),
+            )
+            .await?
+            .map_err(|error| hop_error(error, &hop.tag, "handshake"))?;
         }
         Ok(session)
+    }
+
+    async fn resolve_tunnel_target(
+        &self,
+        hop: &Outbound,
+        target: &Destination,
+        resolver: Option<&DomainResolverConfig>,
+    ) -> io::Result<Option<Destination>> {
+        let (Destination::Domain(..), Some(resolver)) = (target, resolver) else {
+            return Ok(None);
+        };
+        let addresses = hop
+            .dial_addresses(
+                target,
+                self,
+                Some(resolver),
+                &MatchContext {
+                    outbound: Some(&hop.tag),
+                    network: Some(cheeze_rules::Network::Tcp),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        addresses
+            .first()
+            .copied()
+            .map(Destination::Ip)
+            .map(Some)
+            .ok_or_else(|| invalid("DNS returned no proxy addresses"))
     }
 }
 

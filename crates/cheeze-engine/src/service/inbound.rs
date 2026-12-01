@@ -24,16 +24,23 @@ struct InboundSettings {
 }
 
 impl InboundSettings {
-    async fn serve<F>(
+    async fn serve<F, U>(
         &self,
         client: TcpStream,
         connect: impl Fn(ConnectRequest) -> F + Clone,
+        exchange: Option<impl Fn(SocketAddr, ConnectRequest, Vec<u8>) -> U>,
     ) -> io::Result<()>
     where
         F: Future<Output = Result<Session, ConnectError>>,
+        U: Future<Output = io::Result<Option<Vec<u8>>>> + Send + 'static,
     {
         match (self.kind, &self.tls) {
-            (InboundKind::Socks, _) => socks5::serve_with_auth(client, &self.users, connect).await,
+            (InboundKind::Socks, _) => match exchange {
+                Some(exchange) => {
+                    socks5::serve_with_udp(client, &self.users, connect, exchange).await
+                }
+                None => socks5::serve_with_auth(client, &self.users, connect).await,
+            },
             (InboundKind::Http, None) => http::serve_with_auth(client, &self.users, connect).await,
             (InboundKind::Http, Some(tls)) => {
                 http::serve_with_tls(client, &self.users, connect, tls).await
@@ -116,10 +123,16 @@ impl Inbound {
                     clients.spawn(async move {
                         let shared = &*state;
                         let tag = settings.tag.as_str();
+                        let state_ref = &state;
                         let connect = |request| async move {
-                            shared.connect(tag, peer, request).await
+                            state_ref.connect(tag, peer, request).await
                         };
-                        if let Err(error) = settings.serve(client, connect).await {
+                        let exchange = shared.router.rules.has_action(cheeze_rules::ActionKind::HijackDns).then_some(|source, request, packet| {
+                            let state = state.clone();
+                            let settings = settings.clone();
+                            async move { state.dns_packet(&settings.tag, source, request, packet).await }
+                        });
+                        if let Err(error) = settings.serve(client, connect, exchange).await {
                             tracing::debug!(tag = settings.tag, %peer, %error, "proxy connection ended");
                         }
                     });

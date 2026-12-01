@@ -77,7 +77,7 @@ impl Session {
         })
     }
 
-    pub(crate) fn from_stream(
+    pub fn from_stream(
         stream: impl AsyncRead + AsyncWrite + Send + Unpin + 'static,
         bound_addr: SocketAddr,
     ) -> Self {

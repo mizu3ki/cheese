@@ -11,7 +11,7 @@ use tokio::{io::AsyncWrite, sync::Mutex};
 use super::{
     invalid,
     outbound::Outbounds,
-    router::{RouteError, Router, Selection},
+    router::{RouteDecision, RouteError, Router, Selection},
 };
 use crate::config::{Config, decode_outbounds, route_final};
 
@@ -144,7 +144,7 @@ impl Routed {
             FetchProtocol::Https => (Network::Tcp, "tls"),
             FetchProtocol::Http3 => (Network::Udp, "quic"),
         };
-        let selection = self
+        let decision = self
             .router
             .select(None, target, None, network, Some(sniffed))
             .await
@@ -159,6 +159,12 @@ impl Routed {
                 ),
                 RouteError::Resolve(error) => error,
             })?;
+        let RouteDecision::Dial(selection) = decision else {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "HTTP fetch cannot hijack DNS",
+            ));
+        };
         let mut clients = self.clients.lock().await;
         let client = clients.entry(selection.clone()).or_insert_with(|| {
             Arc::new(http::FetchClient::new(OutboundDialer {

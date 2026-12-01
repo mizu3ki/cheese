@@ -26,9 +26,25 @@ impl Policy {
         context: &MatchContext<'_>,
         server: impl Fn(Option<&str>) -> io::Result<Resolver> + Sync,
     ) -> io::Result<Vec<IpAddr>> {
+        self.lookup_host_filtered(host, strategy, context, server, |_| true)
+            .await
+    }
+
+    pub async fn lookup_host_filtered(
+        &self,
+        host: &str,
+        strategy: Strategy,
+        context: &MatchContext<'_>,
+        server: impl Fn(Option<&str>) -> io::Result<Resolver> + Sync,
+        eligible: impl Fn(&Action) -> bool + Sync,
+    ) -> io::Result<Vec<IpAddr>> {
         let server = &server;
+        let eligible = &eligible;
         lookup_host_with(host, strategy, |query| {
-            Box::pin(async move { self.exchange(&query, context, server).await })
+            Box::pin(async move {
+                self.exchange_filtered(&query, context, server, eligible)
+                    .await
+            })
         })
         .await
     }
@@ -38,6 +54,17 @@ impl Policy {
         query: &Message,
         context: &MatchContext<'_>,
         server: &(impl Fn(Option<&str>) -> io::Result<Resolver> + Sync),
+    ) -> io::Result<Message> {
+        self.exchange_filtered(query, context, server, &|_| true)
+            .await
+    }
+
+    async fn exchange_filtered(
+        &self,
+        query: &Message,
+        context: &MatchContext<'_>,
+        server: &(impl Fn(Option<&str>) -> io::Result<Resolver> + Sync),
+        eligible: &(impl Fn(&Action) -> bool + Sync),
     ) -> io::Result<Message> {
         let [question] = query.queries.as_slice() else {
             return Err(invalid("expected one DNS question"));
@@ -57,9 +84,9 @@ impl Policy {
             .map(|_| OnceLock::new())
             .collect();
         if let Some(cursor) = self.rules.dns_cursor() {
-            modern(query, &context, &results, cursor, server).await
+            modern(query, &context, &results, cursor, server, eligible).await
         } else {
-            self.legacy(query, &context, server).await
+            self.legacy(query, &context, server, eligible).await
         }
     }
 
@@ -68,11 +95,12 @@ impl Policy {
         query: &Message,
         context: &MatchContext<'_>,
         server: &(impl Fn(Option<&str>) -> io::Result<Resolver> + Sync),
+        eligible: &(impl Fn(&Action) -> bool + Sync),
     ) -> io::Result<Message> {
         let mut cursor = self.rules.cursor();
         let mut options = Vec::new();
         loop {
-            match cursor.advance(context) {
+            match cursor.advance_filtered(context, eligible) {
                 Some(Step::Match { action, .. }) if action.kind() == ActionKind::RouteOptions => {
                     options.push(action)
                 }
@@ -98,10 +126,11 @@ async fn modern<'a>(
     results: &'a [OnceLock<io::Result<Message>>],
     mut cursor: cheeze_rules::DnsCursor<'_, 'a>,
     server: &(impl Fn(Option<&str>) -> io::Result<Resolver> + Sync),
+    eligible: &(impl Fn(&Action) -> bool + Sync),
 ) -> io::Result<Message> {
     let mut pending = JoinSet::new();
     loop {
-        match cursor.advance(context) {
+        match cursor.advance_filtered(context, eligible) {
             Some(DnsStep::Query {
                 id,
                 action,

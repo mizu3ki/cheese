@@ -1,19 +1,44 @@
-use std::{io, net::SocketAddr};
+use std::{future::Future, io, net::SocketAddr};
 
 use hickory_proto::op::{Message, MessageType};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpStream, UdpSocket},
 };
 
 pub(super) async fn exchange(server: SocketAddr, query: &Message) -> io::Result<Message> {
-    let packet = query.to_vec().map_err(io::Error::other)?;
     let local: SocketAddr = match server {
         SocketAddr::V4(_) => ([0, 0, 0, 0], 0).into(),
         SocketAddr::V6(_) => ([0; 8], 0).into(),
     };
     let socket = UdpSocket::bind(local).await?;
     socket.connect(server).await?;
+    let response = exchange_over_udp(&socket, query).await?;
+    if response.metadata.truncation {
+        exchange_over_tcp(TcpStream::connect(server).await?, query).await
+    } else {
+        Ok(response)
+    }
+}
+
+/// Exchanges datagrams with a connected peer selected by the caller.
+pub trait Datagram: Sync {
+    fn send(&self, packet: &[u8]) -> impl Future<Output = io::Result<()>> + Send;
+    fn recv(&self, packet: &mut [u8]) -> impl Future<Output = io::Result<usize>> + Send;
+}
+
+impl Datagram for UdpSocket {
+    async fn send(&self, packet: &[u8]) -> io::Result<()> {
+        self.send(packet).await.map(|_| ())
+    }
+
+    async fn recv(&self, packet: &mut [u8]) -> io::Result<usize> {
+        self.recv(packet).await
+    }
+}
+
+pub async fn exchange_over_udp(socket: &impl Datagram, query: &Message) -> io::Result<Message> {
+    let packet = query.to_vec().map_err(io::Error::other)?;
     socket.send(&packet).await?;
 
     let mut buffer = vec![0; usize::from(u16::MAX)];
@@ -22,20 +47,20 @@ pub(super) async fn exchange(server: SocketAddr, query: &Message) -> io::Result<
         if let Ok(response) = Message::from_vec(&buffer[..received])
             && matches_query(query, &response)
         {
-            return if response.metadata.truncation {
-                exchange_tcp(server, query, &packet).await
-            } else {
-                Ok(response)
-            };
+            return Ok(response);
         }
     }
 }
 
-async fn exchange_tcp(server: SocketAddr, query: &Message, packet: &[u8]) -> io::Result<Message> {
+/// Exchanges one length-prefixed DNS message on an established stream.
+pub async fn exchange_over_tcp(
+    mut stream: impl AsyncRead + AsyncWrite + Unpin,
+    query: &Message,
+) -> io::Result<Message> {
+    let packet = query.to_vec().map_err(io::Error::other)?;
     let size = u16::try_from(packet.len()).map_err(io::Error::other)?;
-    let mut stream = TcpStream::connect(server).await?;
     stream.write_u16(size).await?;
-    stream.write_all(packet).await?;
+    stream.write_all(&packet).await?;
     let received = stream.read_u16().await?;
     let mut buffer = vec![0; usize::from(received)];
     stream.read_exact(&mut buffer).await?;

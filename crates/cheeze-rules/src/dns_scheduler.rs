@@ -95,6 +95,14 @@ impl<'program, 'response> DnsCursor<'program, 'response> {
     }
 
     pub fn advance(&mut self, context: &MatchContext<'_>) -> Option<DnsStep<'program>> {
+        self.advance_filtered(context, |_| true)
+    }
+
+    pub fn advance_filtered(
+        &mut self,
+        context: &MatchContext<'_>,
+        eligible: impl Fn(&Action) -> bool,
+    ) -> Option<DnsStep<'program>> {
         if self.finished {
             return None;
         }
@@ -113,6 +121,10 @@ impl<'program, 'response> DnsCursor<'program, 'response> {
                     DnsStep::Await
                 });
             };
+            if !eligible(&rule.action) {
+                self.next += 1;
+                continue;
+            }
             let matches = self.walk_rule(rule, context, domain.as_deref());
             if let Some(step) = matches {
                 return Some(step);
