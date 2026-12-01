@@ -8,10 +8,11 @@ base64 = "0.22"
 bytes = "1"
 cheeze-tls = { path = "../cheeze-tls" }
 http-body-util = "0.1"
-hyper = { version = "1", features = ["client", "http1", "server"] }
+hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 subtle = "2"
 tokio = { version = "1", features = ["io-util", "macros", "net", "sync", "time"] }
+url = "2"
 
 [lints]
 workspace = true

@@ -1,4 +1,4 @@
-use std::{borrow::Cow, collections::HashMap, io};
+use std::{borrow::Cow, collections::HashMap, io, time::Duration};
 
 use cheeze_tls::Client;
 use cheeze_transport::{
@@ -9,6 +9,8 @@ use cheeze_transport::{
 use crate::config::{OutboundConfig, OutboundKind};
 
 use super::invalid;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(super) struct Outbounds(Vec<Outbound>);
 
@@ -102,6 +104,15 @@ impl Outbounds {
     }
 
     pub async fn connect_tcp(
+        &self,
+        dialer: &impl Dialer,
+        index: usize,
+        target: &Destination,
+    ) -> io::Result<Session> {
+        tokio::time::timeout(CONNECT_TIMEOUT, self.connect_chain(dialer, index, target)).await?
+    }
+
+    async fn connect_chain(
         &self,
         dialer: &impl Dialer,
         index: usize,

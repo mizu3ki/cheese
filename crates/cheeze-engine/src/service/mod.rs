@@ -1,13 +1,15 @@
 //! TCP proxy service driven by the Route rule program.
 
+mod fetch;
 mod inbound;
 mod outbound;
 mod router;
 
-use std::{future::Future, io, net::SocketAddr, sync::Arc, time::Duration};
+use std::{future::Future, io, net::SocketAddr, sync::Arc};
 
 use cheeze_transport::tcp::{ConnectError, ConnectRequest, Dialer, Session, SystemDialer};
-use tokio::{sync::watch, task::JoinSet, time::timeout};
+pub use fetch::FetchClient;
+use tokio::{sync::watch, task::JoinSet};
 
 use crate::{
     config::Config,
@@ -16,8 +18,6 @@ use crate::{
 use inbound::Inbound;
 use outbound::Outbounds;
 use router::{RouteError, Router};
-
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct Service<D = SystemDialer> {
     inbounds: Vec<Inbound>,
@@ -104,16 +104,11 @@ impl<D: Dialer> State<D> {
                 RouteError::Rejected => ConnectError::Rejected,
                 RouteError::Unavailable => ConnectError::Unavailable,
             })?;
-        timeout(
-            CONNECT_TIMEOUT,
-            self.router
-                .outbounds
-                .connect_tcp(&self.dialer, outbound, &target),
-        )
-        .await
-        .map_err(io::Error::from)
-        .and_then(|result| result)
-        .map_err(ConnectError::Dial)
+        self.router
+            .outbounds
+            .connect_tcp(&self.dialer, outbound, &target)
+            .await
+            .map_err(ConnectError::Dial)
     }
 }
 

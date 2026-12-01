@@ -6,7 +6,7 @@ edition = "2024"
 [dependencies]
 cheeze-engine = { path = "../cheeze-engine", features = ["logging"] }
 clap = { version = "4", features = ["derive"] }
-tokio = { version = "1", features = ["rt", "signal"] }
+tokio = { version = "1", features = ["io-std", "io-util", "rt", "signal"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 
 [lints]

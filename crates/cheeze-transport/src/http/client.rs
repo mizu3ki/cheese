@@ -8,7 +8,7 @@ use hyper::{
 };
 use hyper_util::rt::TokioIo;
 
-use super::basic;
+use super::{basic, tls::secure_session};
 use crate::{
     auth::Credentials,
     tcp::{Destination, Session},
@@ -26,17 +26,8 @@ pub async fn connect_over_tls(
     credentials: Option<&Credentials>,
     tls: &Client,
 ) -> io::Result<Session> {
-    let bound_addr = session.bound_addr();
-    let stream = tls
-        .connect(session)
-        .await
-        .map_err(|error| io::Error::new(error.kind(), format!("TLS handshake: {error}")))?;
-    connect_over_with_auth(
-        Session::from_stream(stream, bound_addr),
-        target,
-        credentials,
-    )
-    .await
+    let (session, _) = secure_session(session, tls).await?;
+    connect_over_with_auth(session, target, credentials).await
 }
 
 /// Opens a CONNECT tunnel, sending proxy Basic credentials when supplied.

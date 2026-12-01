@@ -1,5 +1,6 @@
 mod config_input;
 mod run;
+mod tools;
 
 use std::{env, path::PathBuf, process::ExitCode};
 
@@ -37,6 +38,8 @@ enum Command {
     Check(ConfigArgs),
     /// Run a SOCKS5 or HTTP proxy (defaults to config.json).
     Run(ConfigArgs),
+    /// Run standalone network tools.
+    Tools(tools::ToolsArgs),
 }
 
 impl ConfigArgs {
@@ -47,21 +50,22 @@ impl ConfigArgs {
         self
     }
 
-    fn load(self) -> Result<Config, String> {
+    fn load(self, allow_missing_default: bool) -> Result<Config, String> {
         if let Some(directory) = self.directory {
             env::set_current_dir(&directory).map_err(|error| {
                 format!("set working directory {}: {error}", directory.display())
             })?;
         }
-        config_input::load(self.config, &self.config_directory)
+        config_input::load(self.config, &self.config_directory, allow_missing_default)
     }
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
-        Command::Check(args) => cli.config.append(args).load().map(|_| ()),
-        Command::Run(args) => cli.config.append(args).load().and_then(run::run),
+        Command::Check(args) => cli.config.append(args).load(false).map(|_| ()),
+        Command::Run(args) => cli.config.append(args).load(false).and_then(run::run),
+        Command::Tools(args) => args.run(cli.config),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

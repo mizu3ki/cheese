@@ -114,13 +114,26 @@ impl ServiceConfig {
         }
         Ok(Self {
             inbounds,
-            outbounds: components(document, "outbounds")?
-                .iter()
-                .enumerate()
-                .map(|(index, value)| OutboundConfig::decode(value, index))
-                .collect::<DecodeResult<Vec<_>>>()?,
+            outbounds: decode_outbounds(document)?,
         })
     }
+}
+
+pub(crate) fn decode_outbounds(document: &Map<String, Value>) -> DecodeResult<Vec<OutboundConfig>> {
+    components(document, "outbounds")?
+        .iter()
+        .enumerate()
+        .map(|(index, value)| OutboundConfig::decode(value, index))
+        .collect()
+}
+
+pub(crate) fn route_final(document: &Map<String, Value>) -> DecodeResult<Option<&str>> {
+    let Some(route) = section_field(document, "route").filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    string(object(route, "route")?, "final")
+        .map(|tag| tag.filter(|tag| !tag.is_empty()))
+        .map_err(|error| invalid(format!("route.{error}")))
 }
 
 impl InboundConfig {

@@ -17,6 +17,7 @@ pub use service::{
     InboundConfig, InboundKind, InboundTlsConfig, OutboundConfig, OutboundKind, OutboundTlsConfig,
     ServiceConfig, ServiceConfigError,
 };
+pub(crate) use service::{decode_outbounds, route_final};
 
 /// A configuration object and its original text, including comments.
 #[derive(Debug)]

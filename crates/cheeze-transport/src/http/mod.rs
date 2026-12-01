@@ -2,6 +2,7 @@
 
 mod basic;
 mod client;
+mod fetch;
 mod request;
 mod tls;
 
@@ -30,6 +31,7 @@ use crate::{
     tcp::{self, ConnectError, ConnectRequest, Destination, Session, TcpStream},
 };
 pub use client::{connect_over, connect_over_tls, connect_over_with_auth};
+pub use fetch::fetch;
 use request::{prepare_forward, target};
 pub use tls::{client_tls, server_tls};
 
