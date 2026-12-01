@@ -6,7 +6,7 @@ mod router;
 
 use std::{future::Future, io, net::SocketAddr, sync::Arc, time::Duration};
 
-use cheeze_transport::tcp::{ConnectError, Destination, Dialer, Session, SystemDialer};
+use cheeze_transport::tcp::{ConnectError, ConnectRequest, Dialer, Session, SystemDialer};
 use tokio::{sync::watch, task::JoinSet, time::timeout};
 
 use crate::{
@@ -90,15 +90,20 @@ impl<D: Dialer> State<D> {
         &self,
         inbound_tag: &str,
         peer: SocketAddr,
-        destination: &Destination,
+        request: ConnectRequest,
     ) -> Result<Session, ConnectError> {
-        let (outbound, target) =
-            self.router
-                .select(inbound_tag, peer, destination)
-                .map_err(|error| match error {
-                    RouteError::Rejected => ConnectError::Rejected,
-                    RouteError::Unavailable => ConnectError::Unavailable,
-                })?;
+        let (outbound, target) = self
+            .router
+            .select(
+                inbound_tag,
+                peer,
+                &request.destination,
+                request.auth_user.as_deref(),
+            )
+            .map_err(|error| match error {
+                RouteError::Rejected => ConnectError::Rejected,
+                RouteError::Unavailable => ConnectError::Unavailable,
+            })?;
         timeout(
             CONNECT_TIMEOUT,
             self.router

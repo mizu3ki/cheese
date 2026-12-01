@@ -5,7 +5,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
 };
 
-use cheeze_transport::tcp::Destination;
+use cheeze_transport::{auth::Credentials, tcp::Destination};
 use serde_json::{Map, Value};
 
 use super::section_field;
@@ -22,6 +22,7 @@ pub struct InboundConfig {
     pub listen: SocketAddr,
     pub kind: InboundKind,
     pub tag: String,
+    pub users: Vec<Credentials>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -50,8 +51,14 @@ pub struct OutboundConfig {
 #[derive(Debug)]
 pub enum OutboundKind {
     Direct,
-    Socks5 { server: Destination },
-    Http { server: Destination },
+    Socks5 {
+        server: Destination,
+        credentials: Option<Credentials>,
+    },
+    Http {
+        server: Destination,
+        credentials: Option<Credentials>,
+    },
 }
 
 #[derive(Debug)]
@@ -116,14 +123,7 @@ impl InboundConfig {
             Some("http") => InboundKind::Http,
             _ => return Err(invalid(format!("{path}.type: expected socks or http"))),
         };
-        if !components(inbound, "users")
-            .map_err(|error| invalid(format!("{path}.{error}")))?
-            .is_empty()
-        {
-            return Err(invalid(format!(
-                "{path}.users: inbound authentication is not supported"
-            )));
-        }
+        let users = users(inbound, &path, kind)?;
         let ip = string("listen")?
             .map(str::parse::<IpAddr>)
             .transpose()
@@ -138,6 +138,7 @@ impl InboundConfig {
             listen: SocketAddr::new(ip, port),
             kind,
             tag,
+            users,
         })
     }
 }
@@ -176,6 +177,8 @@ fn outbound_kind(fields: &Map<String, Value>, path: &str) -> DecodeResult<Outbou
                     "version",
                     "network",
                     "detour",
+                    "username",
+                    "password",
                 ],
             )?;
             if !matches!(string(fields, "version")?, None | Some("" | "5")) {
@@ -194,22 +197,86 @@ fn outbound_kind(fields: &Map<String, Value>, path: &str) -> DecodeResult<Outbou
             }
             Ok(OutboundKind::Socks5 {
                 server: server(fields, path)?,
+                credentials: credentials(fields, path, Credentials::validate_socks5)?,
             })
         }
         Some("http") => {
             validate_fields(
                 fields,
                 path,
-                &["type", "tag", "server", "server_port", "detour"],
+                &[
+                    "type",
+                    "tag",
+                    "server",
+                    "server_port",
+                    "detour",
+                    "username",
+                    "password",
+                ],
             )?;
             Ok(OutboundKind::Http {
                 server: server(fields, path)?,
+                credentials: credentials(fields, path, Credentials::validate_http_basic)?,
             })
         }
         _ => Err(invalid(format!(
             "{path}.type: expected direct, socks or http"
         ))),
     }
+}
+
+fn users(
+    fields: &Map<String, Value>,
+    path: &str,
+    kind: InboundKind,
+) -> DecodeResult<Vec<Credentials>> {
+    let validate = match kind {
+        InboundKind::Socks => Credentials::validate_socks5,
+        InboundKind::Http => Credentials::validate_http_basic,
+    };
+    let users = components(fields, "users")
+        .map_err(|error| invalid(format!("{path}.{error}")))?
+        .iter()
+        .enumerate()
+        .map(|(index, user)| {
+            let path = format!("{path}.users[{index}]");
+            let user = object(user, &path)?;
+            validate_fields(user, &path, &["username", "password"])?;
+            credentials(user, &path, validate)?
+                .ok_or_else(|| invalid(format!("{path}.username: expected a username")))
+        })
+        .collect::<DecodeResult<Vec<_>>>()?;
+    let mut names = HashSet::new();
+    for (index, user) in users.iter().enumerate() {
+        if !names.insert(&user.username) {
+            return Err(invalid(format!(
+                "{path}.users[{index}].username: duplicate username"
+            )));
+        }
+    }
+    Ok(users)
+}
+
+fn credentials(
+    fields: &Map<String, Value>,
+    path: &str,
+    validate: fn(&Credentials) -> std::io::Result<()>,
+) -> DecodeResult<Option<Credentials>> {
+    let string = |key| string(fields, key).map_err(|error| invalid(format!("{path}.{error}")));
+    let username = string("username")?.unwrap_or_default();
+    let password = string("password")?.unwrap_or_default();
+    if username.is_empty() && password.is_empty() {
+        return Ok(None);
+    }
+    if username.is_empty() {
+        return Err(invalid(format!("{path}.username: expected a username")));
+    }
+    let credentials = Credentials {
+        username: username.to_owned(),
+        password: password.to_owned(),
+    };
+    validate(&credentials).map_err(|error| invalid(format!("{path}: {error}")))?;
+    Ok(Some(credentials))
 }
 
 fn server(fields: &Map<String, Value>, path: &str) -> DecodeResult<Destination> {
@@ -350,14 +417,53 @@ mod tests {
         assert_eq!(exit.detour.as_deref(), Some("unresolved"));
         assert!(matches!(
             &exit.kind,
-            OutboundKind::Http { server: Destination::Ip(address) }
+            OutboundKind::Http { server: Destination::Ip(address), credentials: None }
                 if *address == "[::1]:8080".parse::<SocketAddr>().unwrap()
         ));
         assert_eq!(socks.tag, "1");
         assert!(matches!(
             &socks.kind,
-            OutboundKind::Socks5 { server: Destination::Domain(host, 1080) }
+            OutboundKind::Socks5 { server: Destination::Domain(host, 1080), credentials: None }
                 if host == "proxy.example"
         ));
+    }
+
+    #[test]
+    fn validates_credentials_for_each_protocol() {
+        let config = Config::parse(
+            r#"{
+            "inbounds":[{"type":"socks","listen_port":1080,
+                         "users":[{"username":"alice","password":"socks-pass"}]}],
+            "outbounds":[{"type":"http","server":"proxy.example","server_port":8080,
+                          "username":"bob","password":""}]
+        }"#,
+        )
+        .unwrap()
+        .service_config()
+        .unwrap();
+        assert_eq!(config.inbounds[0].users[0].username, "alice");
+        assert!(matches!(&config.outbounds[0].kind,
+            OutboundKind::Http { credentials: Some(user), .. } if user.username == "bob" && user.password.is_empty()
+        ));
+        for (proxy, username, password, error) in [
+            ("socks", "alice", "", "password must be 1 to 255 bytes"),
+            (
+                "http",
+                "alice:other",
+                "password",
+                "invalid HTTP Basic username",
+            ),
+            ("http", "", "password", "expected a username"),
+        ] {
+            let source = format!(
+                r#"{{
+                "inbounds":[{{"type":"socks","listen_port":1080}}],
+                "outbounds":[{{"type":"{proxy}","server":"proxy.example","server_port":1080,
+                              "username":"{username}","password":"{password}"}}]
+            }}"#
+            );
+            let actual = Config::parse(source).unwrap().service_config().unwrap_err();
+            assert!(actual.to_string().contains(error), "{actual}");
+        }
     }
 }

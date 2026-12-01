@@ -86,7 +86,8 @@ impl Outbounds {
         let mut outbound = &self.0[index];
         let mut destination = target;
         loop {
-            if let OutboundKind::Socks5 { server } | OutboundKind::Http { server } = &outbound.kind
+            if let OutboundKind::Socks5 { server, .. } | OutboundKind::Http { server, .. } =
+                &outbound.kind
             {
                 hops.push((outbound, destination));
                 destination = server;
@@ -105,8 +106,12 @@ impl Outbounds {
             tracing::debug!(outbound = hop.tag, "establishing outbound tunnel");
             session = match &hop.kind {
                 OutboundKind::Direct => continue,
-                OutboundKind::Socks5 { .. } => socks5::connect_over(session, destination).await,
-                OutboundKind::Http { .. } => http::connect_over(session, destination).await,
+                OutboundKind::Socks5 { credentials, .. } => {
+                    socks5::connect_over_with_auth(session, destination, credentials.as_ref()).await
+                }
+                OutboundKind::Http { credentials, .. } => {
+                    http::connect_over_with_auth(session, destination, credentials.as_ref()).await
+                }
             }
             .map_err(|error| hop_error(error, &hop.tag, "handshake"))?;
         }
@@ -186,6 +191,7 @@ mod tests {
             tag: tag.into(),
             kind: OutboundKind::Http {
                 server: Destination::Domain("proxy.example".into(), 8080),
+                credentials: None,
             },
             detour: detour.map(str::to_owned),
         }
@@ -239,6 +245,7 @@ mod tests {
                 tag: "entry".into(),
                 kind: OutboundKind::Socks5 {
                     server: Destination::Ip(entry),
+                    credentials: None,
                 },
                 detour: None,
             },

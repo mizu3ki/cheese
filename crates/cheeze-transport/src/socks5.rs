@@ -1,4 +1,4 @@
-//! SOCKS5 no-authentication negotiation and TCP CONNECT framing.
+//! SOCKS5 authentication negotiation and TCP CONNECT framing.
 
 use std::{
     future::Future,
@@ -12,9 +12,16 @@ use tokio::{
     time::timeout,
 };
 
-use crate::tcp::{self, ConnectError, Destination, Session, TcpStream};
+use crate::{
+    auth::{Credentials, authenticate},
+    tcp::{self, ConnectError, ConnectRequest, Destination, Session, TcpStream},
+};
 
 const VERSION: u8 = 5;
+const AUTH_VERSION: u8 = 1;
+const NO_AUTH: u8 = 0;
+const USER_PASSWORD: u8 = 2;
+const NO_ACCEPTABLE_METHOD: u8 = 0xff;
 
 #[derive(Clone, Copy, Debug)]
 #[repr(u8)]
@@ -29,15 +36,32 @@ pub enum Failure {
 }
 
 /// Serves one SOCKS5 CONNECT request using a caller-supplied connection function.
-pub async fn serve<F>(
+pub async fn serve<F>(client: TcpStream, connect: impl FnOnce(Destination) -> F) -> io::Result<()>
+where
+    F: Future<Output = Result<Session, ConnectError>>,
+{
+    serve_with_auth(client, &[], |request| connect(request.destination)).await
+}
+
+/// Serves a CONNECT request, requiring username/password when users are configured.
+pub async fn serve_with_auth<F>(
     mut client: TcpStream,
-    connect: impl FnOnce(Destination) -> F,
+    users: &[Credentials],
+    connect: impl FnOnce(ConnectRequest) -> F,
 ) -> io::Result<()>
 where
     F: Future<Output = Result<Session, ConnectError>>,
 {
-    let destination = timeout(Duration::from_secs(10), read_connect(&mut client)).await??;
-    let mut upstream = match connect(destination).await {
+    let request = timeout(Duration::from_secs(10), async {
+        let auth_user = negotiate_inbound(&mut client, users).await?;
+        let destination = read_request(&mut client).await?;
+        Ok::<_, io::Error>(ConnectRequest {
+            destination,
+            auth_user: auth_user.map(str::to_owned),
+        })
+    })
+    .await??;
+    let mut upstream = match connect(request).await {
         Ok(stream) => stream,
         Err(ConnectError::Rejected) => return reply(&mut client, Err(Failure::NotAllowed)).await,
         Err(ConnectError::Unavailable) => return reply(&mut client, Err(Failure::General)).await,
@@ -63,7 +87,16 @@ fn dial_failure(error: &io::Error) -> Failure {
 }
 
 /// Opens a TCP tunnel over a session connected to a SOCKS5 proxy.
-pub async fn connect_over(mut stream: Session, target: &Destination) -> io::Result<Session> {
+pub async fn connect_over(stream: Session, target: &Destination) -> io::Result<Session> {
+    connect_over_with_auth(stream, target, None).await
+}
+
+/// Opens a tunnel, using username/password authentication when configured.
+pub async fn connect_over_with_auth(
+    mut stream: Session,
+    target: &Destination,
+    credentials: Option<&Credentials>,
+) -> io::Result<Session> {
     let mut request = Vec::with_capacity(22);
     request.extend([VERSION, 1, 0]);
     match target {
@@ -78,17 +111,7 @@ pub async fn connect_over(mut stream: Session, target: &Destination) -> io::Resu
             request.extend(port.to_be_bytes());
         }
     }
-    stream.write_all(&[VERSION, 1, 0]).await?;
-    match read_array(&mut stream).await? {
-        [VERSION, 0] => {}
-        [VERSION, _] => {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "SOCKS5 proxy declined no authentication",
-            ));
-        }
-        _ => return Err(invalid("invalid SOCKS5 method response")),
-    }
+    negotiate_outbound(&mut stream, credentials).await?;
     stream.write_all(&request).await?;
     let [version, code, reserved, address_type] = read_array(&mut stream).await?;
     if version != VERSION || reserved != 0 {
@@ -103,6 +126,44 @@ pub async fn connect_over(mut stream: Session, target: &Destination) -> io::Resu
     };
     stream.set_bound_addr(bound);
     Ok(stream)
+}
+
+async fn negotiate_outbound(
+    stream: &mut Session,
+    credentials: Option<&Credentials>,
+) -> io::Result<()> {
+    let method = if let Some(credentials) = credentials {
+        credentials.validate_socks5()?;
+        USER_PASSWORD
+    } else {
+        NO_AUTH
+    };
+    stream.write_all(&[VERSION, 1, method]).await?;
+    match read_array(stream).await? {
+        [VERSION, selected] if selected == method => {}
+        [VERSION, _] => {
+            return Err(denied(
+                "SOCKS5 proxy declined the configured authentication method",
+            ));
+        }
+        _ => return Err(invalid("invalid SOCKS5 method response")),
+    }
+    if let Some(credentials) = credentials {
+        let username = credentials.username.as_bytes();
+        let password = credentials.password.as_bytes();
+        let mut request = Vec::with_capacity(username.len() + password.len() + 3);
+        request.extend([AUTH_VERSION, username.len() as u8]);
+        request.extend(username);
+        request.push(password.len() as u8);
+        request.extend(password);
+        stream.write_all(&request).await?;
+        match read_array(stream).await? {
+            [AUTH_VERSION, 0] => {}
+            [AUTH_VERSION, _] => return Err(denied("SOCKS5 proxy rejected credentials")),
+            _ => return Err(invalid("invalid SOCKS5 authentication response")),
+        }
+    }
+    Ok(())
 }
 
 fn connect_error(code: u8) -> io::Error {
@@ -121,18 +182,63 @@ fn connect_error(code: u8) -> io::Error {
 
 /// Reads exactly one CONNECT request, leaving any subsequent payload in the stream.
 pub async fn read_connect(stream: &mut TcpStream) -> io::Result<Destination> {
+    negotiate_inbound(stream, &[]).await?;
+    read_request(stream).await
+}
+
+async fn negotiate_inbound<'a>(
+    stream: &mut TcpStream,
+    users: &'a [Credentials],
+) -> io::Result<Option<&'a str>> {
     let [version, count] = read_array(stream).await?;
     if version != VERSION {
         return Err(invalid("expected SOCKS5 greeting"));
     }
     let mut methods = vec![0; usize::from(count)];
     stream.read_exact(&mut methods).await?;
-    if !methods.contains(&0) {
-        stream.write_all(&[VERSION, 0xff]).await?;
-        return Err(invalid("SOCKS5 client did not offer no authentication"));
+    let method = if users.is_empty() {
+        NO_AUTH
+    } else {
+        USER_PASSWORD
+    };
+    if !methods.contains(&method) {
+        stream.write_all(&[VERSION, NO_ACCEPTABLE_METHOD]).await?;
+        return Err(denied(
+            "SOCKS5 client did not offer the required authentication method",
+        ));
     }
-    stream.write_all(&[VERSION, 0]).await?;
+    stream.write_all(&[VERSION, method]).await?;
+    if method == NO_AUTH {
+        return Ok(None);
+    }
 
+    if stream.read_u8().await? != AUTH_VERSION {
+        stream.write_all(&[AUTH_VERSION, 1]).await?;
+        return Err(invalid("invalid SOCKS5 authentication version"));
+    }
+    let username = read_counted(stream).await?;
+    let password = read_counted(stream).await?;
+    let authenticated = if username.is_empty() || password.is_empty() {
+        None
+    } else {
+        authenticate(users, &username, &password)
+    };
+    stream
+        .write_all(&[AUTH_VERSION, u8::from(authenticated.is_none())])
+        .await?;
+    authenticated
+        .map(Some)
+        .ok_or_else(|| denied("SOCKS5 credentials rejected"))
+}
+
+async fn read_counted(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Vec<u8>> {
+    let length = stream.read_u8().await?;
+    let mut bytes = vec![0; usize::from(length)];
+    stream.read_exact(&mut bytes).await?;
+    Ok(bytes)
+}
+
+async fn read_request(stream: &mut TcpStream) -> io::Result<Destination> {
     let [version, command, reserved, address_type] = read_array(stream).await?;
     if version != VERSION || reserved != 0 {
         return reject(stream, Failure::General, "invalid SOCKS5 request").await;
@@ -170,9 +276,7 @@ async fn read_address(
 }
 
 async fn read_domain(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Destination> {
-    let length = stream.read_u8().await?;
-    let mut bytes = vec![0; usize::from(length)];
-    stream.read_exact(&mut bytes).await?;
+    let bytes = read_counted(stream).await?;
     let port = stream.read_u16().await?;
     match String::from_utf8(bytes) {
         Ok(host) if !host.is_empty() && !host.contains('\0') => Ok(Destination::Domain(host, port)),
@@ -222,4 +326,8 @@ async fn read_array<const N: usize>(stream: &mut (impl AsyncRead + Unpin)) -> io
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+fn denied(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, message)
 }

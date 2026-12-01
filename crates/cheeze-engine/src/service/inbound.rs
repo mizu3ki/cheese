@@ -1,8 +1,9 @@
 use std::{future::Future, io, net::SocketAddr, sync::Arc};
 
 use cheeze_transport::{
+    auth::Credentials,
     http, socks5,
-    tcp::{ConnectError, Destination, Dialer, Session, TcpListener, TcpStream},
+    tcp::{ConnectError, ConnectRequest, Dialer, Session, TcpListener, TcpStream},
 };
 use tokio::{sync::watch, task::JoinSet};
 
@@ -18,14 +19,15 @@ impl InboundKind {
     async fn serve<F>(
         self,
         client: TcpStream,
-        connect: impl Fn(Destination) -> F + Clone,
+        users: &[Credentials],
+        connect: impl Fn(ConnectRequest) -> F + Clone,
     ) -> io::Result<()>
     where
         F: Future<Output = Result<Session, ConnectError>>,
     {
         match self {
-            Self::Socks => socks5::serve(client, connect).await,
-            Self::Http => http::serve(client, connect).await,
+            Self::Socks => socks5::serve_with_auth(client, users, connect).await,
+            Self::Http => http::serve_with_auth(client, users, connect).await,
         }
     }
 }
@@ -82,10 +84,10 @@ impl Inbound {
                     clients.spawn(async move {
                         let shared = &*state;
                         let tag = options.tag.as_str();
-                        let connect = |destination| async move {
-                            shared.connect(tag, peer, &destination).await
+                        let connect = |request| async move {
+                            shared.connect(tag, peer, request).await
                         };
-                        if let Err(error) = options.kind.serve(client, connect).await {
+                        if let Err(error) = options.kind.serve(client, &options.users, connect).await {
                             tracing::debug!(tag = options.tag, %peer, %error, "proxy connection ended");
                         }
                     });

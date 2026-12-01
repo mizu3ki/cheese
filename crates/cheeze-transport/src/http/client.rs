@@ -7,15 +7,35 @@ use hyper::{
 };
 use hyper_util::rt::TokioIo;
 
-use crate::tcp::{Destination, Session};
+use super::basic;
+use crate::{
+    auth::Credentials,
+    tcp::{Destination, Session},
+};
 
 /// Opens a TCP tunnel over a session connected to an HTTP/1.1 proxy.
 pub async fn connect_over(session: Session, target: &Destination) -> io::Result<Session> {
+    connect_over_with_auth(session, target, None).await
+}
+
+/// Opens a CONNECT tunnel, sending proxy Basic credentials when supplied.
+pub async fn connect_over_with_auth(
+    session: Session,
+    target: &Destination,
+    credentials: Option<&Credentials>,
+) -> io::Result<Session> {
     let authority = authority(target)?;
-    let request = Request::builder()
+    let mut request = Request::builder()
         .method(Method::CONNECT)
         .uri(Uri::from(authority.clone()))
-        .header(header::HOST, authority.as_str())
+        .header(header::HOST, authority.as_str());
+    if let Some(credentials) = credentials {
+        request = request.header(
+            header::PROXY_AUTHORIZATION,
+            basic::authorization(credentials)?,
+        );
+    }
+    let request = request
         .body(Empty::<Bytes>::new())
         .map_err(io::Error::other)?;
     let (mut sender, connection) = http1::handshake(TokioIo::new(session))

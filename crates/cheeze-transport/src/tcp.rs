@@ -16,6 +16,12 @@ pub enum Destination {
     Domain(String, u16),
 }
 
+/// Target and verified identity passed from an inbound protocol to its router.
+pub struct ConnectRequest {
+    pub destination: Destination,
+    pub auth_user: Option<String>,
+}
+
 /// Failure returned to an inbound protocol when it asks to connect to a target.
 #[derive(Debug)]
 pub enum ConnectError {

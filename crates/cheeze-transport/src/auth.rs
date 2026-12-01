@@ -1,0 +1,57 @@
+use std::{fmt, io};
+
+use subtle::ConstantTimeEq;
+
+pub struct Credentials {
+    pub username: String,
+    pub password: String,
+}
+
+impl fmt::Debug for Credentials {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Credentials")
+            .field("username", &self.username)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Credentials {
+    pub fn validate_socks5(&self) -> io::Result<()> {
+        for (name, value) in [("username", &self.username), ("password", &self.password)] {
+            if !(1..=255).contains(&value.len()) {
+                return Err(invalid(format!("{name} must be 1 to 255 bytes for SOCKS5")));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn validate_http_basic(&self) -> io::Result<()> {
+        if self.username.is_empty()
+            || self.username.contains(':')
+            || self.username.bytes().any(|byte| byte.is_ascii_control())
+        {
+            return Err(invalid("invalid HTTP Basic username"));
+        }
+        if self.password.bytes().any(|byte| byte.is_ascii_control()) {
+            return Err(invalid("invalid HTTP Basic password"));
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn authenticate<'a>(
+    users: &'a [Credentials],
+    username: &[u8],
+    password: &[u8],
+) -> Option<&'a str> {
+    users.iter().find_map(|user| {
+        (user.username.as_bytes() == username
+            && bool::from(user.password.as_bytes().ct_eq(password)))
+        .then_some(user.username.as_str())
+    })
+}
+
+fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message.into())
+}

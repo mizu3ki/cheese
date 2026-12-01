@@ -22,6 +22,7 @@ impl Router {
         inbound: &str,
         peer: SocketAddr,
         destination: &Destination,
+        auth_user: Option<&str>,
     ) -> Result<(usize, Destination), RouteError> {
         let (destination_ip, destination_domain, destination_port) = match destination {
             Destination::Ip(address) => (Some(address.ip()), None, address.port()),
@@ -29,6 +30,7 @@ impl Router {
         };
         let mut context = MatchContext {
             inbound: Some(inbound),
+            auth_user,
             source_ip: Some(peer.ip()),
             source_port: peer.port(),
             network: Some(Network::Tcp),
@@ -123,6 +125,7 @@ mod tests {
             "socks",
             "127.0.0.1:12345".parse().unwrap(),
             &Destination::Domain("example.invalid".into(), 80),
+            None,
         ) else {
             panic!("expected a route to the overridden IP address");
         };

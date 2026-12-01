@@ -1,5 +1,6 @@
 //! HTTP/1 forwarding and CONNECT over a caller-supplied dial function.
 
+mod basic;
 mod client;
 mod request;
 
@@ -18,8 +19,11 @@ use hyper::{
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::sync::mpsc;
 
-use crate::tcp::{self, ConnectError, Destination, Session, TcpStream};
-pub use client::connect_over;
+use crate::{
+    auth::Credentials,
+    tcp::{self, ConnectError, ConnectRequest, Destination, Session, TcpStream},
+};
+pub use client::{connect_over, connect_over_with_auth};
 use request::{prepare_forward, target};
 
 type Body = UnsyncBoxBody<Bytes, hyper::Error>;
@@ -34,11 +38,23 @@ pub async fn serve<F>(
 where
     F: Future<Output = Result<Session, ConnectError>>,
 {
+    serve_with_auth(client, &[], move |request| connect(request.destination)).await
+}
+
+/// Serves one HTTP/1 proxy exchange, requiring Basic credentials when users are configured.
+pub async fn serve_with_auth<F>(
+    client: TcpStream,
+    users: &[Credentials],
+    connect: impl Fn(ConnectRequest) -> F + Clone,
+) -> io::Result<()>
+where
+    F: Future<Output = Result<Session, ConnectError>>,
+{
     let (jobs, mut work) = mpsc::channel::<Work>(1);
     let service = service_fn(move |request| {
         let connect = connect.clone();
         let jobs = jobs.clone();
-        async move { Ok::<_, std::convert::Infallible>(handle(request, connect, jobs).await) }
+        async move { Ok::<_, std::convert::Infallible>(handle(request, users, connect, jobs).await) }
     });
     let connection = server::conn::http1::Builder::new()
         .keep_alive(false)
@@ -60,12 +76,25 @@ where
 
 async fn handle<F>(
     mut request: Request<Incoming>,
-    connect: impl FnOnce(Destination) -> F,
+    users: &[Credentials],
+    connect: impl FnOnce(ConnectRequest) -> F,
     jobs: mpsc::Sender<Work>,
 ) -> Response<Body>
 where
     F: Future<Output = Result<Session, ConnectError>>,
 {
+    let auth_user = if users.is_empty() {
+        None
+    } else if let Some(user) = basic::authenticate_request(request.headers(), users) {
+        Some(user.to_owned())
+    } else {
+        let mut response = empty(StatusCode::PROXY_AUTHENTICATION_REQUIRED);
+        response.headers_mut().insert(
+            header::PROXY_AUTHENTICATE,
+            HeaderValue::from_static("Basic realm=\"cheeze-box\", charset=\"UTF-8\""),
+        );
+        return response;
+    };
     let tunnel = request.method() == Method::CONNECT;
     let Some(target) = target(request.uri(), tunnel) else {
         return empty(StatusCode::BAD_REQUEST);
@@ -73,7 +102,12 @@ where
     if !tunnel && prepare_forward(&mut request).is_err() {
         return empty(StatusCode::BAD_REQUEST);
     }
-    let mut upstream = match connect(target).await {
+    let mut upstream = match connect(ConnectRequest {
+        destination: target,
+        auth_user,
+    })
+    .await
+    {
         Ok(stream) => stream,
         Err(ConnectError::Rejected) => return empty(StatusCode::FORBIDDEN),
         Err(ConnectError::Dial(error)) if error.kind() == io::ErrorKind::TimedOut => {
