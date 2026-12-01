@@ -8,7 +8,7 @@ use std::{
 };
 
 use quinn::{
-    AsyncUdpSocket, Endpoint, TokioRuntime, UdpPoller,
+    AsyncUdpSocket, UdpPoller,
     udp::{RecvMeta, Transmit},
 };
 use tokio::{sync::mpsc, task::JoinHandle};
@@ -19,20 +19,12 @@ use bytes::Bytes;
 type Packet = (SocketAddr, Vec<u8>);
 const QUEUE: usize = 128;
 
-pub(crate) enum DatagramTunnel {
+pub(super) enum DatagramTunnel {
     Hysteria2(hysteria2::UdpSession),
     Trojan(trojan::UdpSession),
 }
 
 impl DatagramTunnel {
-    pub fn from_outbound(path: crate::udp::Outbound) -> Self {
-        match path {
-            crate::udp::Outbound::Hysteria2(session) => Self::Hysteria2(session),
-            crate::udp::Outbound::Trojan(session) => Self::Trojan(session),
-            _ => unreachable!("only framed datagram tunnels use this socket"),
-        }
-    }
-
     fn target(&self) -> &Destination {
         match self {
             Self::Hysteria2(session) => session.target(),
@@ -55,18 +47,7 @@ impl DatagramTunnel {
     }
 }
 
-pub(crate) fn endpoint(session: DatagramTunnel) -> io::Result<(Endpoint, SocketAddr)> {
-    let (socket, remote) = socket(session, false);
-    let endpoint = Endpoint::new_with_abstract_socket(
-        Default::default(),
-        None,
-        socket,
-        Arc::new(TokioRuntime),
-    )?;
-    Ok((endpoint, remote))
-}
-
-pub(crate) fn socket(
+pub(super) fn socket(
     session: DatagramTunnel,
     hopping: bool,
 ) -> (Arc<dyn AsyncUdpSocket>, SocketAddr) {

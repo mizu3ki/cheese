@@ -5,7 +5,7 @@ use futures_util::stream;
 use h3::{client::SendRequest, error::Code};
 use hyper::{Version, http::uri::Authority};
 use quinn::{
-    ClientConfig, Connection, Endpoint,
+    ClientConfig, Connection, Endpoint, TokioRuntime,
     crypto::rustls::{HandshakeData, QuicClientConfig},
 };
 use tokio::{
@@ -17,7 +17,7 @@ use tokio::{
 use url::Url;
 
 use super::{destination, invalid, redirect, request, tls_name, write_body};
-use crate::{tcp::Destination, udp};
+use crate::{quic::ClientPath, tcp::Destination, udp};
 
 type Sender = SendRequest<h3_quinn::OpenStreams, Bytes>;
 const QUIC_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -120,15 +120,15 @@ impl Client {
                 Ok::<_, io::Error>(ClientConfig::new(Arc::new(crypto)))
             })
             .await?;
-        let (endpoint, connection) = match path {
-            path @ (udp::Outbound::Hysteria2(_) | udp::Outbound::Trojan(_)) => {
-                let tunnel = crate::quic::tunnel::DatagramTunnel::from_outbound(path);
-                let (endpoint, remote) = crate::quic::tunnel::endpoint(tunnel)?;
-                connect_endpoint(config.clone(), endpoint, remote, server_name).await?
-            }
-            udp::Outbound::Direct(addresses) => connect(config, addresses, server_name).await?,
-            udp::Outbound::Socks5(association, target) => {
-                let (endpoint, remote) = crate::quic::socks::endpoint(association, target)?;
+        let (endpoint, connection) = match ClientPath::from_outbound(path, false)? {
+            ClientPath::Direct(addresses) => connect(config, addresses, server_name).await?,
+            ClientPath::Proxied { socket, remote } => {
+                let endpoint = Endpoint::new_with_abstract_socket(
+                    Default::default(),
+                    None,
+                    socket,
+                    Arc::new(TokioRuntime),
+                )?;
                 connect_endpoint(config.clone(), endpoint, remote, server_name).await?
             }
         };

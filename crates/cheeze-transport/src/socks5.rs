@@ -7,7 +7,7 @@ pub use udp::{UdpAssociation, udp_associate, udp_associate_with};
 use std::{
     future::Future,
     io,
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{Ipv4Addr, SocketAddr},
     time::Duration,
 };
 
@@ -17,6 +17,7 @@ use tokio::{
 };
 
 use crate::{
+    address::{encode_address, encode_ip, read_address},
     auth::{Credentials, authenticate},
     inbound::Handler,
     tcp::{self, ConnectError, ConnectRequest, Destination, Session, TcpStream},
@@ -204,22 +205,6 @@ async fn send_command(
     read_address(stream, address_type).await
 }
 
-pub(crate) fn encode_address(request: &mut Vec<u8>, target: &Destination) -> io::Result<()> {
-    match target {
-        Destination::Ip(address) => encode_ip(request, *address),
-        Destination::Domain(host, port) => {
-            let length = u8::try_from(host.len())
-                .ok()
-                .filter(|length| *length != 0 && !host.contains('\0'))
-                .ok_or_else(|| invalid("invalid SOCKS5 target domain"))?;
-            request.extend([3, length]);
-            request.extend(host.as_bytes());
-            request.extend(port.to_be_bytes());
-        }
-    }
-    Ok(())
-}
-
 async fn negotiate_outbound(
     stream: &mut Session,
     credentials: Option<&Credentials>,
@@ -354,35 +339,6 @@ async fn read_request(stream: &mut TcpStream, allow_udp: bool) -> io::Result<(u8
     }
 }
 
-pub(crate) async fn read_address(
-    stream: &mut (impl AsyncRead + Unpin),
-    address_type: u8,
-) -> io::Result<Destination> {
-    match address_type {
-        1 => {
-            let ip = Ipv4Addr::from(read_array::<4>(stream).await?);
-            let port = stream.read_u16().await?;
-            Ok(Destination::Ip(SocketAddr::from((ip, port))))
-        }
-        4 => {
-            let ip = Ipv6Addr::from(read_array::<16>(stream).await?);
-            let port = stream.read_u16().await?;
-            Ok(Destination::Ip(SocketAddr::from((ip, port))))
-        }
-        3 => read_domain(stream).await,
-        _ => Err(invalid("unknown SOCKS5 address type")),
-    }
-}
-
-async fn read_domain(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Destination> {
-    let bytes = read_counted(stream).await?;
-    let port = stream.read_u16().await?;
-    match String::from_utf8(bytes) {
-        Ok(host) if !host.is_empty() && !host.contains('\0') => Ok(Destination::Domain(host, port)),
-        _ => Err(invalid("invalid SOCKS5 domain")),
-    }
-}
-
 pub async fn reply(stream: &mut TcpStream, result: Result<SocketAddr, Failure>) -> io::Result<()> {
     let (code, address) = match result {
         Ok(address) => (0, address),
@@ -392,20 +348,6 @@ pub async fn reply(stream: &mut TcpStream, result: Result<SocketAddr, Failure>) 
     response.extend([VERSION, code, 0]);
     encode_ip(&mut response, address);
     stream.write_all(&response).await
-}
-
-fn encode_ip(response: &mut Vec<u8>, address: SocketAddr) {
-    match address {
-        SocketAddr::V4(address) => {
-            response.push(1);
-            response.extend(address.ip().octets());
-        }
-        SocketAddr::V6(address) => {
-            response.push(4);
-            response.extend(address.ip().octets());
-        }
-    }
-    response.extend(address.port().to_be_bytes());
 }
 
 async fn reject<T>(stream: &mut TcpStream, failure: Failure, message: &str) -> io::Result<T> {

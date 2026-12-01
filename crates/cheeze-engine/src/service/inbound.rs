@@ -56,10 +56,21 @@ impl InboundSettings {
                     .trojan
                     .as_ref()
                     .ok_or_else(|| super::invalid("missing Trojan settings"))?;
-                trojan::serve(
-                    Session::from_tcp_stream(client)?,
+                let stream = Session::from_tcp_stream(client)?;
+                let (stream, alpn) = match tls {
+                    Some(tls) => {
+                        tokio::time::timeout(
+                            std::time::Duration::from_secs(10),
+                            cheeze_transport::stream::accept_tls(stream, tls),
+                        )
+                        .await??
+                    }
+                    None => (stream, None),
+                };
+                trojan::serve_stream(
+                    stream,
                     peer,
-                    tls.as_ref(),
+                    alpn.as_deref(),
                     &options.users,
                     &options.fallback,
                     handler,

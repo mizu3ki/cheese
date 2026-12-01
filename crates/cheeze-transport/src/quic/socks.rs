@@ -8,27 +8,13 @@ use std::{
 };
 
 use quinn::{
-    AsyncUdpSocket, Endpoint, TokioRuntime, UdpPoller,
+    AsyncUdpSocket, UdpPoller,
     udp::{RecvMeta, Transmit},
 };
 
 use crate::{socks5::UdpAssociation, tcp::Destination};
 
-pub(crate) fn endpoint(
-    association: UdpAssociation,
-    target: Destination,
-) -> io::Result<(Endpoint, SocketAddr)> {
-    let (socket, remote) = socket(association, target, false)?;
-    let endpoint = Endpoint::new_with_abstract_socket(
-        Default::default(),
-        None,
-        socket,
-        Arc::new(TokioRuntime),
-    )?;
-    Ok((endpoint, remote))
-}
-
-pub(crate) fn socket(
+pub(super) fn socket(
     association: UdpAssociation,
     target: Destination,
     hopping: bool,

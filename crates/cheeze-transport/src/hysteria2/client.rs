@@ -21,6 +21,7 @@ use tokio::{
 };
 
 use crate::{
+    quic::ClientPath,
     tcp::{Destination, Session},
     udp,
 };
@@ -219,18 +220,9 @@ impl Client {
     }
 
     async fn connect(&self, path: udp::Outbound) -> io::Result<(Endpoint, Connection)> {
-        match path {
-            udp::Outbound::Direct(addresses) => self.connect_direct(addresses).await,
-            udp::Outbound::Socks5(association, target) => {
-                let (socket, remote) =
-                    crate::quic::socks::socket(association, target, self.hopping.is_some())?;
-                let hopping = self.hopping.clone().map(|ports| (remote, ports));
-                let endpoint = super::socket::endpoint(socket, None, self.obfs.clone(), hopping)?;
-                connect(endpoint, self.config.clone(), remote, &self.server_name).await
-            }
-            path @ (udp::Outbound::Hysteria2(_) | udp::Outbound::Trojan(_)) => {
-                let tunnel = crate::quic::tunnel::DatagramTunnel::from_outbound(path);
-                let (socket, remote) = crate::quic::tunnel::socket(tunnel, self.hopping.is_some());
+        match ClientPath::from_outbound(path, self.hopping.is_some())? {
+            ClientPath::Direct(addresses) => self.connect_direct(addresses).await,
+            ClientPath::Proxied { socket, remote } => {
                 let hopping = self.hopping.clone().map(|ports| (remote, ports));
                 let endpoint = super::socket::endpoint(socket, None, self.obfs.clone(), hopping)?;
                 connect(endpoint, self.config.clone(), remote, &self.server_name).await

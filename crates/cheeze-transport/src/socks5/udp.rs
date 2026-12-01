@@ -15,8 +15,9 @@ use tokio::{
 };
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
-use super::{encode_address, invalid, reply, send_command};
+use super::{invalid, reply, send_command};
 use crate::{
+    address::encode_address,
     auth::Credentials,
     inbound::{Datagram, DatagramSession},
     tcp::{ConnectRequest, Destination, Session, TcpStream},

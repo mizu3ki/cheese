@@ -12,6 +12,7 @@ use cheeze_rules::MatchContext;
 use cheeze_tls::{Client, TimeProvider};
 use cheeze_transport::{
     http, hysteria2, socks5,
+    stream::{DialOptions, Open, StreamDialer, TlsDialer},
     tcp::{Destination, Dialer, Session},
     trojan, udp,
 };
@@ -43,6 +44,61 @@ struct Outbound {
     resolver: Option<DomainResolverConfig>,
 }
 
+/// Opens a stream to this hop's server using the hop's DNS policy and detour.
+struct HopDialer<'a, D> {
+    outbounds: &'a Outbounds,
+    hop: &'a Outbound,
+    dialer: &'a D,
+}
+
+impl<D: Dialer> HopDialer<'_, D> {
+    async fn open_trojan(
+        &self,
+        server: &Destination,
+        key: &trojan::Key,
+        target: &Destination,
+        opts: DialOptions,
+    ) -> io::Result<Session> {
+        let secure = self
+            .hop
+            .tls
+            .as_ref()
+            .map(|tls| TlsDialer { lower: self, tls });
+        let lower: &dyn StreamDialer = match &secure {
+            Some(tls) => tls,
+            None => self,
+        };
+        let client = trojan::Client { lower, server, key };
+        client.open_stream(target, opts).await
+    }
+}
+
+impl<D: Dialer> StreamDialer for HopDialer<'_, D> {
+    fn open_stream<'a>(&'a self, server: &'a Destination, opts: DialOptions) -> Open<'a> {
+        Box::pin(async move {
+            let resolver = self.hop.resolver.as_ref();
+            match self.hop.detour {
+                Some(index) => {
+                    self.outbounds
+                        .connect_from(self.dialer, index, server, opts, resolver)
+                        .await
+                }
+                None => {
+                    self.hop
+                        .dial(
+                            self.dialer,
+                            server,
+                            opts.socket_timeout,
+                            self.outbounds,
+                            resolver,
+                        )
+                        .await
+                }
+            }
+        })
+    }
+}
+
 impl Outbound {
     fn prepare(
         config: OutboundConfig,
@@ -71,8 +127,8 @@ impl Outbound {
         match &self.kind {
             OutboundKind::Direct => Ok(session),
             OutboundKind::Hysteria2 { .. } => unreachable!("QUIC opens its own TCP tunnel"),
-            OutboundKind::Trojan { options, .. } => {
-                trojan::connect(session, self.tls.as_ref(), &options.key, destination).await
+            OutboundKind::Trojan { .. } => {
+                unreachable!("Trojan opens its carrier through StreamDialer")
             }
             OutboundKind::Socks5 { credentials, .. } => {
                 socks5::connect_over_with_auth(session, destination, credentials.as_ref()).await
@@ -341,10 +397,13 @@ impl Outbounds {
                 return Err(unsupported_network(&outbound.tag, "UDP"));
             }
             let carrier = self.trojan_carrier(dialer, outbound, server).await?;
-            let session = timeout(
-                FETCH_PROXY_HANDSHAKE_TIMEOUT,
-                trojan::open_udp(carrier, outbound.tls.as_ref(), &options.key, target.clone()),
-            )
+            let session = timeout(FETCH_PROXY_HANDSHAKE_TIMEOUT, async {
+                let carrier = match &outbound.tls {
+                    Some(tls) => cheeze_transport::stream::connect_tls(carrier, tls).await?,
+                    None => carrier,
+                };
+                Ok(trojan::udp_over(carrier, &options.key, target.clone()))
+            })
             .await?
             .map_err(|error| hop_error(error, &outbound.tag, "Trojan UDP"))?;
             return Ok(udp::Outbound::Trojan(session));
@@ -685,13 +744,59 @@ impl Outbounds {
         socket_timeout: Duration,
         handshake_timeout: Duration,
     ) -> io::Result<Session> {
+        self.connect_from(
+            dialer,
+            index,
+            target,
+            DialOptions {
+                socket_timeout,
+                handshake_timeout,
+            },
+            None,
+        )
+        .await
+    }
+
+    async fn connect_from(
+        &self,
+        dialer: &impl Dialer,
+        index: usize,
+        target: &Destination,
+        opts: DialOptions,
+        mut resolver: Option<&DomainResolverConfig>,
+    ) -> io::Result<Session> {
+        let DialOptions {
+            socket_timeout,
+            handshake_timeout,
+        } = opts;
         // Walk from the selected outbound back to the socket dial, then apply
         // handshakes in wire order on that same connection.
         let mut hops = Vec::new();
         let mut outbound = &self.0[index];
         let mut destination = target;
-        let mut resolver = None;
         let mut session = loop {
+            if let OutboundKind::Trojan { server, options } = &outbound.kind {
+                if options.network == Socks5Network::Udp {
+                    return Err(unsupported_network(&outbound.tag, "TCP"));
+                }
+                let resolved = self
+                    .resolve_tunnel_target(outbound, destination, resolver)
+                    .await?;
+                let lower = HopDialer {
+                    outbounds: self,
+                    hop: outbound,
+                    dialer,
+                };
+                break lower
+                    .open_trojan(
+                        server,
+                        &options.key,
+                        resolved.as_ref().unwrap_or(destination),
+                        opts,
+                    )
+                    .await
+                    .map_err(|error| hop_error(error, &outbound.tag, "Trojan TCP"))?;
+            }
             if let OutboundKind::Hysteria2 { server, options } = &outbound.kind {
                 if options.network == Socks5Network::Udp {
                     return Err(unsupported_network(&outbound.tag, "TCP"));
@@ -714,12 +819,7 @@ impl Outbounds {
                 OutboundKind::Socks5 {
                     server, network, ..
                 } if *network != Socks5Network::Udp => Some(server),
-                OutboundKind::Trojan { server, options }
-                    if options.network != Socks5Network::Udp =>
-                {
-                    Some(server)
-                }
-                OutboundKind::Socks5 { .. } | OutboundKind::Trojan { .. } => {
+                OutboundKind::Socks5 { .. } => {
                     return Err(unsupported_network(&outbound.tag, "TCP"));
                 }
                 OutboundKind::Http { server, .. } => Some(server),
@@ -739,18 +839,31 @@ impl Outbounds {
             outbound = &self.0[detour];
         };
         for (hop, destination, resolver) in hops.into_iter().rev() {
-            tracing::debug!(outbound = hop.tag, target = ?destination, "establishing outbound tunnel");
-            let resolved = self
-                .resolve_tunnel_target(hop, destination, resolver)
+            session = self
+                .handshake_hop(hop, session, destination, resolver, handshake_timeout)
                 .await?;
-            session = timeout(
-                handshake_timeout,
-                hop.handshake(session, resolved.as_ref().unwrap_or(destination)),
-            )
-            .await?
-            .map_err(|error| hop_error(error, &hop.tag, "handshake"))?;
         }
         Ok(session)
+    }
+
+    async fn handshake_hop(
+        &self,
+        hop: &Outbound,
+        session: Session,
+        destination: &Destination,
+        resolver: Option<&DomainResolverConfig>,
+        handshake_timeout: Duration,
+    ) -> io::Result<Session> {
+        tracing::debug!(outbound = hop.tag, target = ?destination, "establishing outbound tunnel");
+        let resolved = self
+            .resolve_tunnel_target(hop, destination, resolver)
+            .await?;
+        timeout(
+            handshake_timeout,
+            hop.handshake(session, resolved.as_ref().unwrap_or(destination)),
+        )
+        .await?
+        .map_err(|error| hop_error(error, &hop.tag, "handshake"))
     }
 
     async fn resolve_tunnel_target(

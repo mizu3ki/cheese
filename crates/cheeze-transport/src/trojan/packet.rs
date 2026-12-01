@@ -7,8 +7,8 @@ use tokio::{
 };
 
 use crate::{
+    address::{encode_address, read_address},
     inbound::{Datagram, DatagramSession},
-    socks5::{encode_address, read_address},
     tcp::{Destination, Session},
     udp,
 };

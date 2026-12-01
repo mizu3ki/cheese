@@ -5,15 +5,17 @@ mod stream;
 
 use std::{collections::HashMap, fmt, io, net::SocketAddr, time::Duration};
 
+use crate::stream::{DialOptions, Open, StreamDialer};
 use bytes::Bytes;
-use cheeze_tls::{Client, Server};
+mod compat;
+pub use compat::{connect, open_udp, serve};
 use sha2::{Digest, Sha224};
 use subtle::ConstantTimeEq;
 use tokio::{io::AsyncReadExt, time::timeout};
 
 use crate::{
+    address::{encode_address, read_address},
     inbound::Handler,
-    socks5::{encode_address, read_address},
     tcp::{self, ConnectRequest, Destination, Session},
 };
 
@@ -66,38 +68,31 @@ impl Fallback {
     }
 }
 
-pub async fn connect(
-    session: Session,
-    tls: Option<&Client>,
-    key: &Key,
-    destination: &Destination,
-) -> io::Result<Session> {
+pub struct Client<'a> {
+    pub lower: &'a dyn StreamDialer,
+    pub server: &'a Destination,
+    pub key: &'a Key,
+}
+
+impl StreamDialer for Client<'_> {
+    fn open_stream<'a>(&'a self, target: &'a Destination, opts: DialOptions) -> Open<'a> {
+        Box::pin(async move {
+            let carrier = self.lower.open_stream(self.server, opts).await?;
+            connect_over(carrier, self.key, target)
+        })
+    }
+}
+
+pub fn connect_over(session: Session, key: &Key, destination: &Destination) -> io::Result<Session> {
     let header = request(key, CONNECT, destination)?;
-    let stream = secure(session, tls).await?;
     Ok(Session::from_stream(
-        stream::PendingRequest::new(stream, header),
+        stream::PendingRequest::new(session, header),
         ([0; 4], 0).into(),
     ))
 }
 
-pub async fn open_udp(
-    session: Session,
-    tls: Option<&Client>,
-    key: &Key,
-    destination: Destination,
-) -> io::Result<UdpSession> {
-    let stream = secure(session, tls).await?;
-    Ok(UdpSession::new(stream, destination, key.clone()))
-}
-
-async fn secure(session: Session, tls: Option<&Client>) -> io::Result<Session> {
-    if let Some(tls) = tls {
-        let bound = session.bound_addr();
-        let stream = tls.connect(session).await?;
-        Ok(Session::from_stream(stream, bound))
-    } else {
-        Ok(session)
-    }
+pub fn udp_over(session: Session, key: &Key, destination: Destination) -> UdpSession {
+    UdpSession::new(session, destination, key.clone())
 }
 
 fn request(key: &Key, command: u8, destination: &Destination) -> io::Result<Bytes> {
@@ -110,15 +105,14 @@ fn request(key: &Key, command: u8, destination: &Destination) -> io::Result<Byte
     Ok(bytes.into())
 }
 
-pub async fn serve(
-    session: Session,
+pub async fn serve_stream(
+    mut session: Session,
     peer: SocketAddr,
-    tls: Option<&Server>,
+    alpn: Option<&[u8]>,
     users: &[User],
     fallback: &Fallback,
     handler: &impl Handler,
 ) -> io::Result<()> {
-    let (mut session, alpn) = accept_tls(session, tls).await?;
     let mut prefix = [0; 56];
     let (size, auth) = timeout(
         HANDSHAKE_TIMEOUT,
@@ -126,7 +120,7 @@ pub async fn serve(
     )
     .await??;
     let Some(user) = auth else {
-        let Some(destination) = fallback.target(alpn.as_deref()) else {
+        let Some(destination) = fallback.target(alpn) else {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "Trojan authentication failed",
@@ -147,20 +141,6 @@ pub async fn serve(
                 .await
         }
         _ => Err(invalid("unsupported Trojan command")),
-    }
-}
-
-async fn accept_tls(
-    session: Session,
-    tls: Option<&Server>,
-) -> io::Result<(Session, Option<Vec<u8>>)> {
-    if let Some(tls) = tls {
-        let bound = session.bound_addr();
-        let stream = timeout(HANDSHAKE_TIMEOUT, tls.accept(session)).await??;
-        let alpn = stream.get_ref().1.alpn_protocol().map(<[u8]>::to_vec);
-        Ok((Session::from_stream(stream, bound), alpn))
-    } else {
-        Ok((session, None))
     }
 }
 
@@ -249,6 +229,59 @@ fn invalid(message: &'static str) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn dials_proxy_and_sends_requested_target_even_when_peer_speaks_first() {
+        use std::sync::Mutex;
+        use tokio::io::{AsyncWriteExt, duplex};
+
+        struct Lower {
+            server: Destination,
+            stream: Mutex<Option<Session>>,
+        }
+
+        impl StreamDialer for Lower {
+            fn open_stream<'a>(&'a self, peer: &'a Destination, _: DialOptions) -> Open<'a> {
+                assert_eq!(peer, &self.server);
+                Box::pin(async { Ok(self.stream.lock().unwrap().take().unwrap()) })
+            }
+        }
+
+        let (stream, mut wire) = duplex(512);
+        let server = Destination::Domain("proxy.test".into(), 443);
+        let target = Destination::Domain("db.test".into(), 5432);
+        let lower = Lower {
+            server: server.clone(),
+            stream: Mutex::new(Some(Session::from_stream(
+                stream,
+                ([127, 0, 0, 1], 1234).into(),
+            ))),
+        };
+        let key = Key::new("test");
+        let client = Client {
+            lower: &lower,
+            server: &server,
+            key: &key,
+        };
+        let opts = DialOptions {
+            socket_timeout: HANDSHAKE_TIMEOUT,
+            handshake_timeout: HANDSHAKE_TIMEOUT,
+        };
+        let mut session = client.open_stream(&target, opts).await.unwrap();
+        let expected = request(&key, CONNECT, &target).unwrap();
+
+        let peer = async {
+            let mut header = vec![0; expected.len()];
+            wire.read_exact(&mut header).await.unwrap();
+            assert_eq!(header, expected);
+            wire.write_all(b"!").await.unwrap();
+        };
+        let exchange = async { tokio::join!(peer, session.read_u8()).1.unwrap() };
+        assert_eq!(
+            timeout(Duration::from_secs(2), exchange).await.unwrap(),
+            b'!'
+        );
+    }
 
     #[test]
     fn encodes_the_sha224_password_and_address_header() {
