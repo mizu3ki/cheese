@@ -3,6 +3,7 @@
 use std::{io, path::Path, sync::Arc};
 
 use rustls::{ClientConfig, RootCertStore, ServerConfig, crypto::aws_lc_rs};
+pub use rustls::{pki_types::UnixTime, time_provider::TimeProvider};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::{TlsAcceptor, TlsConnector, client, server};
@@ -10,6 +11,13 @@ use tokio_rustls::{TlsAcceptor, TlsConnector, client, server};
 /// Uses system roots by default. A supplied PEM bundle defines the trust roots
 /// for this client configuration.
 pub fn client_config(certificate_path: Option<&Path>) -> io::Result<ClientConfig> {
+    client_config_with_time(certificate_path, None)
+}
+
+pub fn client_config_with_time(
+    certificate_path: Option<&Path>,
+    clock: Option<Arc<dyn TimeProvider>>,
+) -> io::Result<ClientConfig> {
     let roots = match certificate_path {
         Some(path) => {
             let mut roots = RootCertStore::empty();
@@ -32,20 +40,36 @@ pub fn client_config(certificate_path: Option<&Path>) -> io::Result<ClientConfig
             roots
         }
     };
-    Ok(
-        ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
-            .with_safe_default_protocol_versions()
-            .map_err(io::Error::other)?
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    )
+    let provider = Arc::new(aws_lc_rs::default_provider());
+    let builder = match clock {
+        Some(clock) => ClientConfig::builder_with_details(provider, clock),
+        None => ClientConfig::builder_with_provider(provider),
+    };
+    Ok(builder
+        .with_safe_default_protocol_versions()
+        .map_err(io::Error::other)?
+        .with_root_certificates(roots)
+        .with_no_client_auth())
 }
 
 pub fn server_config(certificate_path: &Path, key_path: &Path) -> io::Result<ServerConfig> {
+    server_config_with_time(certificate_path, key_path, None)
+}
+
+pub fn server_config_with_time(
+    certificate_path: &Path,
+    key_path: &Path,
+    clock: Option<Arc<dyn TimeProvider>>,
+) -> io::Result<ServerConfig> {
     let certificates = certificates(certificate_path)?;
     let key = PrivateKeyDer::from_pem_file(key_path)
         .map_err(|error| file_error(key_path, pem_error(error)))?;
-    ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+    let provider = Arc::new(aws_lc_rs::default_provider());
+    let builder = match clock {
+        Some(clock) => ServerConfig::builder_with_details(provider, clock),
+        None => ServerConfig::builder_with_provider(provider),
+    };
+    builder
         .with_safe_default_protocol_versions()
         .map_err(io::Error::other)?
         .with_no_client_auth()

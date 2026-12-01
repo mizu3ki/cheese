@@ -20,7 +20,7 @@ pub use service::{
     OutboundConfig, OutboundKind, OutboundTlsConfig, ServiceConfig, ServiceConfigError,
     Socks5Network,
 };
-pub(crate) use service::{decode_outbounds, parse_domain_strategy, route_final};
+pub(crate) use service::{NtpConfig, decode_outbounds, parse_domain_strategy, route_final};
 
 /// A configuration object and its original text, including comments.
 #[derive(Debug)]

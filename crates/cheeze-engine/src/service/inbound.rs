@@ -1,6 +1,6 @@
 use std::{future::Future, io, net::SocketAddr, sync::Arc};
 
-use cheeze_tls::Server;
+use cheeze_tls::{Server, TimeProvider};
 use cheeze_transport::{
     auth::Credentials,
     http, socks5,
@@ -43,17 +43,22 @@ impl InboundSettings {
 }
 
 impl Inbound {
-    pub async fn bind(options: InboundConfig) -> io::Result<Self> {
+    pub async fn bind(
+        options: InboundConfig,
+        clock: Option<Arc<dyn TimeProvider>>,
+    ) -> io::Result<Self> {
         let tls = options
             .tls
             .as_ref()
             .map(|tls| {
-                http::server_tls(&tls.certificate_path, &tls.key_path).map_err(|error| {
-                    io::Error::new(
-                        error.kind(),
-                        format!("inbound {:?} TLS: {error}", options.tag),
-                    )
-                })
+                http::server_tls_with_time(&tls.certificate_path, &tls.key_path, clock).map_err(
+                    |error| {
+                        io::Error::new(
+                            error.kind(),
+                            format!("inbound {:?} TLS: {error}", options.tag),
+                        )
+                    },
+                )
             })
             .transpose()?;
         let listener = TcpListener::bind(options.listen).await.map_err(|error| {

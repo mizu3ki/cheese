@@ -3,11 +3,12 @@ use std::{
     collections::HashMap,
     io,
     net::{IpAddr, SocketAddr},
+    sync::Arc,
     time::Duration,
 };
 
 use cheeze_rules::MatchContext;
-use cheeze_tls::Client;
+use cheeze_tls::{Client, TimeProvider};
 use cheeze_transport::{
     http, socks5,
     tcp::{Destination, Dialer, Session},
@@ -44,6 +45,7 @@ impl Outbound {
         config: OutboundConfig,
         detour: Option<usize>,
         dns: Option<&Value>,
+        clock: Option<Arc<dyn TimeProvider>>,
     ) -> io::Result<Self> {
         let resolver = config
             .domain_resolver
@@ -63,7 +65,7 @@ impl Outbound {
                         Destination::Domain(host, _) => Cow::Borrowed(host.as_str()),
                     },
                 };
-                http::client_tls(&name, tls.certificate_path.as_deref())
+                http::client_tls_with_time(&name, tls.certificate_path.as_deref(), clock)
                     .map_err(|error| hop_error(error, &config.tag, "TLS"))
             })
             .transpose()?;
@@ -154,7 +156,15 @@ impl Outbound {
 }
 
 impl Outbounds {
-    pub fn new(mut configs: Vec<OutboundConfig>, config: Option<&Config>) -> io::Result<Self> {
+    pub fn new(configs: Vec<OutboundConfig>, config: Option<&Config>) -> io::Result<Self> {
+        Self::with_time(configs, config, None)
+    }
+
+    pub fn with_time(
+        mut configs: Vec<OutboundConfig>,
+        config: Option<&Config>,
+        clock: Option<Arc<dyn TimeProvider>>,
+    ) -> io::Result<Self> {
         let dns = config.and_then(|config| section_field(config.document(), "dns"));
         if configs.is_empty() {
             configs.push(OutboundConfig {
@@ -197,7 +207,7 @@ impl Outbounds {
         let entries = configs
             .into_iter()
             .zip(detours)
-            .map(|(config, detour)| Outbound::prepare(config, detour, dns))
+            .map(|(config, detour)| Outbound::prepare(config, detour, dns, clock.clone()))
             .collect::<io::Result<Vec<_>>>()?;
         Ok(Self(
             entries,

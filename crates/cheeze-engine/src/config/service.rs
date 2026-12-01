@@ -12,6 +12,9 @@ use serde_json::{Map, Value};
 
 use super::section_field;
 
+mod ntp;
+pub(crate) use ntp::NtpConfig;
+
 /// The inbound and outbound settings understood by the TCP service.
 #[derive(Debug)]
 pub struct ServiceConfig {
@@ -465,10 +468,18 @@ fn credentials(
 }
 
 fn server(fields: &Map<String, Value>, path: &str) -> DecodeResult<Destination> {
+    server_with_port(fields, path, port(fields, "server_port"))
+}
+
+fn server_with_port(
+    fields: &Map<String, Value>,
+    path: &str,
+    port: Option<u16>,
+) -> DecodeResult<Destination> {
     let host = string(fields, "server")?
         .filter(|host| !host.is_empty() && !host.contains('\0'))
         .ok_or_else(|| invalid(format!("{path}.server: expected a host")))?;
-    let port = port(fields, "server_port")
+    let port = port
         .filter(|port| *port != 0)
         .ok_or_else(|| invalid(format!("{path}.server_port: expected a nonzero port")))?;
     let ip = host

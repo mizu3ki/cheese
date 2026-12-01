@@ -3,6 +3,7 @@
 mod dns;
 mod fetch;
 mod inbound;
+mod ntp;
 mod outbound;
 mod router;
 
@@ -13,7 +14,7 @@ use cheeze_transport::tcp::{ConnectError, ConnectRequest, Dialer, Session, Syste
 pub use fetch::FetchClient;
 use tokio::{sync::watch, task::JoinSet};
 
-use crate::config::Config;
+use crate::config::{Config, NtpConfig};
 use inbound::Inbound;
 use outbound::Outbounds;
 use router::{RouteError, Router};
@@ -21,6 +22,7 @@ use router::{RouteError, Router};
 pub struct Service<D = SystemDialer> {
     inbounds: Vec<Inbound>,
     state: Arc<State<D>>,
+    ntp: Option<ntp::Service>,
 }
 
 struct State<D> {
@@ -39,14 +41,22 @@ impl<D: Dialer + 'static> Service<D> {
     /// Binds a service that uses the supplied dialer for initial outbound sockets.
     pub async fn bind_with_dialer(config: &Config, dialer: D) -> io::Result<Self> {
         let options = config.service_config().map_err(invalid)?;
-        let outbounds = Outbounds::new(options.outbounds, Some(config))?;
+        let ntp = NtpConfig::decode(config.document())
+            .map_err(invalid)?
+            .map(ntp::Service::new);
+        let clock = ntp.as_ref().map(ntp::Service::time_provider);
+        let outbounds = Outbounds::with_time(options.outbounds, Some(config), clock.clone())?;
+        if let Some(ntp) = &ntp {
+            ntp.validate(&outbounds)?;
+        }
         let rules = RuleProgram::from_config(config, RuleKind::Route).map_err(invalid)?;
         let mut inbounds = Vec::with_capacity(options.inbounds.len());
         for inbound in options.inbounds {
-            inbounds.push(Inbound::bind(inbound).await?);
+            inbounds.push(Inbound::bind(inbound, clock.clone()).await?);
         }
         Ok(Self {
             inbounds,
+            ntp,
             state: Arc::new(State {
                 router: Router {
                     rules,
@@ -69,14 +79,31 @@ impl<D: Dialer + 'static> Service<D> {
 
     /// Serves connections until shutdown, then closes all listeners and active streams.
     pub async fn run_until(self, shutdown: impl Future<Output = io::Result<()>>) -> io::Result<()> {
+        tokio::pin!(shutdown);
+        let outbounds = &self.state.router.outbounds;
+        let dialer = &self.state.dialer;
+        if let Some(ntp) = &self.ntp {
+            tokio::select! {
+                biased;
+                result = &mut shutdown => return result,
+                () = ntp.refresh(outbounds, dialer) => {},
+            }
+        }
         let (stop, signal) = watch::channel(());
         let mut listeners = JoinSet::new();
         for inbound in self.inbounds {
             listeners.spawn(inbound.run(Arc::clone(&self.state), signal.clone()));
         }
+        let synchronize = async {
+            if let Some(ntp) = &self.ntp {
+                ntp.run(outbounds, dialer).await;
+            }
+            std::future::pending::<io::Result<()>>().await
+        };
         let mut result = tokio::select! {
-            result = shutdown => result,
+            result = &mut shutdown => result,
             Some(result) = listeners.join_next() => result.map_err(io::Error::other).flatten(),
+            result = synchronize => result,
         };
         // Dropping the sender wakes all listener tasks so each can close its clients.
         drop(stop);

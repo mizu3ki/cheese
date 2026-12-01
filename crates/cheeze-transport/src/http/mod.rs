@@ -33,7 +33,7 @@ use crate::{
 pub use client::{connect_over, connect_over_tls, connect_over_with_auth};
 pub use fetch::{FetchClient, FetchProtocol, fetch_routed, is_http3};
 use request::{prepare_forward, target};
-pub use tls::{client_tls, server_tls};
+pub use tls::{client_tls, client_tls_with_time, server_tls, server_tls_with_time};
 
 type Body = UnsyncBoxBody<Bytes, hyper::Error>;
 type Work = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
