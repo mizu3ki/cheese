@@ -93,6 +93,10 @@ impl FetchClient {
         let outbound = outbounds
             .index(tag)
             .ok_or_else(|| invalid(format!("outbound not found: {}", tag.unwrap_or_default())))?;
+        tracing::debug!(
+            outbound = outbounds.tag(outbound),
+            "fetch selected outbound"
+        );
         let client = http::FetchClient::new(OutboundDialer {
             outbounds,
             outbound,

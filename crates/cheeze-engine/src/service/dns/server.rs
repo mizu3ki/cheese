@@ -48,6 +48,16 @@ impl Server {
         }
     }
 
+    pub fn kind(&self) -> &str {
+        match self {
+            Self::Local => "local",
+            Self::FakeIp(_) => "fakeip",
+            Self::Remote(server) if server.tcp => "tcp",
+            Self::Remote(_) => "udp",
+            Self::Unsupported(kind) => kind,
+        }
+    }
+
     pub async fn exchange(&self, outbounds: &Outbounds, query: &Message) -> io::Result<Message> {
         match self {
             Self::Local => system_exchange(query).await,
@@ -112,7 +122,10 @@ impl Remote {
         for target in &destinations {
             match self.exchange_target(outbounds, target, query).await {
                 Ok(reply) => return Ok(reply),
-                Err(error) => last_error = error,
+                Err(error) => {
+                    tracing::debug!(?target, detour = self.detour.as_deref(), %error, "DNS upstream attempt failed");
+                    last_error = error;
+                }
             }
         }
         Err(last_error)

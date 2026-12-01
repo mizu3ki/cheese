@@ -99,20 +99,28 @@ impl DnsRuntime {
             None => self.servers.first(),
         };
         let Some((selected_tag, transport)) = selected else {
-            return match tag {
-                None | Some("local") if self.servers.is_empty() => Ok(self.cached(
-                    local_resolver(),
-                    "local",
-                    DNS_PATH.try_with(Vec::is_empty).unwrap_or(true),
-                )),
-                Some(tag) => Err(invalid(format!("DNS server not found: {tag:?}"))),
-                None => Ok(self.cached(
-                    local_resolver(),
-                    "local",
-                    DNS_PATH.try_with(Vec::is_empty).unwrap_or(true),
-                )),
-            };
+            if let Some(tag) = tag
+                && !(self.servers.is_empty() && tag == "local")
+            {
+                tracing::debug!(upstream = tag, "DNS upstream unavailable");
+                return Err(invalid(format!("DNS server not found: {tag:?}")));
+            }
+            tracing::debug!(
+                upstream = "local",
+                transport = "local",
+                "DNS upstream selected"
+            );
+            return Ok(self.cached(
+                local_resolver(),
+                "local",
+                DNS_PATH.try_with(Vec::is_empty).unwrap_or(true),
+            ));
         };
+        tracing::debug!(
+            upstream = selected_tag,
+            transport = transport.kind(),
+            "DNS upstream selected"
+        );
         let mut path = DNS_PATH.try_with(Clone::clone).unwrap_or_default();
         if path.contains(selected_tag) {
             path.push(selected_tag.clone());
@@ -159,13 +167,23 @@ impl DnsRuntime {
 
     pub fn fake_domain(&self, ip: IpAddr) -> io::Result<Option<String>> {
         match &self.fake_ip {
-            Some(fake_ip) => fake_ip.domain(ip),
+            Some(fake_ip) => match fake_ip.domain(ip) {
+                Ok(Some(domain)) => {
+                    tracing::debug!(%ip, domain, "FakeIP destination mapped");
+                    Ok(Some(domain))
+                }
+                outcome => outcome.inspect_err(|error| {
+                    tracing::debug!(%ip, %error, "FakeIP destination lookup failed");
+                }),
+            },
             None => Ok(None),
         }
     }
 
     pub fn reverse_domain(&self, ip: IpAddr) -> Option<String> {
-        self.reverse.as_ref()?.domain(ip)
+        let domain = self.reverse.as_ref()?.domain(ip)?;
+        tracing::debug!(%ip, domain, "DNS reverse mapping matched");
+        Some(domain)
     }
 
     pub fn validate_detours(&self, outbounds: &Outbounds) -> io::Result<()> {

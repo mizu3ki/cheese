@@ -13,7 +13,9 @@ mod udp_forward;
 use std::{future::Future, io, net::SocketAddr, sync::Arc};
 
 use cheeze_rules::{ActionKind, Network, RuleKind, RuleProgram};
-use cheeze_transport::tcp::{ConnectError, ConnectRequest, Dialer, Session, SystemDialer};
+use cheeze_transport::tcp::{
+    ConnectError, ConnectRequest, Destination, Dialer, Session, SystemDialer,
+};
 pub use fetch::FetchClient;
 use tokio::{
     io::AsyncWriteExt,
@@ -123,6 +125,7 @@ impl<D: Dialer + 'static> Service<D> {
             Some(result) = listeners.join_next() => result.map_err(io::Error::other).flatten(),
             result = synchronize => result,
         };
+        tracing::info!("proxy service stopping");
         // Dropping the sender wakes all listener tasks so each can close its clients.
         drop(stop);
         while let Some(listener) = listeners.join_next().await {
@@ -144,7 +147,7 @@ impl<D: Dialer + 'static> State<D> {
                 .tcp_route(inbound_tag, peer, &request, &mut None)
                 .await?;
             return self
-                .connect_route(inbound_tag, peer, request, decision)
+                .connect_route(inbound_tag, peer, &request, decision)
                 .await;
         }
         let (ready, outcome) = oneshot::channel();
@@ -160,16 +163,18 @@ impl<D: Dialer + 'static> State<D> {
                 .tcp_route(&inbound, peer, &request, &mut sniffer)
                 .await
             {
-                Ok(decision) => state.connect_route(&inbound, peer, request, decision).await,
+                Ok(decision) => {
+                    state
+                        .connect_route(&inbound, peer, &request, decision)
+                        .await
+                }
                 Err(error) => Err(error),
             };
             if let Some(ready) = sniffer.ready.take() {
                 // No sniff action ran. Let the inbound report any dial error before replying.
                 let _ = ready.send(upstream.map(Some));
-            } else if let Ok(mut upstream) = upstream
-                && upstream.write_all(&sniffer.prefix).await.is_ok()
-            {
-                let _ = cheeze_transport::tcp::relay(&mut sniffer.stream, &mut upstream).await;
+            } else {
+                relay_sniffed(&inbound, peer, &request.destination, &mut sniffer, upstream).await;
             }
         });
         // Keep the bridge alive while routing. Dropping it aborts the routing task.
@@ -206,16 +211,17 @@ impl<D: Dialer + 'static> State<D> {
         &self,
         inbound_tag: &str,
         peer: SocketAddr,
-        request: ConnectRequest,
+        request: &ConnectRequest,
         decision: RouteDecision,
     ) -> Result<Session, ConnectError> {
         let selection = match decision {
             RouteDecision::Dial(selection) => selection,
             RouteDecision::HijackDns => {
-                return Ok(self
-                    .router
-                    .outbounds
-                    .dns_stream(inbound_tag, peer, request.auth_user));
+                return Ok(self.router.outbounds.dns_stream(
+                    inbound_tag,
+                    peer,
+                    request.auth_user.clone(),
+                ));
             }
         };
         let mut error = io::Error::new(io::ErrorKind::NotFound, "no route target");
@@ -231,6 +237,30 @@ impl<D: Dialer + 'static> State<D> {
             }
         }
         Err(ConnectError::Dial(error))
+    }
+}
+
+async fn relay_sniffed(
+    inbound: &str,
+    peer: SocketAddr,
+    destination: &Destination,
+    sniffer: &mut StreamSniffer,
+    upstream: Result<Session, ConnectError>,
+) {
+    let mut upstream = match upstream {
+        Ok(upstream) => upstream,
+        Err(ConnectError::Rejected) => return, // Already logged by the router.
+        Err(error) => {
+            tracing::debug!(inbound, %peer, ?destination, ?error, "TCP connection failed after sniff");
+            return;
+        }
+    };
+    if let Err(error) = upstream.write_all(&sniffer.prefix).await {
+        tracing::debug!(inbound, %peer, ?destination, %error, "TCP sniff prefix replay failed");
+        return;
+    }
+    if let Err(error) = cheeze_transport::tcp::relay(&mut sniffer.stream, &mut upstream).await {
+        tracing::debug!(inbound, %peer, ?destination, %error, "TCP relay failed after sniff");
     }
 }
 

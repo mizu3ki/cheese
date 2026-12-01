@@ -223,6 +223,10 @@ impl Outbounds {
         }
     }
 
+    pub(super) fn tag(&self, index: usize) -> &str {
+        &self.0[index].tag
+    }
+
     pub async fn open_udp(
         &self,
         dialer: &impl Dialer,
@@ -532,12 +536,12 @@ impl Outbounds {
             };
             outbound = &self.0[detour];
         }
-        tracing::debug!(outbound = outbound.tag, "dialing outbound socket");
+        tracing::debug!(outbound = outbound.tag, target = ?destination, "dialing outbound socket");
         let mut session = outbound
             .dial(dialer, destination, socket_timeout, self, resolver)
             .await?;
         for (hop, destination, resolver) in hops.into_iter().rev() {
-            tracing::debug!(outbound = hop.tag, "establishing outbound tunnel");
+            tracing::debug!(outbound = hop.tag, target = ?destination, "establishing outbound tunnel");
             let resolved = self
                 .resolve_tunnel_target(hop, destination, resolver)
                 .await?;

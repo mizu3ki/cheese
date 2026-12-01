@@ -252,6 +252,7 @@ impl ResponseCache {
         request: impl Future<Output = io::Result<Message>>,
     ) -> io::Result<Message> {
         let Some(key) = Key::new(upstream, query, options) else {
+            tracing::trace!(upstream, reason = "uncacheable_query", "DNS cache bypassed");
             let mut response = request.await?;
             if let Some(ttl) = options.rewrite_ttl {
                 rewrite_ttl(&mut response, ttl);
@@ -261,13 +262,14 @@ impl ResponseCache {
         if let Backend::Memory(cache) = &self.backend
             && let Some(answer) = cache.get(&key).await
         {
+            tracing::trace!(upstream, backend = "memory", "DNS cache hit");
             return Ok(answer.for_query(query));
         }
         // Bootstrap and detour lookups can depend on another upstream. They may
         // reuse stored responses but never wait for a different query's flight.
         if !coalesce {
             return self
-                .load(&key, options, request)
+                .load(upstream, &key, options, request)
                 .await
                 .map(|answer| answer.for_query(query));
         }
@@ -275,7 +277,7 @@ impl ResponseCache {
         let result = flight
             .completed
             .get_or_init(async || {
-                self.load(&flight.key, options, request)
+                self.load(upstream, &flight.key, options, request)
                     .await
                     .map_err(Arc::new)
             })
@@ -298,13 +300,20 @@ impl ResponseCache {
 
     async fn load(
         &self,
+        upstream: &str,
         key: &Key,
         options: ExchangeOptions,
         request: impl Future<Output = io::Result<Message>>,
     ) -> io::Result<Arc<Answer>> {
+        let backend = match &self.backend {
+            Backend::Memory(_) => "memory",
+            Backend::Disk(_) => "disk",
+        };
         if let Some(answer) = self.backend.get(key).await {
+            tracing::trace!(upstream, backend, "DNS cache hit");
             return Ok(answer);
         }
+        tracing::trace!(upstream, backend, "DNS cache miss");
         let answer = Arc::new(Answer::from_upstream(request.await?, options));
         if answer.expiration.is_some() {
             self.backend.insert(key, answer.clone()).await;

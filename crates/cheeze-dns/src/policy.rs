@@ -195,6 +195,9 @@ async fn complete_next<'a>(
         .ok_or_else(|| io::Error::other("no pending DNS exchange"))?
         .map_err(io::Error::other)?;
     let response = results[id.index()].get_or_init(|| response);
+    if let Err(error) = response {
+        tracing::debug!(query_id = id.index(), %error, "DNS rule exchange failed");
+    }
     cursor.complete(id, response.as_ref().ok().map(view));
     Ok(())
 }

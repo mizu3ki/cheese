@@ -137,6 +137,15 @@ impl Resolver {
                 )
                 .await;
         }
+        tracing::trace!(
+            upstream = self.cache.as_ref().map(|upstream| upstream.tag.as_ref()),
+            reason = if options.disable_cache {
+                "disabled"
+            } else {
+                "no_backend"
+            },
+            "DNS cache bypassed"
+        );
         let mut response = self.exchange_uncached(query).await?;
         if let Some(ttl) = options.rewrite_ttl {
             cache::rewrite_ttl(&mut response, ttl);

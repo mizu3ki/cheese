@@ -5,8 +5,11 @@ use std::{collections::HashMap, io, net::SocketAddr, sync::Arc, time::Duration};
 use bytes::{Buf, Bytes};
 use futures_util::stream;
 use h3::{client::SendRequest, error::Code};
-use hyper::http::uri::Authority;
-use quinn::{ClientConfig, Connection, Endpoint, crypto::rustls::QuicClientConfig};
+use hyper::{Version, http::uri::Authority};
+use quinn::{
+    ClientConfig, Connection, Endpoint,
+    crypto::rustls::{HandshakeData, QuicClientConfig},
+};
 use tokio::{
     io::AsyncWrite,
     sync::{Mutex, OnceCell},
@@ -75,6 +78,7 @@ impl Client {
                 break response;
             }
         };
+        super::log_response(url, response.status(), Version::HTTP_3);
         if let Some(redirect) = redirect(url, response.status(), response.headers())? {
             stream.stop_sending(Code::H3_REQUEST_CANCELLED);
             return Ok(Some(redirect));
@@ -103,6 +107,7 @@ impl Client {
             let mut sessions = self.sessions.lock().await;
             sessions.retain(|_, session| session.is_open());
             if let Some(session) = sessions.get(&authority) {
+                tracing::debug!(%authority, "reusing HTTP/3 connection");
                 return Ok(session.sender.clone());
             }
         }
@@ -128,7 +133,8 @@ impl Client {
             .await
             .map_err(io::Error::other)?;
         let driver = tokio::spawn(async move {
-            driver.wait_idle().await;
+            let error = driver.wait_idle().await;
+            tracing::trace!(%error, "HTTP/3 driver stopped");
         });
         let session = Http3Connection {
             _endpoint: endpoint,
@@ -138,6 +144,7 @@ impl Client {
         };
         let mut sessions = self.sessions.lock().await;
         if let Some(existing) = sessions.get(&authority).filter(|session| session.is_open()) {
+            tracing::debug!(%authority, "reusing HTTP/3 connection");
             return Ok(existing.sender.clone());
         }
         let sender = session.sender.clone();
@@ -190,7 +197,24 @@ async fn connect_endpoint(
         .connect_with(config, remote, server_name)
         .map_err(io::Error::other)?;
     let connection = timeout(QUIC_HANDSHAKE_TIMEOUT, connecting)
-        .await?
-        .map_err(|error| io::Error::other(format!("QUIC handshake with {remote}: {error}")))?;
+        .await
+        .map_err(io::Error::from)
+        .and_then(|result| {
+            result
+                .map_err(|error| io::Error::other(format!("QUIC handshake with {remote}: {error}")))
+        })
+        .inspect_err(
+            |error| tracing::debug!(%remote, server_name, %error, "QUIC handshake failed"),
+        )?;
+    if tracing::enabled!(tracing::Level::DEBUG) {
+        let handshake = connection
+            .handshake_data()
+            .and_then(|data| data.downcast::<HandshakeData>().ok());
+        let alpn = handshake
+            .as_ref()
+            .and_then(|data| data.protocol.as_deref())
+            .and_then(|protocol| std::str::from_utf8(protocol).ok());
+        tracing::debug!(%remote, server_name, alpn, "QUIC handshake completed");
+    }
     Ok((endpoint, connection))
 }

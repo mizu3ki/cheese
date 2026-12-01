@@ -21,6 +21,7 @@ tokio = { version = "1", features = ["io-util", "macros", "net", "sync", "time"]
 tokio-util = { version = "0.7", features = ["io", "rt"] }
 tower-service = "0.3"
 url = "2"
+tracing = { version = "0.1", default-features = false, features = ["std"] }
 
 [lints]
 workspace = true

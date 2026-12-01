@@ -5,7 +5,7 @@ use std::{io, net::SocketAddr, pin::pin, sync::Arc};
 
 use async_compression::tokio::bufread::GzipDecoder;
 use futures_util::{Stream, TryStreamExt};
-use hyper::{HeaderMap, Request, StatusCode, body::Bytes, header};
+use hyper::{HeaderMap, Request, StatusCode, Version, body::Bytes, header};
 use percent_encoding::percent_decode_str;
 use tokio::io::{self as async_io, AsyncWrite, AsyncWriteExt};
 use tokio_util::io::StreamReader;
@@ -137,9 +137,23 @@ async fn follow_redirects<W: AsyncWrite + Unpin>(
     mut request: impl AsyncFnMut(&Url, Option<&str>, &mut W) -> io::Result<Option<Url>>,
 ) -> io::Result<()> {
     let mut referer = None;
-    for _ in 0..MAX_REQUESTS {
-        match request(&url, referer.as_deref(), output).await? {
+    for attempt in 1..=MAX_REQUESTS {
+        let result = request(&url, referer.as_deref(), output)
+            .await
+            .inspect_err(|error| {
+                tracing::debug!(attempt, scheme = url.scheme(), host = url.host_str(),
+                port = url.port_or_known_default(), %error, "fetch request failed");
+            })?;
+        match result {
             Some(redirect) => {
+                tracing::debug!(
+                    attempt,
+                    host = url.host_str(),
+                    target_scheme = redirect.scheme(),
+                    target_host = redirect.host_str(),
+                    target_port = redirect.port_or_known_default(),
+                    "fetch following redirect"
+                );
                 referer = redirect_referer(&url, &redirect);
                 url = redirect;
             }
@@ -149,6 +163,17 @@ async fn follow_redirects<W: AsyncWrite + Unpin>(
     Err(invalid(
         "stopped after 10 HTTP requests while following redirects",
     ))
+}
+
+fn log_response(url: &Url, status: StatusCode, version: Version) {
+    tracing::debug!(
+        scheme = url.scheme(),
+        host = url.host_str(),
+        port = url.port_or_known_default(),
+        status = status.as_u16(),
+        ?version,
+        "fetch response received"
+    );
 }
 
 fn tls_name(url: &Url) -> &str {

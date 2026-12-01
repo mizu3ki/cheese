@@ -14,6 +14,7 @@ pub(super) fn decode(
     dns: &Map<String, Value>,
 ) -> io::Result<Option<ResponseCache>> {
     if flag(dns, "disable_cache", "dns")? {
+        tracing::debug!("DNS cache disabled");
         return Ok(None);
     }
     let capacity = match section_field(dns, "cache_capacity") {
@@ -46,11 +47,11 @@ pub(super) fn decode(
                 .and_then(|route| section_field(route, "default_domain_resolver")),
         ))
         .map_err(invalid)?;
-        return Ok(Some(ResponseCache::persistent(
-            std::path::absolute(Path::new(path))?,
-            &namespace,
-        )));
+        let path = std::path::absolute(Path::new(path))?;
+        tracing::debug!(backend = "disk", path = %path.display(), "DNS cache configured");
+        return Ok(Some(ResponseCache::persistent(path, &namespace)));
     }
+    tracing::debug!(backend = "memory", capacity, "DNS cache configured");
     Ok(Some(ResponseCache::memory(capacity)))
 }
 

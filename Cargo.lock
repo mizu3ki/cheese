@@ -262,6 +262,7 @@ dependencies = [
  "rustls-pki-types",
  "tokio",
  "tokio-rustls",
+ "tracing",
 ]
 
 [[package]]
@@ -284,6 +285,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tower-service",
+ "tracing",
  "url",
 ]
 

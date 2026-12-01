@@ -59,6 +59,7 @@ pub async fn connect_over_with_auth(
             .await
             .map_err(io::Error::other)?;
         let status = response.status();
+        tracing::debug!(%authority, status = status.as_u16(), "HTTP proxy CONNECT result");
         if status.is_success() {
             return Ok(());
         }

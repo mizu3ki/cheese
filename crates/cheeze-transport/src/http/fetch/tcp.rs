@@ -63,6 +63,7 @@ impl<D: Dialer + Clone + 'static> Client<D> {
             }
         })?;
         let (parts, body) = response.into_parts();
+        super::log_response(url, parts.status, parts.version);
         if let Some(redirect) = redirect(url, parts.status, &parts.headers)? {
             if body.size_hint().lower() <= REDIRECT_BODY_LIMIT as u64 {
                 discard_redirect_body(BodyDataStream::new(body)).await;

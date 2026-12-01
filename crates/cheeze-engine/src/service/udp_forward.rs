@@ -30,6 +30,12 @@ struct FlowKey {
     destination: Destination,
 }
 
+#[derive(Default)]
+struct DroppedDatagrams {
+    queue_full: usize,
+    flow_limit: usize,
+}
+
 struct ActiveFlow {
     sender: Sender<Vec<u8>>,
     worker: Id,
@@ -50,10 +56,11 @@ pub(super) async fn serve<D: Dialer + 'static, S: DatagramSession>(
     let inbound: Arc<str> = inbound.into();
     let mut flows = HashMap::new();
     let mut workers = JoinSet::new();
+    let mut dropped = DroppedDatagrams::default();
     loop {
         tokio::select! {
             packet = association.recv() => {
-                enqueue(packet?, &mut flows, &mut workers, state, &inbound, &association);
+                enqueue(packet?, &mut flows, &mut workers, state, &inbound, &association, &mut dropped);
             }
             Some(result) = workers.join_next_with_id(), if !workers.is_empty() => {
                 match result {
@@ -79,6 +86,7 @@ fn enqueue<D: Dialer + 'static, S: DatagramSession>(
     state: &Arc<State<D>>,
     inbound: &Arc<str>,
     association: &Arc<S>,
+    dropped: &mut DroppedDatagrams,
 ) {
     let key = FlowKey {
         source: packet.source,
@@ -86,7 +94,11 @@ fn enqueue<D: Dialer + 'static, S: DatagramSession>(
     };
     let first = match flows.get(&key) {
         Some(flow) => match flow.sender.try_send(packet.payload) {
-            Ok(()) | Err(TrySendError::Full(_)) => return,
+            Ok(()) => return,
+            Err(TrySendError::Full(_)) => {
+                log_drop(&mut dropped.queue_full, "queue_full", inbound, &key);
+                return;
+            }
             Err(TrySendError::Closed(packet)) => {
                 flows.remove(&key);
                 packet
@@ -95,6 +107,7 @@ fn enqueue<D: Dialer + 'static, S: DatagramSession>(
         None => packet.payload,
     };
     if flows.len() >= MAX_FLOWS {
+        log_drop(&mut dropped.flow_limit, "flow_limit", inbound, &key);
         return;
     }
     let (sender, queue) = mpsc::channel(QUEUED_PACKETS);
@@ -117,6 +130,17 @@ fn enqueue<D: Dialer + 'static, S: DatagramSession>(
             worker: worker.id(),
         },
     );
+}
+
+fn log_drop(count: &mut usize, reason: &str, inbound: &str, key: &FlowKey) {
+    *count = count.saturating_add(1);
+    // Report the first drop per reason, then sample sustained overload.
+    if count.is_power_of_two() {
+        tracing::debug!(
+            inbound, source = %key.source, destination = ?key.destination, reason,
+            dropped = *count, "UDP datagram dropped"
+        );
+    }
 }
 
 impl<S: DatagramSession> Flow<S> {

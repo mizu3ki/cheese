@@ -2,7 +2,7 @@
 
 use std::{io, path::Path, sync::Arc};
 
-use rustls::{ClientConfig, RootCertStore, ServerConfig, crypto::aws_lc_rs};
+use rustls::{ClientConfig, CommonState, RootCertStore, ServerConfig, crypto::aws_lc_rs};
 pub use rustls::{pki_types::UnixTime, time_provider::TimeProvider};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -96,7 +96,15 @@ impl Client {
         &self,
         stream: S,
     ) -> io::Result<client::TlsStream<S>> {
-        self.connector.connect(self.name.clone(), stream).await
+        let stream = self.connector.connect(self.name.clone(), stream).await.inspect_err(|error| {
+            tracing::debug!(side = "client", server_name = %self.name.to_str(), %error, "TLS handshake failed");
+        })?;
+        log_handshake(
+            "client",
+            Some(self.name.to_str().as_ref()),
+            stream.get_ref().1,
+        );
+        Ok(stream)
     }
 }
 
@@ -111,8 +119,22 @@ impl Server {
         &self,
         stream: S,
     ) -> io::Result<server::TlsStream<S>> {
-        self.0.accept(stream).await
+        let stream = self.0.accept(stream).await.inspect_err(|error| {
+            tracing::debug!(side = "server", %error, "TLS handshake failed");
+        })?;
+        let connection = stream.get_ref().1;
+        log_handshake("server", connection.server_name(), connection);
+        Ok(stream)
     }
+}
+
+fn log_handshake(side: &str, server_name: Option<&str>, state: &CommonState) {
+    tracing::debug!(
+        side, server_name,
+        version = ?state.protocol_version(),
+        alpn = state.alpn_protocol().and_then(|value| std::str::from_utf8(value).ok()),
+        "TLS handshake completed"
+    );
 }
 
 fn certificates(path: &Path) -> io::Result<Vec<CertificateDer<'static>>> {

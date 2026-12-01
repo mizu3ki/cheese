@@ -182,12 +182,22 @@ async fn send_command(
     let mut request = Vec::with_capacity(22);
     request.extend([VERSION, command, 0]);
     encode_address(&mut request, target)?;
-    negotiate_outbound(stream, credentials).await?;
+    negotiate_outbound(stream, credentials)
+        .await
+        .inspect_err(|error| {
+            tracing::debug!(command = name, ?target, %error, "SOCKS5 negotiation failed");
+        })?;
     stream.write_all(&request).await?;
     let [version, code, reserved, address_type] = read_array(stream).await?;
     if version != VERSION || reserved != 0 {
         return Err(invalid("invalid SOCKS5 command response"));
     }
+    tracing::debug!(
+        command = name,
+        ?target,
+        reply_code = code,
+        "SOCKS5 command result"
+    );
     if code != 0 {
         return Err(connect_error(code, name));
     }

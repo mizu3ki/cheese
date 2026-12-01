@@ -225,6 +225,7 @@ pub async fn udp_associate_with(
     };
     let socket = UdpSocket::bind(local).await?;
     socket.connect(relay).await?;
+    tracing::debug!(%peer, %relay, "SOCKS5 UDP association established");
     let closed = CancellationToken::new();
     let signal = closed.clone();
     let control = tokio::spawn(async move {

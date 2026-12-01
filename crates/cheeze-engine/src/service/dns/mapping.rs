@@ -79,6 +79,7 @@ impl FakeIp {
                 .trim_end_matches('.')
                 .to_ascii_lowercase();
             let ip = pool.lock().unwrap().allocate(&host);
+            tracing::debug!(domain = host, %ip, "FakeIP answer mapped");
             answer.answers.push(Record::from_rdata(
                 question.name().clone(),
                 600,

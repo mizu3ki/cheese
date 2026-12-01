@@ -16,6 +16,7 @@ pub(super) struct Router {
     pub outbounds: Arc<Outbounds>,
 }
 
+#[derive(Debug)]
 pub(super) enum RouteError {
     Rejected,
     Unavailable,
@@ -59,21 +60,20 @@ impl Router {
         let mut resolved = Vec::new();
         let mut sniffed = None;
         let mut cursor = self.rules.cursor();
-        let tag = loop {
+        let (tag, rule) = loop {
             let probe = MatchContext {
                 resolved_ips: &resolved,
                 ..with_sniffed(&context, sniffed.as_ref())
             };
             match cursor.advance(&probe) {
-                Some(Step::Match { action, .. }) => match action.kind() {
+                Some(Step::Match { action, index }) => match action.kind() {
                     ActionKind::RouteOptions | ActionKind::Route | ActionKind::Bypass => {
-                        let previous = (context.destination_ip, context.destination_domain);
-                        apply_options(action, &mut context)?;
-                        if previous != (context.destination_ip, context.destination_domain) {
-                            resolved.clear();
-                        }
+                        apply_options(action, &mut context, &mut resolved)?;
                         if action.kind() != ActionKind::RouteOptions {
-                            break action.parameters().get("outbound").and_then(Value::as_str);
+                            break (
+                                action.parameters().get("outbound").and_then(Value::as_str),
+                                Some(index),
+                            );
                         }
                     }
                     ActionKind::Resolve => {
@@ -95,17 +95,33 @@ impl Router {
                             sniffed = sniff_route(action, &context, &network, sniffer).await?;
                         }
                     }
-                    ActionKind::Reject => return Err(RouteError::Rejected),
-                    ActionKind::HijackDns => return Ok(RouteDecision::HijackDns),
+                    ActionKind::Reject | ActionKind::HijackDns => {
+                        return terminate_route(
+                            inbound,
+                            &network,
+                            destination,
+                            index,
+                            action.kind(),
+                        );
+                    }
                     _ => return Err(RouteError::Unavailable),
                 },
-                Some(Step::Final(tag)) => break tag,
+                Some(Step::Final(tag)) => break (tag, None),
                 _ => return Err(RouteError::Unavailable),
             }
         };
-        self.selection(tag, &with_sniffed(&context, sniffed.as_ref()), resolved)
-            .await
-            .map(RouteDecision::Dial)
+        let selection = self
+            .selection(tag, &with_sniffed(&context, sniffed.as_ref()), resolved)
+            .await;
+        log_selection(
+            &context,
+            destination,
+            tag,
+            rule,
+            &self.outbounds,
+            &selection,
+        );
+        selection.map(RouteDecision::Dial)
     }
 
     fn mapped_destination(&self, destination: &Destination) -> Result<Option<String>, RouteError> {
@@ -192,6 +208,56 @@ impl Router {
     }
 }
 
+fn terminate_route(
+    inbound: Option<(&str, SocketAddr)>,
+    network: &Network,
+    destination: &Destination,
+    rule: usize,
+    action: ActionKind,
+) -> Result<RouteDecision, RouteError> {
+    tracing::debug!(
+        inbound = inbound.map(|(tag, _)| tag), source = ?inbound.map(|(_, source)| source),
+        network = network.as_str(), ?destination, rule, ?action, "route decided"
+    );
+    if action == ActionKind::Reject {
+        Err(RouteError::Rejected)
+    } else {
+        Ok(RouteDecision::HijackDns)
+    }
+}
+
+fn log_selection(
+    context: &MatchContext<'_>,
+    destination: &Destination,
+    requested_outbound: Option<&str>,
+    rule: Option<usize>,
+    outbounds: &Outbounds,
+    result: &Result<Selection, RouteError>,
+) {
+    let inbound = context.inbound;
+    let source = context
+        .source_ip
+        .map(|ip| SocketAddr::new(ip, context.source_port));
+    let network = context.network.as_ref().map(Network::as_str);
+    match result {
+        Ok(selection) => tracing::debug!(
+            inbound, ?source, network, ?destination, rule, fallback = rule.is_none(),
+            outbound = outbounds.tag(selection.outbound), targets = ?selection.targets,
+            "route selected outbound"
+        ),
+        Err(error) => tracing::debug!(
+            inbound,
+            ?source,
+            network,
+            ?destination,
+            rule,
+            requested_outbound,
+            ?error,
+            "route selection failed"
+        ),
+    }
+}
+
 fn match_context<'a>(
     inbound: Option<(&'a str, SocketAddr)>,
     destination: &'a Destination,
@@ -273,7 +339,11 @@ async fn sniff_route(
     Ok(result)
 }
 
-fn apply_options<'a>(action: &'a Action, context: &mut MatchContext<'a>) -> Result<(), RouteError> {
+fn apply_options<'a>(
+    action: &'a Action,
+    context: &mut MatchContext<'a>,
+    resolved: &mut Vec<std::net::IpAddr>,
+) -> Result<(), RouteError> {
     for (key, value) in action.parameters() {
         let supported = match key.as_str() {
             "outbound" => true,
@@ -293,7 +363,11 @@ fn apply_options<'a>(action: &'a Action, context: &mut MatchContext<'a>) -> Resu
             return Err(RouteError::Unavailable);
         }
     }
+    let previous = (context.destination_ip, context.destination_domain);
     action.apply_route_options(context);
+    if previous != (context.destination_ip, context.destination_domain) {
+        resolved.clear();
+    }
     Ok(())
 }
 

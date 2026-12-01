@@ -111,6 +111,7 @@ where
     } else if let Some(user) = basic::authenticate_request(request.headers(), users) {
         Some(user.to_owned())
     } else {
+        tracing::debug!("HTTP proxy authentication rejected");
         let mut response = empty(StatusCode::PROXY_AUTHENTICATION_REQUIRED);
         response.headers_mut().insert(
             header::PROXY_AUTHENTICATE,
@@ -130,7 +131,15 @@ where
         auth_user,
     })
     .await
-    {
+    .inspect_err(|error| {
+        if !matches!(error, ConnectError::Rejected) {
+            tracing::debug!(
+                method = if tunnel { "CONNECT" } else { "forward" },
+                ?error,
+                "HTTP proxy upstream unavailable"
+            );
+        }
+    }) {
         Ok(stream) => stream,
         Err(ConnectError::Rejected) => return empty(StatusCode::FORBIDDEN),
         Err(ConnectError::Dial(error)) if error.kind() == io::ErrorKind::TimedOut => {
@@ -166,14 +175,20 @@ async fn forward(
     // send_request reports upstream errors before headers. Body errors are passed
     // through the returned body after headers have already been sent.
     let work: Work = Box::pin(async move {
-        let _ = connection.await;
+        if let Err(error) = connection.await {
+            tracing::debug!(%error, "HTTP proxy upstream connection failed");
+        }
         Ok(())
     });
     if jobs.send(work).await.is_err() {
         return empty(StatusCode::BAD_GATEWAY);
     }
-    let Ok(mut response) = sender.send_request(request).await else {
-        return empty(StatusCode::BAD_GATEWAY);
+    let mut response = match sender.send_request(request).await {
+        Ok(response) => response,
+        Err(error) => {
+            tracing::debug!(%error, "HTTP proxy forwarding failed");
+            return empty(StatusCode::BAD_GATEWAY);
+        }
     };
     if response.status() == StatusCode::SWITCHING_PROTOCOLS {
         return empty(StatusCode::BAD_GATEWAY);

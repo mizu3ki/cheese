@@ -82,13 +82,17 @@ impl Service {
     }
 
     pub async fn refresh(&self, outbounds: &Outbounds, dialer: &impl Dialer) {
+        let server = &self.options.server;
+        let detour = self.options.detour.as_deref();
         let result = timeout(SYNC_TIMEOUT, self.query(outbounds, dialer)).await;
         match result.map_err(io::Error::from).and_then(|result| result) {
             Ok(offset_ns) => {
                 self.clock.offset_ns.store(offset_ns, Ordering::Relaxed);
-                tracing::debug!(target: "ntp", offset_ns, "NTP clock synchronized");
+                tracing::debug!(target: "ntp", ?server, detour, offset_ns, "NTP clock synchronized");
             }
-            Err(error) => tracing::warn!(target: "ntp", %error, "NTP synchronization failed"),
+            Err(error) => {
+                tracing::warn!(target: "ntp", ?server, detour, %error, "NTP synchronization failed")
+            }
         }
     }
 
