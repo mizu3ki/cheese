@@ -13,7 +13,7 @@ use cheeze_tls::{Client, TimeProvider};
 use cheeze_transport::{
     http, hysteria2, socks5,
     tcp::{Destination, Dialer, Session},
-    udp,
+    trojan, udp,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -71,6 +71,9 @@ impl Outbound {
         match &self.kind {
             OutboundKind::Direct => Ok(session),
             OutboundKind::Hysteria2 { .. } => unreachable!("QUIC opens its own TCP tunnel"),
+            OutboundKind::Trojan { options, .. } => {
+                trojan::connect(session, self.tls.as_ref(), &options.key, destination).await
+            }
             OutboundKind::Socks5 { credentials, .. } => {
                 socks5::connect_over_with_auth(session, destination, credentials.as_ref()).await
             }
@@ -165,6 +168,26 @@ fn prepare_tls(
             options.hopping.clone(),
         )?;
         return Ok((None, Some(client)));
+    }
+    if let OutboundKind::Trojan { server, options } = &config.kind {
+        let client = options
+            .tls
+            .as_ref()
+            .map(|tls| {
+                let name = tls_name(tls.server_name.as_deref(), server);
+                let mut config = cheeze_tls::client_config_with_versions(
+                    tls.certificate.as_ref().map(|pem| pem.as_pem()),
+                    clock,
+                    tls.insecure,
+                    tls.pins.clone(),
+                    tls.versions,
+                )?;
+                config.enable_sni = !tls.disable_sni;
+                config.alpn_protocols.clone_from(&tls.alpn);
+                Client::new(config, &name)
+            })
+            .transpose()?;
+        return Ok((client, None));
     }
     let Some(tls) = &config.tls else {
         return Ok((None, None));
@@ -313,7 +336,51 @@ impl Outbounds {
                 .map_err(|error| hop_error(error, &outbound.tag, "Hysteria 2 UDP"))?;
             return Ok(udp::Outbound::Hysteria2(session));
         }
+        if let OutboundKind::Trojan { server, options } = &outbound.kind {
+            if options.network == Socks5Network::Tcp {
+                return Err(unsupported_network(&outbound.tag, "UDP"));
+            }
+            let carrier = self.trojan_carrier(dialer, outbound, server).await?;
+            let session = timeout(
+                FETCH_PROXY_HANDSHAKE_TIMEOUT,
+                trojan::open_udp(carrier, outbound.tls.as_ref(), &options.key, target.clone()),
+            )
+            .await?
+            .map_err(|error| hop_error(error, &outbound.tag, "Trojan UDP"))?;
+            return Ok(udp::Outbound::Trojan(session));
+        }
         self.open_udp_base(dialer, index, target).await
+    }
+
+    async fn trojan_carrier(
+        &self,
+        dialer: &impl Dialer,
+        outbound: &Outbound,
+        server: &Destination,
+    ) -> io::Result<Session> {
+        if let Some(detour) = outbound.detour {
+            let resolved = self
+                .resolve_tunnel_target(outbound, server, outbound.resolver.as_ref())
+                .await?;
+            let server = resolved.as_ref().unwrap_or(server);
+            return Box::pin(self.connect_chain(
+                dialer,
+                detour,
+                server,
+                FETCH_SOCKET_TIMEOUT,
+                FETCH_PROXY_HANDSHAKE_TIMEOUT,
+            ))
+            .await;
+        }
+        outbound
+            .dial(
+                dialer,
+                server,
+                FETCH_SOCKET_TIMEOUT,
+                self,
+                outbound.resolver.as_ref(),
+            )
+            .await
     }
 
     async fn carrier(
@@ -643,21 +710,22 @@ impl Outbounds {
                     .await
                     .map_err(|error| hop_error(error, &outbound.tag, "Hysteria 2 TCP"))?;
             }
-            if matches!(
-                outbound.kind,
+            let proxy = match &outbound.kind {
                 OutboundKind::Socks5 {
-                    network: Socks5Network::Udp,
-                    ..
+                    server, network, ..
+                } if *network != Socks5Network::Udp => Some(server),
+                OutboundKind::Trojan { server, options }
+                    if options.network != Socks5Network::Udp =>
+                {
+                    Some(server)
                 }
-            ) {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    format!("outbound {:?} does not support TCP", outbound.tag),
-                ));
-            }
-            if let OutboundKind::Socks5 { server, .. } | OutboundKind::Http { server, .. } =
-                &outbound.kind
-            {
+                OutboundKind::Socks5 { .. } | OutboundKind::Trojan { .. } => {
+                    return Err(unsupported_network(&outbound.tag, "TCP"));
+                }
+                OutboundKind::Http { server, .. } => Some(server),
+                _ => None,
+            };
+            if let Some(server) = proxy {
                 hops.push((outbound, destination, resolver));
                 destination = server;
                 resolver = outbound.resolver.as_ref();

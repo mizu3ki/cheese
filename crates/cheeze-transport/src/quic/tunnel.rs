@@ -13,12 +13,49 @@ use quinn::{
 };
 use tokio::{sync::mpsc, task::JoinHandle};
 
-use crate::{hysteria2::UdpSession, tcp::Destination, udp::matches_source};
+use crate::{hysteria2, tcp::Destination, trojan, udp::matches_source};
+use bytes::Bytes;
 
 type Packet = (SocketAddr, Vec<u8>);
 const QUEUE: usize = 128;
 
-pub(crate) fn endpoint(session: UdpSession) -> io::Result<(Endpoint, SocketAddr)> {
+pub(crate) enum DatagramTunnel {
+    Hysteria2(hysteria2::UdpSession),
+    Trojan(trojan::UdpSession),
+}
+
+impl DatagramTunnel {
+    pub fn from_outbound(path: crate::udp::Outbound) -> Self {
+        match path {
+            crate::udp::Outbound::Hysteria2(session) => Self::Hysteria2(session),
+            crate::udp::Outbound::Trojan(session) => Self::Trojan(session),
+            _ => unreachable!("only framed datagram tunnels use this socket"),
+        }
+    }
+
+    fn target(&self) -> &Destination {
+        match self {
+            Self::Hysteria2(session) => session.target(),
+            Self::Trojan(session) => session.target(),
+        }
+    }
+
+    async fn send_to(&self, destination: &Destination, data: &[u8]) -> io::Result<()> {
+        match self {
+            Self::Hysteria2(session) => session.send_to(destination, data).await,
+            Self::Trojan(session) => session.send_to(destination, data).await,
+        }
+    }
+
+    async fn recv_from(&self) -> io::Result<(Destination, Bytes)> {
+        match self {
+            Self::Hysteria2(session) => session.recv_from().await,
+            Self::Trojan(session) => session.recv_from().await,
+        }
+    }
+}
+
+pub(crate) fn endpoint(session: DatagramTunnel) -> io::Result<(Endpoint, SocketAddr)> {
     let (socket, remote) = socket(session, false);
     let endpoint = Endpoint::new_with_abstract_socket(
         Default::default(),
@@ -29,7 +66,10 @@ pub(crate) fn endpoint(session: UdpSession) -> io::Result<(Endpoint, SocketAddr)
     Ok((endpoint, remote))
 }
 
-pub(crate) fn socket(session: UdpSession, hopping: bool) -> (Arc<dyn AsyncUdpSocket>, SocketAddr) {
+pub(crate) fn socket(
+    session: DatagramTunnel,
+    hopping: bool,
+) -> (Arc<dyn AsyncUdpSocket>, SocketAddr) {
     let target = session.target().clone();
     let remote = match &target {
         Destination::Ip(address) => *address,
@@ -64,7 +104,7 @@ fn target_at(target: &Destination, port: u16) -> Destination {
 }
 
 async fn transfer(
-    session: UdpSession,
+    session: DatagramTunnel,
     mut outgoing: mpsc::Receiver<Packet>,
     incoming: mpsc::Sender<Packet>,
     target: Destination,

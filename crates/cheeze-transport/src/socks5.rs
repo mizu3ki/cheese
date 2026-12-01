@@ -204,7 +204,7 @@ async fn send_command(
     read_address(stream, address_type).await
 }
 
-fn encode_address(request: &mut Vec<u8>, target: &Destination) -> io::Result<()> {
+pub(crate) fn encode_address(request: &mut Vec<u8>, target: &Destination) -> io::Result<()> {
     match target {
         Destination::Ip(address) => encode_ip(request, *address),
         Destination::Domain(host, port) => {
@@ -354,7 +354,7 @@ async fn read_request(stream: &mut TcpStream, allow_udp: bool) -> io::Result<(u8
     }
 }
 
-async fn read_address(
+pub(crate) async fn read_address(
     stream: &mut (impl AsyncRead + Unpin),
     address_type: u8,
 ) -> io::Result<Destination> {

@@ -121,7 +121,8 @@ impl Client {
             })
             .await?;
         let (endpoint, connection) = match path {
-            udp::Outbound::Hysteria2(tunnel) => {
+            path @ (udp::Outbound::Hysteria2(_) | udp::Outbound::Trojan(_)) => {
+                let tunnel = crate::quic::tunnel::DatagramTunnel::from_outbound(path);
                 let (endpoint, remote) = crate::quic::tunnel::endpoint(tunnel)?;
                 connect_endpoint(config.clone(), endpoint, remote, server_name).await?
             }

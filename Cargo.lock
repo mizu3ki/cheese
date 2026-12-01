@@ -296,6 +296,7 @@ dependencies = [
  "percent-encoding",
  "quinn",
  "quinn-proto",
+ "sha2",
  "subtle",
  "tokio",
  "tokio-util",

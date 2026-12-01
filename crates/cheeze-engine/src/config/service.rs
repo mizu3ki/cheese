@@ -14,8 +14,11 @@ use super::section_field;
 
 mod hysteria2;
 mod ntp;
+mod proxy_tls;
+mod trojan;
 pub use hysteria2::{Hysteria2Inbound, Hysteria2Outbound};
 pub(crate) use ntp::NtpConfig;
+pub use trojan::{TrojanInbound, TrojanOutbound};
 
 /// The inbound and outbound settings understood by the proxy service.
 #[derive(Debug)]
@@ -32,6 +35,7 @@ pub struct InboundConfig {
     pub users: Vec<Credentials>,
     pub tls: Option<InboundTlsConfig>,
     pub hysteria2: Option<Hysteria2Inbound>,
+    pub trojan: Option<TrojanInbound>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -39,6 +43,7 @@ pub enum InboundKind {
     Socks,
     Http,
     Hysteria2,
+    Trojan,
 }
 
 impl InboundKind {
@@ -47,6 +52,7 @@ impl InboundKind {
             Self::Socks => "socks",
             Self::Http => "http",
             Self::Hysteria2 => "hysteria2",
+            Self::Trojan => "trojan",
         }
     }
 }
@@ -105,6 +111,10 @@ pub enum OutboundKind {
     Hysteria2 {
         server: Destination,
         options: Box<Hysteria2Outbound>,
+    },
+    Trojan {
+        server: Destination,
+        options: Box<TrojanOutbound>,
     },
 }
 
@@ -184,9 +194,10 @@ impl InboundConfig {
             Some("socks") => InboundKind::Socks,
             Some("http") => InboundKind::Http,
             Some("hysteria2") => InboundKind::Hysteria2,
+            Some("trojan") => InboundKind::Trojan,
             _ => {
                 return Err(invalid(format!(
-                    "{path}.type: expected socks, http or hysteria2"
+                    "{path}.type: expected socks, http, trojan or hysteria2"
                 )));
             }
         };
@@ -194,17 +205,28 @@ impl InboundConfig {
             InboundKind::Socks => &["type", "tag", "listen", "listen_port", "users"],
             InboundKind::Http => &["type", "tag", "listen", "listen_port", "users", "tls"],
             InboundKind::Hysteria2 => hysteria2::INBOUND_FIELDS,
+            InboundKind::Trojan => trojan::INBOUND_FIELDS,
         };
         validate_fields(inbound, &path, supported)?;
-        let (users, hysteria2) = if matches!(kind, InboundKind::Hysteria2) {
-            (Vec::new(), Some(hysteria2::inbound(inbound, &path)?))
-        } else {
-            (users(inbound, &path, kind)?, None)
-        };
-        let tls = if hysteria2.is_some() {
-            None
-        } else {
-            inbound_tls(inbound, &path)?
+        let (users, hysteria2, trojan, tls) = match kind {
+            InboundKind::Hysteria2 => (
+                Vec::new(),
+                Some(hysteria2::inbound(inbound, &path)?),
+                None,
+                None,
+            ),
+            InboundKind::Trojan => (
+                Vec::new(),
+                None,
+                Some(trojan::inbound(inbound, &path)?),
+                None,
+            ),
+            _ => (
+                users(inbound, &path, kind)?,
+                None,
+                None,
+                inbound_tls(inbound, &path)?,
+            ),
         };
         let ip = string("listen")?
             .map(str::parse::<IpAddr>)
@@ -223,6 +245,7 @@ impl InboundConfig {
             users,
             tls,
             hysteria2,
+            trojan,
         })
     }
 }
@@ -239,7 +262,10 @@ impl OutboundConfig {
             .map_err(|error| invalid(format!("{path}.{error}")))?
             .filter(|tag| !tag.is_empty())
             .map(str::to_owned);
-        let tls = if matches!(kind, OutboundKind::Hysteria2 { .. }) {
+        let tls = if matches!(
+            kind,
+            OutboundKind::Hysteria2 { .. } | OutboundKind::Trojan { .. }
+        ) {
             None
         } else {
             outbound_tls(fields, &path)?
@@ -398,8 +424,9 @@ fn outbound_kind(fields: &Map<String, Value>, path: &str) -> DecodeResult<Outbou
             })
         }
         Some("hysteria2") => hysteria2::outbound(fields, path),
+        Some("trojan") => trojan::outbound(fields, path),
         _ => Err(invalid(format!(
-            "{path}.type: expected direct, socks, http or hysteria2"
+            "{path}.type: expected direct, socks, http, trojan or hysteria2"
         ))),
     }
 }
@@ -504,7 +531,9 @@ fn users(
     let validate = match kind {
         InboundKind::Socks => Credentials::validate_socks5,
         InboundKind::Http => Credentials::validate_http_basic,
-        InboundKind::Hysteria2 => unreachable!("Hysteria 2 users are decoded separately"),
+        InboundKind::Hysteria2 | InboundKind::Trojan => {
+            unreachable!("users are decoded by the protocol")
+        }
     };
     let users = components(fields, "users")
         .map_err(|error| invalid(format!("{path}.{error}")))?

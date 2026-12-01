@@ -20,7 +20,7 @@ use serde_json::{Map, Value};
 pub use service::{
     DomainResolverConfig, DomainStrategy, Hysteria2Inbound, Hysteria2Outbound, InboundConfig,
     InboundKind, InboundTlsConfig, OutboundConfig, OutboundKind, OutboundTlsConfig, ServiceConfig,
-    ServiceConfigError, Socks5Network,
+    ServiceConfigError, Socks5Network, TrojanInbound, TrojanOutbound,
 };
 pub(crate) use service::{
     NtpConfig, decode_outbounds, dns_exchange_options, domain_resolver, parse_domain_strategy,

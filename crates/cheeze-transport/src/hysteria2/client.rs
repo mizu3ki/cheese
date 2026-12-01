@@ -228,8 +228,9 @@ impl Client {
                 let endpoint = super::socket::endpoint(socket, None, self.obfs.clone(), hopping)?;
                 connect(endpoint, self.config.clone(), remote, &self.server_name).await
             }
-            udp::Outbound::Hysteria2(session) => {
-                let (socket, remote) = crate::quic::tunnel::socket(session, self.hopping.is_some());
+            path @ (udp::Outbound::Hysteria2(_) | udp::Outbound::Trojan(_)) => {
+                let tunnel = crate::quic::tunnel::DatagramTunnel::from_outbound(path);
+                let (socket, remote) = crate::quic::tunnel::socket(tunnel, self.hopping.is_some());
                 let hopping = self.hopping.clone().map(|ports| (remote, ports));
                 let endpoint = super::socket::endpoint(socket, None, self.obfs.clone(), hopping)?;
                 connect(endpoint, self.config.clone(), remote, &self.server_name).await

@@ -4,13 +4,14 @@ use std::{future::Future, io, net::SocketAddr};
 
 use tokio::net::UdpSocket;
 
-use crate::{hysteria2::UdpSession, socks5::UdpAssociation, tcp::Destination};
+use crate::{hysteria2::UdpSession, socks5::UdpAssociation, tcp::Destination, trojan};
 
 /// The UDP path chosen by the outbound configuration.
 pub enum Outbound {
     Direct(Vec<SocketAddr>),
     Socks5(UdpAssociation, Destination),
     Hysteria2(UdpSession),
+    Trojan(trojan::UdpSession),
 }
 
 pub trait Dialer: Send + Sync {
@@ -26,11 +27,15 @@ enum Path {
     Direct(UdpSocket),
     Socks5(UdpAssociation, Destination),
     Hysteria2(UdpSession),
+    Trojan(trojan::UdpSession),
 }
 
 impl Outbound {
     pub async fn connect(self) -> io::Result<Session> {
         match self {
+            Self::Trojan(session) => Ok(Session {
+                path: Path::Trojan(session),
+            }),
             Self::Hysteria2(session) => Ok(Session {
                 path: Path::Hysteria2(session),
             }),
@@ -59,6 +64,7 @@ impl Session {
     pub async fn send(&self, packet: &[u8]) -> io::Result<()> {
         match &self.path {
             Path::Hysteria2(session) => session.send(packet).await,
+            Path::Trojan(session) => session.send(packet).await,
             Path::Direct(socket) => socket.send(packet).await.map(|_| ()),
             Path::Socks5(relay, target) => relay.send_to(packet, target).await,
         }
@@ -68,6 +74,7 @@ impl Session {
     pub async fn recv(&self, packet: &mut [u8]) -> io::Result<usize> {
         match &self.path {
             Path::Hysteria2(session) => session.recv(packet).await,
+            Path::Trojan(session) => session.recv(packet).await,
             Path::Direct(socket) => socket.recv(packet).await,
             Path::Socks5(relay, target) => loop {
                 let (size, source) = relay.recv_from(packet).await?;

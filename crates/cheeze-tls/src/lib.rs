@@ -56,6 +56,38 @@ pub fn client_config_with_verification(
     insecure: bool,
     pins: CertificatePins,
 ) -> io::Result<ClientConfig> {
+    client_config_with_versions(certificate, clock, insecure, pins, Versions::default())
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub enum Versions {
+    Tls12,
+    Tls13,
+    #[default]
+    Both,
+}
+
+impl Versions {
+    fn protocols(self) -> &'static [&'static rustls::SupportedProtocolVersion] {
+        const TLS12: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS12];
+        const TLS13: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
+        const BOTH: &[&rustls::SupportedProtocolVersion] =
+            &[&rustls::version::TLS13, &rustls::version::TLS12];
+        match self {
+            Self::Tls12 => TLS12,
+            Self::Tls13 => TLS13,
+            Self::Both => BOTH,
+        }
+    }
+}
+
+pub fn client_config_with_versions(
+    certificate: Option<Pem<'_>>,
+    clock: Option<Arc<dyn TimeProvider>>,
+    insecure: bool,
+    pins: CertificatePins,
+    versions: Versions,
+) -> io::Result<ClientConfig> {
     if certificate.is_some() && !pins.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -68,7 +100,7 @@ pub fn client_config_with_verification(
         None => ClientConfig::builder_with_provider(provider.clone()),
     };
     let builder = builder
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(versions.protocols())
         .map_err(io::Error::other)?;
     if insecure || !pins.is_empty() {
         return Ok(builder
@@ -118,6 +150,15 @@ pub fn server_config_with_pem(
     key: Pem<'_>,
     clock: Option<Arc<dyn TimeProvider>>,
 ) -> io::Result<ServerConfig> {
+    server_config_with_versions(certificate, key, clock, Versions::default())
+}
+
+pub fn server_config_with_versions(
+    certificate: Pem<'_>,
+    key: Pem<'_>,
+    clock: Option<Arc<dyn TimeProvider>>,
+    versions: Versions,
+) -> io::Result<ServerConfig> {
     let certificates = certificates(certificate)?;
     let key = match key {
         Pem::File(path) => PrivateKeyDer::from_pem_file(path),
@@ -130,7 +171,7 @@ pub fn server_config_with_pem(
         None => ServerConfig::builder_with_provider(provider),
     };
     builder
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(versions.protocols())
         .map_err(io::Error::other)?
         .with_no_client_auth()
         .with_single_cert(certificates, key)

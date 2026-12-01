@@ -23,6 +23,8 @@ hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "
 percent-encoding = "2"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
 quinn-proto = { version = "0.11", default-features = false }
+sha2 = "0.10"
+
 
 subtle = "2"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "sync", "time"] }

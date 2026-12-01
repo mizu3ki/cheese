@@ -7,11 +7,12 @@ use cheeze_transport::{
     inbound::{DatagramSession, Handler},
     socks5,
     tcp::{ConnectError, ConnectRequest, Destination, Dialer, Session, TcpListener, TcpStream},
+    trojan,
 };
 use tokio::{sync::watch, task::JoinSet};
 
 use super::{State, udp_forward};
-use crate::config::{InboundConfig, InboundKind};
+use crate::config::{InboundConfig, InboundKind, TrojanInbound};
 
 pub(super) enum Inbound {
     Tcp(TcpInbound),
@@ -31,6 +32,7 @@ struct InboundSettings {
     tag: Arc<str>,
     users: Vec<Credentials>,
     tls: Option<Server>,
+    trojan: Option<TrojanInbound>,
 }
 
 impl InboundSettings {
@@ -48,6 +50,21 @@ impl InboundSettings {
             (InboundKind::Http, None) => http::serve_with_auth(client, &self.users, connect).await,
             (InboundKind::Http, Some(tls)) => {
                 http::serve_with_tls(client, &self.users, connect, tls).await
+            }
+            (InboundKind::Trojan, tls) => {
+                let options = self
+                    .trojan
+                    .as_ref()
+                    .ok_or_else(|| super::invalid("missing Trojan settings"))?;
+                trojan::serve(
+                    Session::from_tcp_stream(client)?,
+                    peer,
+                    tls.as_ref(),
+                    &options.users,
+                    &options.fallback,
+                    handler,
+                )
+                .await
             }
             (InboundKind::Hysteria2, _) => unreachable!("Hysteria 2 has a QUIC listener"),
         }
@@ -155,20 +172,33 @@ impl TcpInbound {
         options: InboundConfig,
         clock: Option<Arc<dyn TimeProvider>>,
     ) -> io::Result<Self> {
-        let tls = options
-            .tls
+        let tls = match options
+            .trojan
             .as_ref()
-            .map(|tls| {
-                http::server_tls_with_time(&tls.certificate_path, &tls.key_path, clock).map_err(
-                    |error| {
-                        io::Error::new(
-                            error.kind(),
-                            format!("inbound {:?} TLS: {error}", options.tag),
-                        )
-                    },
-                )
-            })
-            .transpose()?;
+            .and_then(|options| options.tls.as_ref())
+        {
+            Some(tls) => {
+                let mut config = cheeze_tls::server_config_with_versions(
+                    tls.certificate.as_pem(),
+                    tls.key.as_pem(),
+                    clock,
+                    tls.versions,
+                )?;
+                config.alpn_protocols.clone_from(&tls.alpn);
+                Some(Server::new(config))
+            }
+            None => options
+                .tls
+                .as_ref()
+                .map(|tls| http::server_tls_with_time(&tls.certificate_path, &tls.key_path, clock))
+                .transpose()
+                .map_err(|error| {
+                    io::Error::new(
+                        error.kind(),
+                        format!("inbound {:?} TLS: {error}", options.tag),
+                    )
+                })?,
+        };
         let listener = TcpListener::bind(options.listen).await.map_err(|error| {
             io::Error::new(
                 error.kind(),
@@ -186,6 +216,7 @@ impl TcpInbound {
                 kind: options.kind,
                 tag: options.tag.into(),
                 users: options.users,
+                trojan: options.trojan,
                 tls,
             }),
         })
