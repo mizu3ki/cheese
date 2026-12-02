@@ -12,7 +12,7 @@ mod udp_forward;
 
 use std::{future::Future, io, net::SocketAddr, sync::Arc};
 
-use cheeze_rules::{ActionKind, Network, RuleKind, RuleProgram};
+use cheeze_rules::{ActionKind, Network, RuleKind};
 use cheeze_transport::tcp::{
     ConnectError, ConnectRequest, Destination, Dialer, Session, SystemDialer,
 };
@@ -23,7 +23,7 @@ use tokio::{
     task::JoinSet,
 };
 
-use crate::config::{Config, NtpConfig};
+use crate::config::Config;
 use inbound::Inbound;
 pub use inbound::InboundHandler;
 use outbound::Outbounds;
@@ -76,9 +76,7 @@ impl Service {
         dialer: D,
     ) -> io::Result<Self> {
         let options = config.service_config().map_err(invalid)?;
-        let mut ntp = NtpConfig::decode(config.document())
-            .map_err(invalid)?
-            .map(ntp::Service::new);
+        let mut ntp = config.ntp().cloned().map(ntp::Service::new);
         let clock = ntp.as_ref().map(ntp::Service::time_provider);
         let dialer = Arc::new(dialer);
         let outbounds =
@@ -86,7 +84,7 @@ impl Service {
         if let Some(ntp) = &mut ntp {
             ntp.bind(&outbounds)?;
         }
-        let rules = RuleProgram::from_config(config, RuleKind::Route).map_err(invalid)?;
+        let rules = config.compile_rules(RuleKind::Route).map_err(invalid)?;
         let sniff_tcp = rules.has_action(ActionKind::Sniff);
         let mut inbounds = Vec::with_capacity(options.inbounds.len());
         for inbound in options.inbounds {

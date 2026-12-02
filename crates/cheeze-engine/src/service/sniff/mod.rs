@@ -9,7 +9,6 @@ mod tests;
 use std::{future::Future, time::Duration};
 
 use cheeze_rules::{Action, Network};
-use serde_json::Value;
 
 pub(super) use packet::DatagramSniffer;
 pub(super) use stream::StreamSniffer;
@@ -105,23 +104,19 @@ pub(super) struct Plan {
 impl Plan {
     pub fn from_action(action: &Action, network: &Network) -> Option<Self> {
         let parameters = action.parameters();
-        let mut protocols = match parameters.get("sniffer") {
-            None | Some(Value::Null) => Vec::new(),
-            Some(Value::String(name)) => vec![Protocol::parse(name)?],
-            Some(Value::Array(names)) => names
-                .iter()
-                .map(|name| Protocol::parse(name.as_str()?))
-                .collect::<Option<Vec<_>>>()?,
-            _ => return None,
-        };
+        let mut protocols = parameters
+            .sniffers()
+            .iter()
+            .map(|name| Protocol::parse(name))
+            .collect::<Option<Vec<_>>>()?;
         if protocols.is_empty() {
             protocols.extend_from_slice(Protocol::on(network));
         } else {
             protocols.retain(|protocol| Protocol::on(network).contains(protocol));
         }
-        let timeout = match parameters.get("timeout") {
-            None | Some(Value::Null) => DEFAULT_TIMEOUT,
-            Some(Value::String(value)) => {
+        let timeout = match parameters.timeout.as_deref() {
+            None => DEFAULT_TIMEOUT,
+            Some(value) => {
                 let parsed = crate::config::parse_duration(value)?;
                 if parsed.is_zero() {
                     DEFAULT_TIMEOUT
@@ -129,7 +124,6 @@ impl Plan {
                     parsed
                 }
             }
-            _ => return None,
         };
         Some(Self { protocols, timeout })
     }

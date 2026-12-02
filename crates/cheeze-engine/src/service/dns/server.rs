@@ -1,19 +1,14 @@
-use std::{
-    io,
-    net::{IpAddr, SocketAddr},
-    sync::Arc,
-};
+use std::{io, net::SocketAddr, sync::Arc};
 
 use cheeze_dns::{
     Datagram, Message, RData, Record, RecordType, Resolver, exchange_over_tcp, exchange_over_udp,
 };
 use cheeze_rules::{MatchContext, Network};
 use cheeze_transport::{tcp::Destination, udp};
-use serde_json::{Map, Value};
 use tokio::net::{UdpSocket, lookup_host};
 
 use super::{Outbounds, invalid, mapping::FakeIp};
-use crate::config::{DomainResolverConfig, domain_resolver, section_field};
+use crate::config::{DnsServer, DomainResolverConfig};
 
 #[derive(Clone)]
 pub(super) enum Server {
@@ -33,16 +28,24 @@ pub(super) struct Remote {
 }
 
 impl Server {
-    pub fn decode(fields: &Map<String, Value>, tag: &str) -> io::Result<Self> {
-        let kind = section_field(fields, "type")
-            .and_then(Value::as_str)
-            .ok_or_else(|| invalid(format!("DNS server {tag:?}: expected a type")))?;
-        match kind {
-            "local" => Ok(Self::Local),
-            "fakeip" => Ok(Self::FakeIp(Arc::new(FakeIp::decode(fields)?))),
-            "udp" | "tcp" => Ok(Self::Remote(Remote::decode(fields, tag, kind == "tcp")?)),
-            _ => Ok(Self::Unsupported(kind.to_owned())),
-        }
+    pub fn from_config(config: &DnsServer) -> io::Result<Self> {
+        Ok(match config {
+            DnsServer::Local => Self::Local,
+            DnsServer::FakeIp { v4, v6 } => Self::FakeIp(Arc::new(FakeIp::new(*v4, *v6)?)),
+            DnsServer::Remote {
+                tcp,
+                target,
+                detour,
+                bootstrap,
+            } => Self::Remote(Remote {
+                tcp: *tcp,
+                target: target.clone(),
+                detour: detour.clone(),
+                outbound: None,
+                bootstrap: bootstrap.clone(),
+            }),
+            DnsServer::Unsupported(kind) => Self::Unsupported(kind.clone()),
+        })
     }
 
     pub fn kind(&self) -> &str {
@@ -68,52 +71,6 @@ impl Server {
 }
 
 impl Remote {
-    fn decode(fields: &Map<String, Value>, tag: &str, tcp: bool) -> io::Result<Self> {
-        let path = format!("DNS server {tag:?}");
-        let host = section_field(fields, "server")
-            .and_then(Value::as_str)
-            .filter(|host| !host.is_empty() && !host.contains('\0'))
-            .ok_or_else(|| invalid(format!("{path}.server: expected a host")))?;
-        let port = match section_field(fields, "server_port") {
-            None | Some(Value::Null) => 53,
-            Some(value) => value
-                .as_u64()
-                .and_then(|value| u16::try_from(value).ok())
-                .ok_or_else(|| invalid(format!("{path}.server_port: expected a port")))?,
-        };
-        let port = if port == 0 { 53 } else { port };
-        let detour = match section_field(fields, "detour") {
-            None | Some(Value::Null) => None,
-            Some(value) => value
-                .as_str()
-                .map(|tag| (!tag.is_empty()).then(|| tag.to_owned()))
-                .ok_or_else(|| invalid(format!("{path}.detour: expected an outbound tag")))?,
-        };
-        let bootstrap = domain_resolver(fields, "domain_resolver", &path).map_err(invalid)?;
-        let target = match host
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .parse::<IpAddr>()
-        {
-            Ok(ip) => Destination::Ip(SocketAddr::new(ip, port)),
-            Err(_) if bootstrap.is_some() || detour.is_some() => {
-                Destination::Domain(host.to_owned(), port)
-            }
-            Err(_) => {
-                return Err(invalid(format!(
-                    "{path}: missing domain_resolver for DNS server host"
-                )));
-            }
-        };
-        Ok(Self {
-            tcp,
-            target,
-            detour,
-            outbound: None,
-            bootstrap,
-        })
-    }
-
     async fn exchange(&self, outbounds: &Outbounds, query: &Message) -> io::Result<Message> {
         let deadline = tokio::time::Instant::now() + cheeze_dns::QUERY_TIMEOUT;
         let destinations = self.destinations(outbounds).await?;

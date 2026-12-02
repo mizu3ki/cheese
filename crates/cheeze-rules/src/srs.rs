@@ -1,18 +1,17 @@
 use std::{
+    collections::BTreeMap,
     io::{Read, Take},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     ops::Range,
     sync::Arc,
 };
 
+use super::options::{Code, Interfaces, List, RuleInput};
 use flate2::read::ZlibDecoder;
 use ipnet::{Ipv4Subnets, Ipv6Subnets};
-use serde_json::{Map, Value, json};
-
-pub(super) const ADGUARD_FIELD: &str = "$srs_adguard";
 
 pub(super) struct Decoded {
-    pub rules: Vec<Value>,
+    pub rules: Vec<RuleInput>,
     pub adguard: Vec<Arc<AdGuard>>,
 }
 
@@ -91,18 +90,18 @@ impl<R: Read> Reader<R> {
         Ok(value)
     }
 
-    fn strings(&mut self) -> Result<Value, String> {
+    fn strings(&mut self) -> Result<List<String>, String> {
         self.list(|reader| {
             reader
                 .bytes()
                 .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
         })
-        .map(|values| json!(values))
+        .map(List::Many)
     }
 
-    fn integers(&mut self) -> Result<Value, String> {
+    fn integers(&mut self) -> Result<List<u16>, String> {
         self.list(|reader| reader.fixed().map(u16::from_be_bytes))
-            .map(|values| json!(values))
+            .map(List::Many)
     }
 
     fn prefixes(&mut self) -> Result<Vec<String>, String> {
@@ -123,7 +122,7 @@ impl<R: Read> Reader<R> {
         }
     }
 
-    fn ip_set(&mut self) -> Result<Value, String> {
+    fn ip_set(&mut self) -> Result<List<String>, String> {
         if self.byte()? != 1 {
             return Err("unsupported SRS IP set version".into());
         }
@@ -144,10 +143,10 @@ impl<R: Read> Reader<R> {
                 _ => return Err("invalid SRS IP address range".into()),
             }
         }
-        Ok(json!(prefixes))
+        Ok(List::Many(prefixes))
     }
 
-    fn rule(&mut self, depth: usize) -> Result<Value, String> {
+    fn rule(&mut self, depth: usize) -> Result<RuleInput, String> {
         if depth > 100 {
             return Err("SRS logical rule nested too deep".into());
         }
@@ -160,77 +159,80 @@ impl<R: Read> Reader<R> {
                     _ => return Err("unknown SRS logical rule mode".into()),
                 };
                 let rules = self.list(|reader| reader.rule(depth + 1))?;
-                Ok(json!({"type":"logical", "mode":mode, "rules":rules, "invert":self.boolean()?}))
+                Ok(RuleInput {
+                    shape: Some("logical".into()),
+                    mode: Some(mode.into()),
+                    rules: Some(rules),
+                    invert: Some(self.boolean()?),
+                    ..Default::default()
+                })
             }
             _ => Err("unknown SRS rule type".into()),
         }
     }
 
-    fn default_rule(&mut self) -> Result<Value, String> {
-        let mut rule = Map::new();
+    fn default_rule(&mut self) -> Result<RuleInput, String> {
+        let mut rule = RuleInput::default();
+        let fields = &mut rule.conditions;
         loop {
-            let item = self.byte()?;
-            if item == 255 {
-                rule.insert("invert".into(), Value::Bool(self.boolean()?));
-                return Ok(Value::Object(rule));
+            match self.byte()? {
+                0 => {
+                    fields.query_type =
+                        Some(List::Many(self.list(|reader| {
+                            reader.fixed().map(u16::from_be_bytes).map(Code::Number)
+                        })?))
+                }
+                1 => fields.network = Some(self.strings()?),
+                2 => {
+                    let (domains, suffixes) = self.domains()?;
+                    fields.domain = Some(List::Many(domains));
+                    fields.domain_suffix = Some(List::Many(suffixes));
+                }
+                3 => fields.domain_keyword = Some(self.strings()?),
+                4 => fields.domain_regex = Some(self.strings()?),
+                5 => fields.source_ip_cidr = Some(self.ip_set()?),
+                6 => fields.ip_cidr = Some(self.ip_set()?),
+                7 => fields.source_port = Some(self.integers()?),
+                8 => fields.source_port_range = Some(self.strings()?),
+                9 => fields.port = Some(self.integers()?),
+                10 => fields.port_range = Some(self.strings()?),
+                11 => fields.process_name = Some(self.strings()?),
+                12 => fields.process_path = Some(self.strings()?),
+                13 => fields.package_name = Some(self.strings()?),
+                14 => fields.wifi_ssid = Some(self.strings()?),
+                15 => fields.wifi_bssid = Some(self.strings()?),
+                16 => {
+                    let trie = self.trie()?;
+                    rule.adguard = Some(self.1.len());
+                    self.1.push(Arc::new(trie));
+                }
+                17 => fields.process_path_regex = Some(self.strings()?),
+                18 => {
+                    fields.network_type =
+                        Some(List::Many(self.list(|reader| {
+                            Ok(interface_type(reader.byte()?)?.to_owned())
+                        })?))
+                }
+                19 => fields.network_is_expensive = Some(true),
+                20 => fields.network_is_constrained = Some(true),
+                21 => fields.network_interface_address = Some(self.interfaces()?),
+                22 => fields.default_interface_address = Some(List::Many(self.prefixes()?)),
+                23 => fields.package_name_regex = Some(self.strings()?),
+                255 => {
+                    rule.invert = Some(self.boolean()?);
+                    return Ok(rule);
+                }
+                item => return Err(format!("unknown SRS rule item {item}")),
             }
-            if item == 2 {
-                let (domains, suffixes) = self.domains()?;
-                rule.insert("domain".into(), json!(domains));
-                rule.insert("domain_suffix".into(), json!(suffixes));
-                continue;
-            }
-            let (key, value) = self.field(item)?;
-            rule.insert(key.into(), value);
         }
     }
 
-    fn field(&mut self, item: u8) -> Result<(&'static str, Value), String> {
-        Ok(match item {
-            0 => ("query_type", self.integers()?),
-            1 => ("network", self.strings()?),
-            3 => ("domain_keyword", self.strings()?),
-            4 => ("domain_regex", self.strings()?),
-            5 => ("source_ip_cidr", self.ip_set()?),
-            6 => ("ip_cidr", self.ip_set()?),
-            7 => ("source_port", self.integers()?),
-            8 => ("source_port_range", self.strings()?),
-            9 => ("port", self.integers()?),
-            10 => ("port_range", self.strings()?),
-            11 => ("process_name", self.strings()?),
-            12 => ("process_path", self.strings()?),
-            13 => ("package_name", self.strings()?),
-            14 => ("wifi_ssid", self.strings()?),
-            15 => ("wifi_bssid", self.strings()?),
-            16 => {
-                let trie = self.trie()?;
-                let index = self.1.len();
-                self.1.push(Arc::new(trie));
-                (ADGUARD_FIELD, json!(index))
-            }
-            17 => ("process_path_regex", self.strings()?),
-            18 => (
-                "network_type",
-                json!(self.list(|reader| interface_type(reader.byte()?))?),
-            ),
-            19 => ("network_is_expensive", Value::Bool(true)),
-            20 => ("network_is_constrained", Value::Bool(true)),
-            21 => (
-                "network_interface_address",
-                Value::Object(self.interfaces()?),
-            ),
-            22 => ("default_interface_address", json!(self.prefixes()?)),
-            23 => ("package_name_regex", self.strings()?),
-            _ => return Err(format!("unknown SRS rule item {item}")),
-        })
-    }
-
-    fn interfaces(&mut self) -> Result<Map<String, Value>, String> {
+    fn interfaces(&mut self) -> Result<Interfaces, String> {
         let count = self.length()?;
-        let mut interfaces = Map::new();
+        let mut interfaces = BTreeMap::new();
         for _ in 0..count {
-            let name = interface_type(self.byte()?)?;
-            interfaces.insert(name.into(), json!(self.prefixes()?));
+            let name = interface_type(self.byte()?)?.to_owned();
+            interfaces.insert(name, Some(List::Many(self.prefixes()?)));
         }
         Ok(interfaces)
     }

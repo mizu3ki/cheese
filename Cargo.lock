@@ -244,9 +244,12 @@ dependencies = [
  "cheeze-transport",
  "http",
  "httparse",
+ "indexmap",
  "ipnet",
  "quic-parser",
+ "serde",
  "serde_json",
+ "serde_path_to_error",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -261,7 +264,9 @@ dependencies = [
  "hickory-proto",
  "ipnet",
  "regex",
+ "serde",
  "serde_json",
+ "serde_path_to_error",
  "tracing",
 ]
 
@@ -1005,6 +1010,8 @@ checksum = "cc4e190f5d26ca7051642629da2c52fc03bde85a03197c99408dcd291734c855"
 dependencies = [
  "equivalent",
  "hashbrown",
+ "serde",
+ "serde_core",
 ]
 
 [[package]]
@@ -1602,6 +1609,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
 dependencies = [
  "serde_core",
+ "serde_derive",
 ]
 
 [[package]]
@@ -1637,6 +1645,17 @@ dependencies = [
  "serde",
  "serde_core",
  "zmij",
+]
+
+[[package]]
+name = "serde_path_to_error"
+version = "0.1.20"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "10a9ff822e371bb5403e391ecd83e182e0e77ba7f6fe0160b795797109d1b457"
+dependencies = [
+ "itoa",
+ "serde",
+ "serde_core",
 ]
 
 [[package]]

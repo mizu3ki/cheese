@@ -8,9 +8,9 @@ use std::{
 
 pub use cheeze_dns::Strategy as DomainStrategy;
 use cheeze_transport::{auth::Credentials, tcp::Destination};
-use serde_json::{Map, Value};
+use serde::Deserialize;
 
-use super::section_field;
+use super::input::{OneOrMany, Unsupported, present, reject_extra};
 
 mod hysteria2;
 mod ntp;
@@ -18,10 +18,11 @@ mod proxy_tls;
 mod trojan;
 pub use hysteria2::{Hysteria2Inbound, Hysteria2Outbound};
 pub(crate) use ntp::NtpConfig;
+pub(super) use ntp::NtpInput;
 pub use trojan::{TrojanInbound, TrojanOutbound};
 
 /// The inbound and outbound settings understood by the proxy service.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ServiceConfig {
     /// Listeners to bind, in configuration order.
     pub inbounds: Vec<InboundConfig>,
@@ -30,7 +31,7 @@ pub struct ServiceConfig {
 }
 
 /// Address, protocol settings, and routing identity for one inbound listener.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct InboundConfig {
     /// Local socket address to bind. Port zero requests a system-assigned port.
     pub listen: SocketAddr,
@@ -41,7 +42,7 @@ pub struct InboundConfig {
 }
 
 /// Supported protocols for accepting proxy traffic.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum InboundKind {
     /// SOCKS5 proxy with the supplied users. An empty list permits anonymous clients.
     Socks(Vec<Credentials>),
@@ -70,7 +71,7 @@ impl InboundKind {
 }
 
 /// Settings for one outbound that the engine can select by tag.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct OutboundConfig {
     /// Tag referenced by routing rules, the default route, or another outbound.
     pub tag: String,
@@ -93,18 +94,8 @@ pub struct DomainResolverConfig {
     pub exchange: cheeze_dns::ExchangeOptions,
 }
 
-pub(crate) fn parse_domain_strategy(value: &str) -> Option<DomainStrategy> {
-    match value {
-        "prefer_ipv4" => Some(DomainStrategy::PreferIpv4),
-        "prefer_ipv6" => Some(DomainStrategy::PreferIpv6),
-        "ipv4_only" => Some(DomainStrategy::Ipv4Only),
-        "ipv6_only" => Some(DomainStrategy::Ipv6Only),
-        _ => None,
-    }
-}
-
 /// PEM files used to terminate TLS on an HTTP proxy listener.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct InboundTlsConfig {
     /// Path to the PEM-encoded certificate chain.
     pub certificate_path: PathBuf,
@@ -113,7 +104,7 @@ pub struct InboundTlsConfig {
 }
 
 /// Settings for TLS on an outbound HTTP proxy connection.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct OutboundTlsConfig {
     /// TLS peer name. The proxy host is used when this is absent.
     pub server_name: Option<String>,
@@ -122,7 +113,7 @@ pub struct OutboundTlsConfig {
 }
 
 /// Supported ways to reach a routed destination.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum OutboundKind {
     /// Open a system-backed path to the destination without a proxy hop.
     Direct,
@@ -172,7 +163,7 @@ pub enum Socks5Network {
 }
 
 /// Error decoding proxy settings or validating their configuration fields.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ServiceConfigError(String);
 
 impl fmt::Display for ServiceConfigError {
@@ -183,491 +174,375 @@ impl fmt::Display for ServiceConfigError {
 
 impl Error for ServiceConfigError {}
 
-type DecodeResult<T> = Result<T, ServiceConfigError>;
+pub(super) type DecodeResult<T> = Result<T, ServiceConfigError>;
 
-impl ServiceConfig {
-    pub(super) fn decode(document: &Map<String, Value>) -> DecodeResult<Self> {
-        if !components(document, "endpoints")?.is_empty() {
-            return Err(invalid("endpoints are not supported by the proxy service"));
-        }
-        let entries = components(document, "inbounds")?;
-        if entries.is_empty() {
-            return Err(invalid("expected at least one inbound"));
-        }
-        let inbounds = entries
-            .iter()
-            .enumerate()
-            .map(|(index, value)| InboundConfig::decode(value, index))
-            .collect::<DecodeResult<Vec<_>>>()?;
-        let mut tags = HashSet::new();
-        for (index, inbound) in inbounds.iter().enumerate() {
-            if !tags.insert(inbound.tag.as_str()) {
-                return Err(invalid(format!(
-                    "inbounds[{index}].tag: duplicate inbound tag {:?}",
-                    inbound.tag
-                )));
-            }
-        }
-        Ok(Self {
-            inbounds,
-            outbounds: decode_outbounds(document)?,
-        })
-    }
+#[derive(Deserialize)]
+pub(super) struct InboundInput {
+    tag: Option<String>,
+    listen: Option<IpAddr>,
+    listen_port: u16,
+    #[serde(flatten)]
+    protocol: InboundProtocol,
 }
 
-pub(crate) fn decode_outbounds(document: &Map<String, Value>) -> DecodeResult<Vec<OutboundConfig>> {
-    components(document, "outbounds")?
-        .iter()
-        .enumerate()
-        .map(|(index, value)| OutboundConfig::decode(value, index))
-        .collect()
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
+enum InboundProtocol {
+    Socks {
+        users: Option<Vec<AuthInput>>,
+    },
+    Http {
+        users: Option<Vec<AuthInput>>,
+        tls: Option<HttpServerTls>,
+    },
+    Hysteria2(Box<hysteria2::InboundInput>),
+    Trojan(Box<trojan::InboundInput>),
 }
 
-pub(crate) fn route_final(document: &Map<String, Value>) -> DecodeResult<Option<&str>> {
-    let Some(route) = section_field(document, "route").filter(|value| !value.is_null()) else {
-        return Ok(None);
-    };
-    string(object(route, "route")?, "final")
-        .map(|tag| tag.filter(|tag| !tag.is_empty()))
-        .map_err(|error| invalid(format!("route.{error}")))
-}
-
-impl InboundConfig {
-    fn decode(value: &Value, index: usize) -> DecodeResult<Self> {
+impl InboundInput {
+    pub(super) fn build(self, index: usize) -> DecodeResult<InboundConfig> {
         let path = format!("inbounds[{index}]");
-        let inbound = object(value, &path)?;
-        let string = |key| string(inbound, key).map_err(|error| invalid(format!("{path}.{error}")));
-        let protocol = string("type")?;
-        let supported: &[&str] = match protocol {
-            Some("socks") => &["type", "tag", "listen", "listen_port", "users"],
-            Some("http") => &["type", "tag", "listen", "listen_port", "users", "tls"],
-            Some("hysteria2") => hysteria2::INBOUND_FIELDS,
-            Some("trojan") => trojan::INBOUND_FIELDS,
-            _ => {
-                return Err(invalid(format!(
-                    "{path}.type: expected socks, http, trojan or hysteria2"
-                )));
+        let kind = match self.protocol {
+            InboundProtocol::Socks { users } => {
+                InboundKind::Socks(auth_users(users, &path, Credentials::validate_socks5)?)
             }
-        };
-        validate_fields(inbound, &path, supported)?;
-        let kind = match protocol {
-            Some("socks") => {
-                InboundKind::Socks(users(inbound, &path, Credentials::validate_socks5)?)
-            }
-            Some("http") => InboundKind::Http {
-                users: users(inbound, &path, Credentials::validate_http_basic)?,
-                tls: inbound_tls(inbound, &path)?,
+            InboundProtocol::Http { users, tls } => InboundKind::Http {
+                users: auth_users(users, &path, Credentials::validate_http_basic)?,
+                tls: tls.map(|tls| tls.build(&path)).transpose()?.flatten(),
             },
-            Some("trojan") => InboundKind::Trojan(trojan::inbound(inbound, &path)?),
-            Some("hysteria2") => {
-                InboundKind::Hysteria2(Box::new(hysteria2::inbound(inbound, &path)?))
+            InboundProtocol::Hysteria2(options) => {
+                InboundKind::Hysteria2(Box::new(options.build(&path)?))
             }
-            _ => unreachable!(),
+            InboundProtocol::Trojan(options) => InboundKind::Trojan(options.build(&path)?),
         };
-        let ip = string("listen")?
-            .map(str::parse::<IpAddr>)
-            .transpose()
-            .map_err(|_| invalid(format!("{path}.listen: expected an IP address")))?
-            .unwrap_or(Ipv4Addr::LOCALHOST.into());
-        let port = port(inbound, "listen_port")
-            .ok_or_else(|| invalid(format!("{path}.listen_port: expected a port")))?;
-        let tag = string("tag")?
-            .filter(|tag| !tag.is_empty())
-            .map_or_else(|| index.to_string(), str::to_owned);
-        Ok(Self {
-            listen: SocketAddr::new(ip, port),
+        Ok(InboundConfig {
             kind,
-            tag,
+            tag: present(self.tag).unwrap_or_else(|| index.to_string()),
+            listen: SocketAddr::new(
+                self.listen.unwrap_or(Ipv4Addr::LOCALHOST.into()),
+                self.listen_port,
+            ),
         })
     }
 }
 
-impl OutboundConfig {
-    fn decode(outbound: &Value, index: usize) -> DecodeResult<Self> {
+#[derive(Deserialize)]
+pub(super) struct OutboundInput {
+    tag: Option<String>,
+    detour: Option<String>,
+    domain_resolver: Option<ResolverInput>,
+    #[serde(flatten)]
+    protocol: OutboundProtocol,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
+enum OutboundProtocol {
+    Direct {
+        #[serde(flatten)]
+        extra: Unsupported,
+    },
+    Socks {
+        #[serde(flatten)]
+        server: ServerInput,
+        username: Option<String>,
+        password: Option<String>,
+        version: Option<String>,
+        network: Option<OneOrMany<NetworkInput>>,
+        #[serde(flatten)]
+        extra: Unsupported,
+    },
+    Http {
+        #[serde(flatten)]
+        server: ServerInput,
+        username: Option<String>,
+        password: Option<String>,
+        tls: Option<HttpClientTls>,
+        #[serde(flatten)]
+        extra: Unsupported,
+    },
+    Trojan(Box<trojan::OutboundInput>),
+    Hysteria2(Box<hysteria2::OutboundInput>),
+}
+
+impl OutboundInput {
+    pub(super) fn build(self, index: usize) -> DecodeResult<OutboundConfig> {
         let path = format!("outbounds[{index}]");
-        let fields = object(outbound, &path)?;
-        let kind = outbound_kind(fields, &path)?;
-        let tag = string(fields, "tag")?
-            .filter(|tag| !tag.is_empty())
-            .map_or_else(|| index.to_string(), str::to_owned);
-        let detour = string(fields, "detour")
-            .map_err(|error| invalid(format!("{path}.{error}")))?
-            .filter(|tag| !tag.is_empty())
-            .map(str::to_owned);
-        let domain_resolver = decode_domain_resolver(fields, &path)?;
-        Ok(Self {
-            tag,
+        let kind = match self.protocol {
+            OutboundProtocol::Direct { extra } => {
+                reject_extra(extra, &path)?;
+                OutboundKind::Direct
+            }
+            OutboundProtocol::Socks {
+                server,
+                username,
+                password,
+                version,
+                network,
+                extra,
+            } => {
+                reject_extra(extra, &path)?;
+                if !matches!(version.as_deref(), None | Some("" | "5")) {
+                    return Err(invalid(format!("{path}.version: expected SOCKS version 5")));
+                }
+                OutboundKind::Socks5 {
+                    server: server.destination(&path, None)?,
+                    credentials: AuthInput { username, password }
+                        .build(&path, Credentials::validate_socks5)?,
+                    network: network_value(network),
+                }
+            }
+            OutboundProtocol::Http {
+                server,
+                username,
+                password,
+                tls,
+                extra,
+            } => {
+                reject_extra(extra, &path)?;
+                OutboundKind::Http {
+                    server: server.destination(&path, None)?,
+                    credentials: AuthInput { username, password }
+                        .build(&path, Credentials::validate_http_basic)?,
+                    tls: tls.and_then(HttpClientTls::build),
+                }
+            }
+            OutboundProtocol::Trojan(options) => options.build(&path)?,
+            OutboundProtocol::Hysteria2(options) => options.build(&path)?,
+        };
+        Ok(OutboundConfig {
             kind,
-            detour,
-            domain_resolver,
+            tag: present(self.tag).unwrap_or_else(|| index.to_string()),
+            detour: present(self.detour),
+            domain_resolver: resolver(self.domain_resolver, &format!("{path}.domain_resolver"))?,
         })
     }
 }
 
-fn decode_domain_resolver(
-    fields: &Map<String, Value>,
-    path: &str,
-) -> DecodeResult<Option<DomainResolverConfig>> {
-    domain_resolver(fields, "domain_resolver", path)
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(super) enum ResolverInput {
+    Tag(String),
+    Options(ResolverOptions),
 }
 
-pub(crate) fn domain_resolver(
-    fields: &Map<String, Value>,
-    key: &str,
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ResolverOptions {
+    server: String,
+    strategy: Option<StrategyInput>,
+    disable_cache: Option<bool>,
+    #[serde(rename = "disable_optimistic_cache")]
+    _disable_optimistic_cache: Option<bool>,
+    rewrite_ttl: Option<u32>,
+}
+
+#[derive(Deserialize, Default, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum StrategyInput {
+    #[default]
+    #[serde(rename = "")]
+    Default,
+    PreferIpv4,
+    PreferIpv6,
+    Ipv4Only,
+    Ipv6Only,
+}
+
+impl StrategyInput {
+    pub(super) fn strategy(self) -> Option<DomainStrategy> {
+        match self {
+            Self::Default => None,
+            Self::PreferIpv4 => Some(DomainStrategy::PreferIpv4),
+            Self::PreferIpv6 => Some(DomainStrategy::PreferIpv6),
+            Self::Ipv4Only => Some(DomainStrategy::Ipv4Only),
+            Self::Ipv6Only => Some(DomainStrategy::Ipv6Only),
+        }
+    }
+}
+
+pub(super) fn resolver(
+    input: Option<ResolverInput>,
     path: &str,
 ) -> DecodeResult<Option<DomainResolverConfig>> {
-    let Some(value) = section_field(fields, key).filter(|value| !value.is_null()) else {
-        return Ok(None);
-    };
-    let path = format!("{path}.{key}");
-    let (server, strategy, exchange) = match value {
-        Value::String(server) if server.is_empty() => return Ok(None),
-        Value::String(server) => (
-            Some(server.as_str()),
-            None,
-            cheeze_dns::ExchangeOptions::default(),
+    let (server, strategy, exchange) = match input {
+        None => return Ok(None),
+        Some(ResolverInput::Tag(tag)) if tag.is_empty() => return Ok(None),
+        Some(ResolverInput::Tag(tag)) => (tag, None, cheeze_dns::ExchangeOptions::default()),
+        Some(ResolverInput::Options(options)) => (
+            options.server,
+            options.strategy.and_then(StrategyInput::strategy),
+            cheeze_dns::ExchangeOptions {
+                disable_cache: options.disable_cache.unwrap_or_default(),
+                rewrite_ttl: options.rewrite_ttl,
+            },
         ),
-        _ => {
-            let fields = object(value, &path)?;
-            validate_fields(
-                fields,
-                &path,
-                &[
-                    "server",
-                    "strategy",
-                    "disable_cache",
-                    "disable_optimistic_cache",
-                    "rewrite_ttl",
-                ],
-            )?;
-            let server =
-                string(fields, "server").map_err(|error| invalid(format!("{path}.{error}")))?;
-            let strategy =
-                string(fields, "strategy").map_err(|error| invalid(format!("{path}.{error}")))?;
-            let strategy = strategy
-                .filter(|value| !value.is_empty())
-                .map(|value| {
-                    parse_domain_strategy(value)
-                        .ok_or_else(|| invalid(format!("{path}.strategy: invalid DNS strategy")))
-                })
-                .transpose()?;
-            (server, strategy, dns_exchange_options(fields, &path)?)
-        }
     };
-    let server = server
-        .filter(|server| !server.is_empty())
-        .ok_or_else(|| invalid(format!("{path}.server: expected a DNS server tag")))?;
+    if server.is_empty() {
+        return Err(invalid(format!("{path}.server: expected a DNS server tag")));
+    }
     Ok(Some(DomainResolverConfig {
-        server: server.to_owned(),
+        server,
         strategy,
         exchange,
     }))
 }
 
-pub(crate) fn dns_exchange_options(
-    fields: &Map<String, Value>,
-    path: &str,
-) -> DecodeResult<cheeze_dns::ExchangeOptions> {
-    let disable_cache = match section_field(fields, "disable_cache") {
-        None | Some(Value::Null) => false,
-        Some(value) => value
-            .as_bool()
-            .ok_or_else(|| invalid(format!("{path}.disable_cache: expected a boolean")))?,
-    };
-    let rewrite_ttl = match section_field(fields, "rewrite_ttl") {
-        None | Some(Value::Null) => None,
-        Some(value) => Some(
-            value
-                .as_u64()
-                .and_then(|ttl| u32::try_from(ttl).ok())
-                .ok_or_else(|| {
-                    invalid(format!(
-                        "{path}.rewrite_ttl: expected a nonnegative integer"
-                    ))
-                })?,
-        ),
-    };
-    Ok(cheeze_dns::ExchangeOptions {
-        disable_cache,
-        rewrite_ttl,
-    })
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum NetworkInput {
+    #[serde(rename = "")]
+    Default,
+    Tcp,
+    Udp,
 }
 
-fn outbound_kind(fields: &Map<String, Value>, path: &str) -> DecodeResult<OutboundKind> {
-    match string(fields, "type")? {
-        Some("direct") => {
-            validate_fields(fields, path, &["type", "tag", "detour", "domain_resolver"])?;
-            Ok(OutboundKind::Direct)
-        }
-        Some("socks") => {
-            validate_fields(
-                fields,
-                path,
-                &[
-                    "type",
-                    "tag",
-                    "server",
-                    "server_port",
-                    "version",
-                    "network",
-                    "detour",
-                    "domain_resolver",
-                    "username",
-                    "password",
-                ],
-            )?;
-            if !matches!(string(fields, "version")?, None | Some("" | "5")) {
-                return Err(invalid(format!("{path}.version: expected SOCKS version 5")));
-            }
-            Ok(OutboundKind::Socks5 {
-                server: server(fields, path)?,
-                credentials: credentials(fields, path, Credentials::validate_socks5)?,
-                network: socks_network(section_field(fields, "network"), path)?,
-            })
-        }
-        Some("http") => {
-            validate_fields(
-                fields,
-                path,
-                &[
-                    "type",
-                    "tag",
-                    "server",
-                    "server_port",
-                    "detour",
-                    "domain_resolver",
-                    "username",
-                    "password",
-                    "tls",
-                ],
-            )?;
-            Ok(OutboundKind::Http {
-                tls: outbound_tls(fields, path)?,
-                server: server(fields, path)?,
-                credentials: credentials(fields, path, Credentials::validate_http_basic)?,
-            })
-        }
-        Some("hysteria2") => hysteria2::outbound(fields, path),
-        Some("trojan") => trojan::outbound(fields, path),
-        _ => Err(invalid(format!(
-            "{path}.type: expected direct, socks, http, trojan or hysteria2"
-        ))),
-    }
-}
-
-fn socks_network(value: Option<&Value>, path: &str) -> DecodeResult<Socks5Network> {
-    let invalid_network = || {
-        invalid(format!(
-            "{path}.network: expected tcp, udp, or an array of both"
-        ))
-    };
-    let entries = match value {
-        None | Some(Value::Null) => &[],
-        Some(Value::String(name)) if name.is_empty() => &[],
-        Some(value @ Value::String(_)) => std::slice::from_ref(value),
-        Some(Value::Array(entries)) => entries,
-        _ => return Err(invalid_network()),
-    };
-    let mut tcp = false;
-    let mut udp = false;
-    for entry in entries {
-        match entry.as_str() {
-            Some("tcp") => tcp = true,
-            Some("udp") => udp = true,
-            _ => return Err(invalid_network()),
-        }
-    }
-    Ok(match (tcp, udp) {
+fn network_value(network: Option<OneOrMany<NetworkInput>>) -> Socks5Network {
+    let list = OneOrMany::into_vec(network);
+    let tcp = list.iter().any(|value| matches!(value, NetworkInput::Tcp));
+    let udp = list.iter().any(|value| matches!(value, NetworkInput::Udp));
+    match (tcp, udp) {
         (true, false) => Socks5Network::Tcp,
         (false, true) => Socks5Network::Udp,
         _ => Socks5Network::Both,
-    })
-}
-
-fn inbound_tls(fields: &Map<String, Value>, path: &str) -> DecodeResult<Option<InboundTlsConfig>> {
-    let path = format!("{path}.tls");
-    let Some(tls) = enabled_tls(fields, &path, &["enabled", "certificate_path", "key_path"])?
-    else {
-        return Ok(None);
-    };
-    let required = |name| {
-        tls_string(tls, &path, name)?
-            .map(PathBuf::from)
-            .ok_or_else(|| invalid(format!("{path}.{name}: expected a PEM file path")))
-    };
-    Ok(Some(InboundTlsConfig {
-        certificate_path: required("certificate_path")?,
-        key_path: required("key_path")?,
-    }))
-}
-
-fn outbound_tls(
-    fields: &Map<String, Value>,
-    path: &str,
-) -> DecodeResult<Option<OutboundTlsConfig>> {
-    let path = format!("{path}.tls");
-    let Some(tls) = enabled_tls(
-        fields,
-        &path,
-        &["enabled", "server_name", "certificate_path"],
-    )?
-    else {
-        return Ok(None);
-    };
-    Ok(Some(OutboundTlsConfig {
-        server_name: tls_string(tls, &path, "server_name")?.map(str::to_owned),
-        certificate_path: tls_string(tls, &path, "certificate_path")?.map(PathBuf::from),
-    }))
-}
-
-fn enabled_tls<'a>(
-    fields: &'a Map<String, Value>,
-    path: &str,
-    supported: &[&str],
-) -> DecodeResult<Option<&'a Map<String, Value>>> {
-    let Some(value) = section_field(fields, "tls").filter(|value| !value.is_null()) else {
-        return Ok(None);
-    };
-    let tls = object(value, path)?;
-    validate_fields(tls, path, supported)?;
-    match section_field(tls, "enabled") {
-        None | Some(Value::Null | Value::Bool(false)) => Ok(None),
-        Some(Value::Bool(true)) => Ok(Some(tls)),
-        _ => Err(invalid(format!("{path}.enabled: expected a boolean"))),
     }
 }
 
-fn tls_string<'a>(
-    fields: &'a Map<String, Value>,
-    path: &str,
-    name: &str,
-) -> DecodeResult<Option<&'a str>> {
-    string(fields, name)
-        .map_err(|error| invalid(format!("{path}.{error}")))
-        .map(|value| value.filter(|value| !value.is_empty()))
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HttpServerTls {
+    enabled: Option<bool>,
+    certificate_path: Option<String>,
+    key_path: Option<String>,
 }
 
-fn users(
-    fields: &Map<String, Value>,
+impl HttpServerTls {
+    fn build(self, path: &str) -> DecodeResult<Option<InboundTlsConfig>> {
+        if !self.enabled.unwrap_or_default() {
+            return Ok(None);
+        }
+        let pem_path = |value, name| {
+            present(value)
+                .map(PathBuf::from)
+                .ok_or_else(|| invalid(format!("{path}.tls.{name}: expected a PEM file path")))
+        };
+        Ok(Some(InboundTlsConfig {
+            certificate_path: pem_path(self.certificate_path, "certificate_path")?,
+            key_path: pem_path(self.key_path, "key_path")?,
+        }))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HttpClientTls {
+    enabled: Option<bool>,
+    server_name: Option<String>,
+    certificate_path: Option<String>,
+}
+
+impl HttpClientTls {
+    fn build(self) -> Option<OutboundTlsConfig> {
+        self.enabled.unwrap_or_default().then(|| OutboundTlsConfig {
+            server_name: present(self.server_name),
+            certificate_path: present(self.certificate_path).map(PathBuf::from),
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PasswordUser {
+    name: Option<String>,
+    password: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuthInput {
+    username: Option<String>,
+    password: Option<String>,
+}
+
+fn auth_users(
+    users: Option<Vec<AuthInput>>,
     path: &str,
     validate: fn(&Credentials) -> std::io::Result<()>,
 ) -> DecodeResult<Vec<Credentials>> {
-    let users = components(fields, "users")
-        .map_err(|error| invalid(format!("{path}.{error}")))?
-        .iter()
+    let mut names = HashSet::new();
+    users
+        .unwrap_or_default()
+        .into_iter()
         .enumerate()
         .map(|(index, user)| {
             let path = format!("{path}.users[{index}]");
-            let user = object(user, &path)?;
-            validate_fields(user, &path, &["username", "password"])?;
-            credentials(user, &path, validate)?
-                .ok_or_else(|| invalid(format!("{path}.username: expected a username")))
+            let user = user
+                .build(&path, validate)?
+                .ok_or_else(|| invalid(format!("{path}.username: expected a username")))?;
+            if !names.insert(user.username.clone()) {
+                return Err(invalid(format!("{path}.username: duplicate username")));
+            }
+            Ok(user)
         })
-        .collect::<DecodeResult<Vec<_>>>()?;
-    let mut names = HashSet::new();
-    for (index, user) in users.iter().enumerate() {
-        if !names.insert(&user.username) {
-            return Err(invalid(format!(
-                "{path}.users[{index}].username: duplicate username"
-            )));
+        .collect()
+}
+
+impl AuthInput {
+    fn build(
+        self,
+        path: &str,
+        validate: fn(&Credentials) -> std::io::Result<()>,
+    ) -> DecodeResult<Option<Credentials>> {
+        let username = self.username.unwrap_or_default();
+        let password = self.password.unwrap_or_default();
+        if username.is_empty() {
+            return if password.is_empty() {
+                Ok(None)
+            } else {
+                Err(invalid(format!("{path}.username: expected a username")))
+            };
         }
-    }
-    Ok(users)
-}
-
-fn credentials(
-    fields: &Map<String, Value>,
-    path: &str,
-    validate: fn(&Credentials) -> std::io::Result<()>,
-) -> DecodeResult<Option<Credentials>> {
-    let string = |key| string(fields, key).map_err(|error| invalid(format!("{path}.{error}")));
-    let username = string("username")?.unwrap_or_default();
-    let password = string("password")?.unwrap_or_default();
-    if username.is_empty() && password.is_empty() {
-        return Ok(None);
-    }
-    if username.is_empty() {
-        return Err(invalid(format!("{path}.username: expected a username")));
-    }
-    let credentials = Credentials {
-        username: username.to_owned(),
-        password: password.to_owned(),
-    };
-    validate(&credentials).map_err(|error| invalid(format!("{path}: {error}")))?;
-    Ok(Some(credentials))
-}
-
-fn server(fields: &Map<String, Value>, path: &str) -> DecodeResult<Destination> {
-    server_with_port(fields, path, port(fields, "server_port"))
-}
-
-fn server_with_port(
-    fields: &Map<String, Value>,
-    path: &str,
-    port: Option<u16>,
-) -> DecodeResult<Destination> {
-    let host = string(fields, "server")?
-        .filter(|host| !host.is_empty() && !host.contains('\0'))
-        .ok_or_else(|| invalid(format!("{path}.server: expected a host")))?;
-    let port = port
-        .filter(|port| *port != 0)
-        .ok_or_else(|| invalid(format!("{path}.server_port: expected a nonzero port")))?;
-    let ip = host
-        .strip_prefix('[')
-        .and_then(|host| host.strip_suffix(']'))
-        .unwrap_or(host);
-    Ok(match ip.parse::<IpAddr>() {
-        Ok(ip) => Destination::Ip(SocketAddr::new(ip, port)),
-        Err(_) => Destination::Domain(host.to_owned(), port),
-    })
-}
-
-fn port(fields: &Map<String, Value>, key: &str) -> Option<u16> {
-    section_field(fields, key)
-        .and_then(Value::as_u64)
-        .and_then(|number| u16::try_from(number).ok())
-}
-
-fn components<'a>(fields: &'a Map<String, Value>, key: &str) -> DecodeResult<&'a [Value]> {
-    match section_field(fields, key) {
-        None | Some(Value::Null) => Ok(&[]),
-        Some(Value::Array(items)) => Ok(items),
-        _ => Err(invalid(format!("{key}: expected an array"))),
+        let credentials = Credentials { username, password };
+        validate(&credentials).map_err(|error| invalid(format!("{path}: {error}")))?;
+        Ok(Some(credentials))
     }
 }
 
-fn object<'a>(value: &'a Value, path: &str) -> DecodeResult<&'a Map<String, Value>> {
-    value
-        .as_object()
-        .ok_or_else(|| invalid(format!("{path}: expected an object")))
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ServerInput {
+    pub(super) server: Option<String>,
+    pub(super) server_port: Option<u16>,
 }
 
-fn validate_fields(
-    fields: &Map<String, Value>,
-    path: &str,
-    supported: &[&str],
-) -> DecodeResult<()> {
-    if let Some(field) = fields
-        .keys()
-        .find(|key| !supported.iter().any(|name| key.eq_ignore_ascii_case(name)))
-    {
-        return Err(invalid(format!("{path}.{field}: unsupported option")));
+impl ServerInput {
+    pub(super) fn destination(
+        self,
+        path: &str,
+        fallback_port: Option<u16>,
+    ) -> DecodeResult<Destination> {
+        let host = present(self.server)
+            .filter(|host| !host.contains('\0'))
+            .ok_or_else(|| invalid(format!("{path}.server: expected a host")))?;
+        let port = self
+            .server_port
+            .filter(|port| *port != 0)
+            .or(fallback_port)
+            .ok_or_else(|| invalid(format!("{path}.server_port: expected a nonzero port")))?;
+        let ip = host
+            .strip_prefix('[')
+            .and_then(|host| host.strip_suffix(']'))
+            .unwrap_or(&host);
+        Ok(match ip.parse::<IpAddr>() {
+            Ok(ip) => Destination::Ip(SocketAddr::new(ip, port)),
+            Err(_) => Destination::Domain(host, port),
+        })
     }
-    Ok(())
 }
 
-fn string<'a>(fields: &'a Map<String, Value>, key: &str) -> DecodeResult<Option<&'a str>> {
-    match section_field(fields, key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(value)) => Ok(Some(value)),
-        _ => Err(invalid(format!("{key}: expected a string"))),
-    }
-}
-
-fn invalid(message: impl Into<String>) -> ServiceConfigError {
+pub(super) fn invalid(message: impl Into<String>) -> ServiceConfigError {
     ServiceConfigError(message.into())
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -708,16 +583,13 @@ mod tests {
 
     #[test]
     fn rejects_duplicate_tags_including_implicit_tags() {
-        let config = Config::parse(
+        let error = Config::parse(
             r#"{"inbounds":[
             {"type":"socks","listen_port":9000},
             {"type":"http","tag":"0","listen_port":8080}
         ]}"#,
         )
-        .unwrap();
-        let Err(error) = config.service_config() else {
-            panic!("expected a duplicate tag error");
-        };
+        .unwrap_err();
         assert_eq!(
             error.to_string(),
             "inbounds[1].tag: duplicate inbound tag \"0\""
@@ -790,7 +662,7 @@ mod tests {
                               "username":"{username}","password":"{password}"}}]
             }}"#
             );
-            let actual = Config::parse(source).unwrap().service_config().unwrap_err();
+            let actual = Config::parse(source).unwrap_err();
             assert!(actual.to_string().contains(error), "{actual}");
         }
     }
@@ -846,30 +718,20 @@ mod tests {
             InboundKind::Http { tls: None, .. }
         ));
         let missing = Config::parse(
-            r#"{
-            "inbounds":[{"type":"http","listen_port":8080,"tls":{"enabled":true}}]
-        }"#,
+            r#"{"inbounds":[{"type":"http","listen_port":8080,"tls":{"enabled":true}}]}"#,
         )
-        .unwrap();
+        .unwrap_err();
         assert!(
-            missing
-                .service_config()
-                .unwrap_err()
-                .to_string()
-                .contains("tls.certificate_path")
+            missing.to_string().contains("tls.certificate_path"),
+            "{missing}"
         );
         let socks = Config::parse(
-            r#"{
-            "inbounds":[{"type":"socks","listen_port":1080,"tls":{"enabled":true}}]
-        }"#,
+            r#"{"inbounds":[{"type":"socks","listen_port":1080,"tls":{"enabled":true}}]}"#,
         )
-        .unwrap();
-        assert!(
-            socks
-                .service_config()
-                .unwrap_err()
-                .to_string()
-                .contains("tls: unsupported option")
-        );
+        .unwrap_err();
+        assert!(socks.to_string().contains("tls"), "{socks}");
+        let direct =
+            Config::parse(r#"{"outbounds":[{"type":"direct","server":"unused"}]}"#).unwrap_err();
+        assert!(direct.to_string().contains("server"), "{direct}");
     }
 }

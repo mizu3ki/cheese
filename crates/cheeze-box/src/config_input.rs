@@ -27,13 +27,7 @@ pub(super) fn load(
             configs.push((path, config));
         }
     }
-    if configs.len() == 1
-        && let Some((_, config)) = configs.pop()
-    {
-        return Ok(config);
-    }
-    Config::merge(configs.iter().map(|(path, config)| (path, config)))
-        .map_err(|error| format!("merge configuration: {error}"))
+    Config::parse_files(configs)
 }
 
 fn config_paths(directory: &Path) -> Result<Vec<PathBuf>, String> {
@@ -54,8 +48,8 @@ fn read_directory(directory: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
-fn read_config(path: &Path, allow_missing: bool) -> Result<Config, String> {
-    let source = if path.as_os_str() == "stdin" {
+fn read_config(path: &Path, allow_missing: bool) -> Result<String, String> {
+    if path.as_os_str() == "stdin" {
         let mut source = String::new();
         io::stdin()
             .lock()
@@ -69,6 +63,5 @@ fn read_config(path: &Path, allow_missing: bool) -> Result<Config, String> {
             result => result,
         }
     }
-    .map_err(|error| format!("read config at {}: {error}", path.display()))?;
-    Config::parse(source).map_err(|error| format!("decode config at {}: {error}", path.display()))
+    .map_err(|error| format!("read config at {}: {error}", path.display()))
 }

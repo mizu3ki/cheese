@@ -52,7 +52,7 @@ fn route_can_match_new_metadata_after_a_continuing_action() {
     match_at(cursor.advance(&context), 0, ActionKind::Sniff);
     context.domain = Some("MEDIA.EXAMPLE.COM");
     let action = match_at(cursor.advance(&context), 1, ActionKind::Route);
-    assert_eq!(action.parameters()["outbound"], "direct");
+    assert_eq!(action.parameters().outbound(), Some("direct"));
     assert!(cursor.advance(&context).is_none());
 }
 
@@ -95,9 +95,9 @@ fn dns_supports_query_type_names_and_codes_and_nested_inversion() {
     };
 
     let options = match_at(cursor.advance(&query), 0, ActionKind::RouteOptions);
-    assert_eq!(options.parameters()["disable_cache"], true);
+    assert_eq!(options.parameters().disable_cache, Some(true));
     let route = match_at(cursor.advance(&query), 1, ActionKind::Route);
-    assert_eq!(route.parameters()["server"], "local");
+    assert_eq!(route.parameters().server.as_deref(), Some("local"));
     assert!(cursor.advance(&query).is_none());
 
     query.domain = Some("www.example.org");
@@ -305,7 +305,7 @@ fn decodes_rule_sections_without_validating_unrelated_config() {
 }
 
 #[test]
-fn decodes_rule_set_content_only_for_referenced_tags() {
+fn validates_the_shape_of_rule_set_declarations_before_compiling() {
     let config = config_json::parse(
         r#"{
             "route": {
@@ -318,8 +318,9 @@ fn decodes_rule_set_content_only_for_referenced_tags() {
         }"#,
     )
     .unwrap();
-    RuleProgram::from_config(&config, RuleKind::Route).unwrap();
-    let error = RuleProgram::from_config(&config, RuleKind::Dns).unwrap_err();
-    assert_eq!(error.path, "route.rule_set[1]");
-    assert_eq!(error.message, "path: expected a string");
+    for kind in [RuleKind::Route, RuleKind::Dns] {
+        let error = RuleProgram::from_config(&config, kind).unwrap_err();
+        assert!(error.path.starts_with("route"), "{error}");
+        assert!(error.message.contains("expected a string"), "{error}");
+    }
 }

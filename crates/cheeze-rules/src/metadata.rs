@@ -2,12 +2,11 @@ use std::net::IpAddr;
 
 use ipnet::IpNet;
 use regex::{Regex, RegexBuilder};
-use serde_json::Value;
 
 use super::{
     MatchContext, RuleKind,
     matcher::prefix,
-    options::{list, text},
+    options::{Interfaces, List, RuleInput},
 };
 
 /// Platform-supplied process and user metadata for rule predicates.
@@ -100,44 +99,78 @@ pub(super) enum MetadataPredicate {
 impl MetadataPredicate {
     pub(super) fn compile(
         key: &str,
-        value: &Value,
+        rule: &RuleInput,
         kind: Option<RuleKind>,
     ) -> Result<Option<Self>, String> {
+        let fields = &rule.conditions;
         if let Some(field) = TextMatch::for_key(key, kind) {
-            let values = list(value, |value| {
-                let value = text(value)?;
-                if matches!(field, TextMatch::SourceMac) {
-                    hardware_address(value)
-                } else {
-                    Ok(value.to_owned())
-                }
-            })?;
+            let values = field.values(rule);
+            let values = if matches!(field, TextMatch::SourceMac) {
+                values
+                    .iter()
+                    .map(|value| hardware_address(value))
+                    .collect::<Result<_, _>>()?
+            } else {
+                values.to_vec()
+            };
             return Ok(Some(Self::Text(field, values)));
         }
         if let Some(field) = RegexField::for_key(key) {
-            return list(value, compile_regex).map(|patterns| Some(Self::Regex(field, patterns)));
+            let input = match field {
+                RegexField::Domain => &fields.domain_regex,
+                RegexField::ProcessPath => &fields.process_path_regex,
+                RegexField::PackageName => &fields.package_name_regex,
+            };
+            let patterns = List::slice(input.as_ref())
+                .iter()
+                .map(|value| compile_regex(value))
+                .collect::<Result<_, _>>()?;
+            return Ok(Some(Self::Regex(field, patterns)));
         }
         if let Some(flag) = Flag::for_key(key, kind) {
-            return boolean(value).map(|value| Some(Self::Flag(flag, value)));
+            let enabled = match flag {
+                Flag::SourcePrivate => fields.source_ip_is_private,
+                Flag::DestinationPrivate => fields.ip_is_private,
+                Flag::Expensive => fields.network_is_expensive,
+                Flag::Constrained => fields.network_is_constrained,
+                Flag::Dnssec => fields.query_dnssec,
+            };
+            return Ok(Some(Self::Flag(flag, enabled.unwrap_or_default())));
         }
+        let prefixes = |input: &Option<List<String>>| {
+            List::slice(input.as_ref())
+                .iter()
+                .map(|value| prefix(value))
+                .collect::<Result<_, _>>()
+        };
         Ok(Some(match key {
             "ip_version" if kind.is_some() => Self::IpVersion {
-                version: ip_version(value)?,
+                version: ip_version(fields.ip_version.unwrap_or_default())?,
                 dns: kind == Some(RuleKind::Dns),
             },
-            "user_id" if kind.is_some() => Self::UserId(list(value, user_id)?),
-            "network_type" => {
-                Self::InterfaceType(list(value, |value| InterfaceKind::parse(text(value)?))?)
+            "user_id" if kind.is_some() => {
+                Self::UserId(List::slice(fields.user_id.as_ref()).to_vec())
             }
+            "network_type" => Self::InterfaceType(
+                List::slice(fields.network_type.as_ref())
+                    .iter()
+                    .map(|value| InterfaceKind::parse(value))
+                    .collect::<Result<_, _>>()?,
+            ),
             "interface_address" if kind.is_some() => {
-                Self::NamedInterfaces(address_map(value, |key| Ok(key.to_owned()))?)
+                Self::NamedInterfaces(address_map(fields.interface_address.as_ref(), |key| {
+                    Ok(key.to_owned())
+                })?)
             }
-            "network_interface_address" => {
-                Self::InterfaceTypes(address_map(value, InterfaceKind::parse)?)
+            "network_interface_address" => Self::InterfaceTypes(address_map(
+                fields.network_interface_address.as_ref(),
+                InterfaceKind::parse,
+            )?),
+            "default_interface_address" => {
+                Self::DefaultAddresses(prefixes(&fields.default_interface_address)?)
             }
-            "default_interface_address" => Self::DefaultAddresses(list(value, prefix)?),
             "query_client_subnet" if kind == Some(RuleKind::Dns) => {
-                Self::Subnet(list(value, prefix)?)
+                Self::Subnet(prefixes(&fields.query_client_subnet)?)
             }
             _ => return Ok(None),
         }))
@@ -247,6 +280,25 @@ impl TextMatch {
             "outbound" if kind == Some(RuleKind::Dns) => Self::Outbound,
             _ => return None,
         })
+    }
+
+    fn values<'a>(&self, rule: &'a RuleInput) -> &'a [String] {
+        let fields = &rule.conditions;
+        let values = match self {
+            Self::Client => &fields.client,
+            Self::ProcessName => &fields.process_name,
+            Self::ProcessPath => &fields.process_path,
+            Self::PackageName => &fields.package_name,
+            Self::User => &fields.user,
+            Self::WifiSsid => &fields.wifi_ssid,
+            Self::WifiBssid => &fields.wifi_bssid,
+            Self::SourceHostname => &fields.source_hostname,
+            Self::SourceMac => &fields.source_mac_address,
+            Self::ClashMode => &fields.clash_mode,
+            Self::PreferredBy => &fields.preferred_by,
+            Self::Outbound => return rule.options.outbound_match(),
+        };
+        List::slice(values.as_ref())
     }
 
     fn matches(&self, values: &[String], context: &MatchContext<'_>) -> bool {
@@ -386,40 +438,29 @@ pub(super) fn is_private(ip: IpAddr) -> bool {
     }
 }
 
-pub(super) fn boolean(value: &Value) -> Result<bool, String> {
-    if value.is_null() {
-        return Ok(false);
-    }
-    value.as_bool().ok_or_else(|| "expected a boolean".into())
-}
-
-fn ip_version(value: &Value) -> Result<u8, String> {
-    match value.as_i64() {
-        Some(4) => Ok(4),
-        Some(6) => Ok(6),
-        Some(value) if value <= 0 => Ok(0),
-        _ if value.is_null() => Ok(0),
+fn ip_version(value: i64) -> Result<u8, String> {
+    match value {
+        4 => Ok(4),
+        6 => Ok(6),
+        value if value <= 0 => Ok(0),
         _ => Err("expected IP version 4 or 6".into()),
     }
 }
 
-fn user_id(value: &Value) -> Result<i32, String> {
-    value
-        .as_i64()
-        .and_then(|value| i32::try_from(value).ok())
-        .ok_or_else(|| "expected a signed 32-bit integer".into())
-}
-
 fn address_map<K>(
-    value: &Value,
+    fields: Option<&Interfaces>,
     key: impl Fn(&str) -> Result<K, String>,
 ) -> Result<Vec<(K, Vec<IpNet>)>, String> {
-    if value.is_null() {
-        return Ok(Vec::new());
-    }
-    super::object(value)?
-        .iter()
-        .map(|(name, value)| Ok((key(name)?, list(value, prefix)?)))
+    fields
+        .into_iter()
+        .flatten()
+        .map(|(name, value)| {
+            let prefixes = List::slice(value.as_ref())
+                .iter()
+                .map(|value| prefix(value))
+                .collect::<Result<_, _>>()?;
+            Ok((key(name)?, prefixes))
+        })
         .collect()
 }
 
@@ -456,8 +497,7 @@ fn hardware_address(value: &str) -> Result<String, String> {
         .join(":"))
 }
 
-fn compile_regex(value: &Value) -> Result<Regex, String> {
-    let expression = text(value)?;
+fn compile_regex(expression: &str) -> Result<Regex, String> {
     let mut translated = String::new();
     let mut chars = expression.chars();
     let mut quoted = false;

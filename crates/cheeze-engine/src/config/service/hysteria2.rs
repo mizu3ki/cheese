@@ -1,71 +1,21 @@
-use std::{fmt, path::PathBuf, time::Duration};
-
+use super::proxy_tls::{ClientInput, PemData, ServerTlsInput};
+use super::{
+    DecodeResult, NetworkInput, OutboundKind, PasswordUser, ServerInput, Socks5Network, invalid,
+    network_value,
+};
+use crate::config::{
+    input::{OneOrMany, Unsupported, reject_extra},
+    parse_duration,
+};
 use cheeze_transport::hysteria2::{
     Bandwidth, BbrProfile, Masquerade, Obfuscation, PortHopping, QuicOptions, ServerOptions, User,
 };
-use serde_json::{Map, Value};
-
-use super::{
-    DecodeResult, OutboundKind, Socks5Network, components, invalid, object, section_field,
-    socks_network, string, validate_fields,
-};
-use crate::config::parse_duration;
-
-use super::proxy_tls::{PemData, pem, pins};
-
-pub(super) const INBOUND_FIELDS: &[&str] = &[
-    "type",
-    "tag",
-    "listen",
-    "listen_port",
-    "users",
-    "tls",
-    "obfs",
-    "up_mbps",
-    "down_mbps",
-    "ignore_client_bandwidth",
-    "udp_timeout",
-    "masquerade",
-    "idle_timeout",
-    "keep_alive_period",
-    "stream_receive_window",
-    "connection_receive_window",
-    "max_concurrent_streams",
-    "initial_packet_size",
-    "disable_path_mtu_discovery",
-    "bbr_profile",
-    "brutal_debug",
-];
-
-const OUTBOUND_FIELDS: &[&str] = &[
-    "type",
-    "tag",
-    "server",
-    "server_port",
-    "server_ports",
-    "hop_interval",
-    "hop_interval_max",
-    "detour",
-    "domain_resolver",
-    "tls",
-    "password",
-    "obfs",
-    "up_mbps",
-    "down_mbps",
-    "network",
-    "idle_timeout",
-    "keep_alive_period",
-    "stream_receive_window",
-    "connection_receive_window",
-    "max_concurrent_streams",
-    "initial_packet_size",
-    "disable_path_mtu_discovery",
-    "bbr_profile",
-    "brutal_debug",
-    "disable_chrome_parrot",
-];
+use indexmap::IndexMap;
+use serde::Deserialize;
+use std::{fmt, path::PathBuf, time::Duration};
 
 /// Decoded settings for a Hysteria 2 proxy client.
+#[derive(Clone)]
 pub struct Hysteria2Outbound {
     /// Password used to authenticate to the Hysteria 2 server.
     pub password: String,
@@ -96,6 +46,7 @@ impl fmt::Debug for Hysteria2Outbound {
 }
 
 /// Decoded settings for a Hysteria 2 inbound listener.
+#[derive(Clone)]
 pub struct Hysteria2Inbound {
     /// Hysteria 2 authentication, masquerade, and QUIC transport settings.
     pub server: ServerOptions,
@@ -113,6 +64,7 @@ impl fmt::Debug for Hysteria2Inbound {
 }
 
 /// TLS identity for a Hysteria 2 QUIC endpoint.
+#[derive(Clone)]
 pub struct Hysteria2ServerTls {
     /// PEM certificate chain presented to clients.
     pub certificate: PemData,
@@ -121,6 +73,7 @@ pub struct Hysteria2ServerTls {
 }
 
 /// TLS settings for connecting to a Hysteria 2 QUIC endpoint.
+#[derive(Clone)]
 pub struct Hysteria2ClientTls {
     /// TLS peer name. The proxy host is used when this is absent.
     pub server_name: Option<String>,
@@ -134,226 +87,274 @@ pub struct Hysteria2ClientTls {
     pub pins: cheeze_tls::CertificatePins,
 }
 
-pub(super) fn inbound(fields: &Map<String, Value>, path: &str) -> DecodeResult<Hysteria2Inbound> {
-    let users = components(fields, "users")?
-        .iter()
-        .enumerate()
-        .map(|(index, entry)| {
-            let path = format!("{path}.users[{index}]");
-            let user = object(entry, &path)?;
-            validate_fields(user, &path, &["name", "password"])?;
-            Ok(User {
-                name: string(user, "name")?.unwrap_or_default().to_owned(),
-                password: required(user, &path, "password")?.to_owned(),
+#[derive(Deserialize)]
+pub(super) struct InboundInput {
+    users: Option<Vec<PasswordUser>>,
+    tls: Option<ServerTlsInput>,
+    ignore_client_bandwidth: Option<bool>,
+    udp_timeout: Option<String>,
+    masquerade: Option<MasqueradeInput>,
+    #[serde(flatten)]
+    common: CommonInput,
+    #[serde(flatten)]
+    extra: Unsupported,
+}
+
+#[derive(Deserialize)]
+pub(super) struct OutboundInput {
+    #[serde(flatten)]
+    server: ServerInput,
+    tls: Option<ClientInput>,
+    password: Option<String>,
+    network: Option<OneOrMany<NetworkInput>>,
+    server_ports: Option<OneOrMany<String>>,
+    hop_interval: Option<String>,
+    hop_interval_max: Option<String>,
+    disable_chrome_parrot: Option<bool>,
+    #[serde(flatten)]
+    common: CommonInput,
+    #[serde(flatten)]
+    extra: Unsupported,
+}
+
+#[derive(Deserialize)]
+struct CommonInput {
+    obfs: Option<ObfsInput>,
+    up_mbps: Option<u64>,
+    down_mbps: Option<u64>,
+    idle_timeout: Option<String>,
+    keep_alive_period: Option<String>,
+    stream_receive_window: Option<Window>,
+    connection_receive_window: Option<Window>,
+    max_concurrent_streams: Option<u32>,
+    initial_packet_size: Option<u16>,
+    disable_path_mtu_discovery: Option<bool>,
+    bbr_profile: Option<BbrInput>,
+    brutal_debug: Option<bool>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+enum BbrInput {
+    #[default]
+    #[serde(alias = "")]
+    Standard,
+    Conservative,
+    Aggressive,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Window {
+    Bytes(u64),
+    Unit(String),
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
+enum ObfsInput {
+    Salamander {
+        password: String,
+    },
+    Gecko {
+        password: String,
+        min_packet_size: Option<u16>,
+        max_packet_size: Option<u16>,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum MasqueradeInput {
+    Url(String),
+    Settings(MasqueradeSettings),
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
+enum MasqueradeSettings {
+    File {
+        directory: PathBuf,
+    },
+    Proxy {
+        url: String,
+        rewrite_host: Option<bool>,
+    },
+    String {
+        status_code: Option<u16>,
+        content: Option<String>,
+        headers: Option<IndexMap<String, OneOrMany<String>>>,
+    },
+}
+
+impl InboundInput {
+    pub(super) fn build(self, path: &str) -> DecodeResult<Hysteria2Inbound> {
+        reject_extra(self.extra, path)?;
+        let mut tls = self
+            .tls
+            .ok_or_else(|| invalid(format!("{path}.tls: Hysteria 2 requires TLS")))?;
+        validate_tls(tls.enabled, tls.alpn.take(), None, None, path)?;
+        let (certificate, key) = tls.identity(path)?;
+        let users = self
+            .users
+            .unwrap_or_default()
+            .into_iter()
+            .enumerate()
+            .map(|(index, user)| {
+                Ok(User {
+                    name: user.name.unwrap_or_default(),
+                    password: required(user.password, &format!("{path}.users[{index}].password"))?,
+                })
             })
+            .collect::<DecodeResult<_>>()?;
+        let quic = self.common.quic(path)?;
+        let bandwidth = self.common.bandwidth(path)?;
+        let obfs = self
+            .common
+            .obfs
+            .map(|options| options.build(path))
+            .transpose()?;
+        Ok(Hysteria2Inbound {
+            server: ServerOptions {
+                users,
+                bandwidth,
+                ignore_client_bandwidth: self.ignore_client_bandwidth.unwrap_or_default(),
+                udp_timeout: Some(duration(
+                    self.udp_timeout.as_deref(),
+                    Duration::from_secs(300),
+                    path,
+                    "udp_timeout",
+                )?),
+                masquerade: self
+                    .masquerade
+                    .map(|options| options.build(path))
+                    .transpose()?
+                    .unwrap_or_default(),
+                quic,
+                obfs,
+            },
+            tls: Hysteria2ServerTls { certificate, key },
         })
-        .collect::<DecodeResult<Vec<_>>>()?;
-    let tls = tls(
-        fields,
-        path,
-        &[
-            "enabled",
-            "alpn",
-            "certificate",
-            "certificate_path",
-            "key",
-            "key_path",
-        ],
-    )?;
-    let pem = |key| {
-        pem(tls, path, key)?
-            .ok_or_else(|| invalid(format!("{path}.tls.{key}: expected PEM material")))
-    };
-    Ok(Hysteria2Inbound {
-        server: ServerOptions {
-            users,
-            bandwidth: bandwidth(fields, path)?,
-            ignore_client_bandwidth: flag(fields, path, "ignore_client_bandwidth")?,
-            udp_timeout: Some(duration(
-                fields,
-                path,
-                "udp_timeout",
-                Duration::from_secs(300),
-            )?),
-            masquerade: masquerade(fields, path)?,
-            quic: quic(fields, path)?,
-            obfs: obfs(fields, path)?,
-        },
-        tls: Hysteria2ServerTls {
-            certificate: pem("certificate")?,
-            key: pem("key")?,
-        },
-    })
+    }
 }
 
-pub(super) fn outbound(fields: &Map<String, Value>, path: &str) -> DecodeResult<OutboundKind> {
-    validate_fields(fields, path, OUTBOUND_FIELDS)?;
-    let tls = client_tls(fields, path)?;
-    if section_field(fields, "disable_chrome_parrot").and_then(Value::as_bool) == Some(false) {
-        tracing::debug!("Hysteria 2 uses native Quinn Initial packets");
-    }
-    flag(fields, path, "disable_chrome_parrot")?;
-    let hopping = hopping(fields, path)?;
-    let fallback = hopping
-        .as_ref()
-        .and_then(|config| config.ports.first().map(|range| range.0));
-    Ok(OutboundKind::Hysteria2 {
-        server: super::server_with_port(
-            fields,
+impl OutboundInput {
+    pub(super) fn build(self, path: &str) -> DecodeResult<OutboundKind> {
+        reject_extra(self.extra, path)?;
+        let mut tls = self
+            .tls
+            .ok_or_else(|| invalid(format!("{path}.tls: Hysteria 2 requires TLS")))?;
+        validate_tls(
+            tls.enabled,
+            tls.alpn.take(),
+            tls.min_version.as_deref(),
+            tls.max_version.as_deref(),
             path,
-            super::port(fields, "server_port")
-                .filter(|port| *port != 0)
-                .or(fallback),
-        )?,
-        options: Box::new(Hysteria2Outbound {
-            password: required(fields, path, "password")?.to_owned(),
-            network: socks_network(section_field(fields, "network"), path)?,
-            bandwidth: bandwidth(fields, path)?,
-            quic: quic(fields, path)?,
-            obfs: obfs(fields, path)?,
-            hopping,
-            tls,
-        }),
-    })
-}
-
-fn client_tls(fields: &Map<String, Value>, path: &str) -> DecodeResult<Hysteria2ClientTls> {
-    let fields = tls(
-        fields,
-        path,
-        &[
-            "enabled",
-            "alpn",
-            "server_name",
-            "insecure",
-            "disable_sni",
-            "certificate",
-            "certificate_path",
-            "certificate_sha256",
-            "certificate_public_key_sha256",
-            "min_version",
-            "max_version",
-        ],
-    )?;
-    let certificate = pem(fields, path, "certificate")?;
-    let pins = cheeze_tls::CertificatePins {
-        certificate: pins(fields, path, "certificate_sha256")?,
-        public_key: pins(fields, path, "certificate_public_key_sha256")?,
-    };
-    if certificate.is_some() && !pins.is_empty() {
-        return Err(invalid(format!(
-            "{path}.tls: certificate pins conflict with custom roots"
-        )));
+        )?;
+        let (certificate, pins) = tls.trust(path)?;
+        if self.disable_chrome_parrot == Some(false) {
+            tracing::debug!("Hysteria 2 uses native Quinn Initial packets");
+        }
+        let hopping = hopping(
+            self.server_ports,
+            self.hop_interval.as_deref(),
+            self.hop_interval_max.as_deref(),
+            path,
+        )?;
+        let fallback_port = hopping
+            .as_ref()
+            .and_then(|config| config.ports.first().map(|range| range.0));
+        let quic = self.common.quic(path)?;
+        let bandwidth = self.common.bandwidth(path)?;
+        let obfs = self
+            .common
+            .obfs
+            .map(|options| options.build(path))
+            .transpose()?;
+        Ok(OutboundKind::Hysteria2 {
+            server: self.server.destination(path, fallback_port)?,
+            options: Box::new(Hysteria2Outbound {
+                password: required(self.password, &format!("{path}.password"))?,
+                network: network_value(self.network),
+                bandwidth,
+                quic,
+                obfs,
+                hopping,
+                tls: Hysteria2ClientTls {
+                    server_name: crate::config::input::present(tls.server_name),
+                    certificate,
+                    insecure: tls.insecure.unwrap_or_default(),
+                    disable_sni: tls.disable_sni.unwrap_or_default(),
+                    pins,
+                },
+            }),
+        })
     }
-    Ok(Hysteria2ClientTls {
-        server_name: string(fields, "server_name")?
-            .filter(|name| !name.is_empty())
-            .map(str::to_owned),
-        certificate,
-        insecure: flag(fields, path, "insecure")?,
-        disable_sni: flag(fields, path, "disable_sni")?,
-        pins,
-    })
 }
 
-fn tls<'a>(
-    fields: &'a Map<String, Value>,
+fn required(value: Option<String>, path: &str) -> DecodeResult<String> {
+    crate::config::input::present(value)
+        .ok_or_else(|| invalid(format!("{path}: expected a nonempty string")))
+}
+
+fn validate_tls(
+    enabled: Option<bool>,
+    alpn: Option<OneOrMany<String>>,
+    min: Option<&str>,
+    max: Option<&str>,
     path: &str,
-    allowed: &[&str],
-) -> DecodeResult<&'a Map<String, Value>> {
-    let path = format!("{path}.tls");
-    let tls = super::enabled_tls(fields, &path, allowed)?
-        .ok_or_else(|| invalid(format!("{path}: Hysteria 2 requires TLS")))?;
-    if let Some(value) = section_field(tls, "alpn").filter(|value| !value.is_null()) {
-        let entries = value
-            .as_array()
-            .map_or(std::slice::from_ref(value), Vec::as_slice);
-        if !entries.is_empty() && !entries.iter().any(|value| value.as_str() == Some("h3")) {
-            return Err(invalid(format!("{path}.alpn: Hysteria 2 requires h3")));
-        }
+) -> DecodeResult<()> {
+    if enabled != Some(true) {
+        return Err(invalid(format!("{path}.tls: Hysteria 2 requires TLS")));
     }
-    if !matches!(string(tls, "max_version")?, None | Some("" | "1.3"))
-        || !matches!(
-            string(tls, "min_version")?,
-            None | Some("" | "1.0" | "1.1" | "1.2" | "1.3")
-        )
+    let alpn = OneOrMany::into_vec(alpn);
+    if !alpn.is_empty() && !alpn.iter().any(|value| value == "h3") {
+        return Err(invalid(format!("{path}.tls.alpn: Hysteria 2 requires h3")));
+    }
+    if !matches!(max, None | Some("" | "1.3"))
+        || !matches!(min, None | Some("" | "1.0" | "1.1" | "1.2" | "1.3"))
     {
-        return Err(invalid(format!("{path}: Hysteria 2 requires TLS 1.3")));
+        return Err(invalid(format!("{path}.tls: Hysteria 2 requires TLS 1.3")));
     }
-    Ok(tls)
+    Ok(())
 }
 
-fn obfs(fields: &Map<String, Value>, path: &str) -> DecodeResult<Option<Obfuscation>> {
-    let Some(value) = section_field(fields, "obfs").filter(|value| !value.is_null()) else {
-        return Ok(None);
-    };
-    let path = format!("{path}.obfs");
-    let fields = object(value, &path)?;
-    let password = required(fields, &path, "password")?.to_owned();
-    let obfs = match string(fields, "type")? {
-        Some("salamander") => {
-            validate_fields(fields, &path, &["type", "password"])?;
-            Obfuscation::Salamander(password)
-        }
-        Some("gecko") => {
-            validate_fields(
-                fields,
-                &path,
-                &["type", "password", "min_packet_size", "max_packet_size"],
-            )?;
-            let size = |key, default| {
-                number(fields, &path, key)?
-                    .filter(|size| *size != 0)
-                    .map_or(Ok(default), |size| {
-                        u16::try_from(size)
-                            .ok()
-                            .filter(|size| *size <= 2048)
-                            .ok_or_else(|| {
-                                invalid(format!("{path}.{key}: packet size exceeds 2048"))
-                            })
-                    })
-            };
-            let min_packet_size = size("min_packet_size", 512)?;
-            let max_packet_size = size("max_packet_size", 1200)?;
-            if min_packet_size > max_packet_size {
-                return Err(invalid(format!(
-                    "{path}: minimum packet size exceeds maximum"
-                )));
-            }
-            Obfuscation::Gecko {
+impl ObfsInput {
+    fn build(self, path: &str) -> DecodeResult<Obfuscation> {
+        let path = format!("{path}.obfs");
+        let key = |value| required(Some(value), &format!("{path}.password"));
+        match self {
+            Self::Salamander { password } => Ok(Obfuscation::Salamander(key(password)?)),
+            Self::Gecko {
                 password,
                 min_packet_size,
                 max_packet_size,
+            } => {
+                let min_packet_size = min_packet_size.filter(|n| *n != 0).unwrap_or(512);
+                let max_packet_size = max_packet_size.filter(|n| *n != 0).unwrap_or(1200);
+                if max_packet_size > 2048 || min_packet_size > max_packet_size {
+                    return Err(invalid(format!("{path}: invalid Gecko packet size range")));
+                }
+                Ok(Obfuscation::Gecko {
+                    password: key(password)?,
+                    min_packet_size,
+                    max_packet_size,
+                })
             }
         }
-        _ => {
-            return Err(invalid(format!(
-                "{path}.type: expected salamander or gecko"
-            )));
-        }
-    };
-    Ok(Some(obfs))
+    }
 }
 
-fn hopping(fields: &Map<String, Value>, path: &str) -> DecodeResult<Option<PortHopping>> {
-    let ports = match section_field(fields, "server_ports") {
-        None | Some(Value::Null) => return Ok(None),
-        Some(Value::Array(values)) => values.as_slice(),
-        Some(value @ Value::String(_)) => std::slice::from_ref(value),
-        _ => {
-            return Err(invalid(format!(
-                "{path}.server_ports: expected port ranges"
-            )));
-        }
-    };
-    if ports.is_empty() {
-        return Ok(None);
-    }
-    let ports = ports
+fn hopping(
+    ports: Option<OneOrMany<String>>,
+    interval: Option<&str>,
+    max: Option<&str>,
+    path: &str,
+) -> DecodeResult<Option<PortHopping>> {
+    let ports = OneOrMany::into_vec(ports)
         .iter()
         .map(|value| {
             let bad = || invalid(format!("{path}.server_ports: invalid port range"));
-            let value = value.as_str().ok_or_else(bad)?;
             let (first, last) = value.split_once(':').unwrap_or((value, value));
             let first = if first.is_empty() {
                 1
@@ -371,8 +372,11 @@ fn hopping(fields: &Map<String, Value>, path: &str) -> DecodeResult<Option<PortH
             Ok((first, last))
         })
         .collect::<DecodeResult<Vec<_>>>()?;
-    let interval = duration(fields, path, "hop_interval", Duration::from_secs(30))?;
-    let interval_max = duration(fields, path, "hop_interval_max", interval)?;
+    if ports.is_empty() {
+        return Ok(None);
+    }
+    let interval = duration(interval, Duration::from_secs(30), path, "hop_interval")?;
+    let interval_max = duration(max, interval, path, "hop_interval_max")?;
     if interval < Duration::from_millis(1) || interval_max < interval {
         return Err(invalid(format!("{path}: invalid port hopping interval")));
     }
@@ -384,75 +388,91 @@ fn hopping(fields: &Map<String, Value>, path: &str) -> DecodeResult<Option<PortH
 }
 
 fn duration(
-    fields: &Map<String, Value>,
+    value: Option<&str>,
+    default: Duration,
     path: &str,
     key: &str,
-    default: Duration,
 ) -> DecodeResult<Duration> {
-    match string(fields, key)? {
-        None | Some("") => Ok(default),
-        Some(value) => parse_duration(value)
-            .map(|value| if value.is_zero() { default } else { value })
-            .ok_or_else(|| invalid(format!("{path}.{key}: expected a duration"))),
+    let Some(value) = value.filter(|value| !value.is_empty()) else {
+        return Ok(default);
+    };
+    parse_duration(value)
+        .map(|value| if value.is_zero() { default } else { value })
+        .ok_or_else(|| invalid(format!("{path}.{key}: expected a duration")))
+}
+
+impl CommonInput {
+    fn quic(&self, path: &str) -> DecodeResult<QuicOptions> {
+        let defaults = QuicOptions::default();
+        let initial_mtu = self
+            .initial_packet_size
+            .filter(|size| *size != 0)
+            .unwrap_or(defaults.initial_mtu);
+        if initial_mtu < 1200 {
+            return Err(invalid(format!(
+                "{path}.initial_packet_size: expected a QUIC packet size"
+            )));
+        }
+        Ok(QuicOptions {
+            initial_mtu,
+            bbr_profile: match self.bbr_profile {
+                None | Some(BbrInput::Standard) => BbrProfile::Standard,
+                Some(BbrInput::Conservative) => BbrProfile::Conservative,
+                Some(BbrInput::Aggressive) => BbrProfile::Aggressive,
+            },
+            brutal_debug: self.brutal_debug.unwrap_or_default(),
+            idle_timeout: duration(
+                self.idle_timeout.as_deref(),
+                defaults.idle_timeout,
+                path,
+                "idle_timeout",
+            )?,
+            keep_alive: duration(
+                self.keep_alive_period.as_deref(),
+                defaults.keep_alive,
+                path,
+                "keep_alive_period",
+            )?,
+            stream_receive_window: window(
+                self.stream_receive_window.as_ref(),
+                defaults.stream_receive_window,
+                path,
+                "stream_receive_window",
+            )?,
+            connection_receive_window: window(
+                self.connection_receive_window.as_ref(),
+                defaults.connection_receive_window,
+                path,
+                "connection_receive_window",
+            )?,
+            max_streams: self
+                .max_concurrent_streams
+                .filter(|n| *n != 0)
+                .unwrap_or(defaults.max_streams),
+            disable_mtu_discovery: self.disable_path_mtu_discovery.unwrap_or_default(),
+        })
+    }
+
+    fn bandwidth(&self, path: &str) -> DecodeResult<Bandwidth> {
+        let bytes = |mbps: Option<u64>, field| {
+            mbps.unwrap_or_default()
+                .checked_mul(125_000)
+                .ok_or_else(|| invalid(format!("{path}.{field}: bandwidth too large")))
+        };
+        Ok(Bandwidth {
+            up: bytes(self.up_mbps, "up_mbps")?,
+            down: bytes(self.down_mbps, "down_mbps")?,
+        })
     }
 }
 
-fn quic(fields: &Map<String, Value>, path: &str) -> DecodeResult<QuicOptions> {
-    let defaults = QuicOptions::default();
-    let mtu = number(fields, path, "initial_packet_size")?
-        .filter(|mtu| *mtu != 0)
-        .map_or(Ok(defaults.initial_mtu), |mtu| {
-            u16::try_from(mtu)
-                .ok()
-                .filter(|mtu| *mtu >= 1200)
-                .ok_or_else(|| {
-                    invalid(format!(
-                        "{path}.initial_packet_size: expected a QUIC packet size"
-                    ))
-                })
-        })?;
-    let max_streams = number(fields, path, "max_concurrent_streams")?
-        .filter(|streams| *streams != 0)
-        .map(u32::try_from)
-        .transpose()
-        .map_err(|_| {
-            invalid(format!(
-                "{path}.max_concurrent_streams: exceeds stream limit"
-            ))
-        })?;
-    let bbr_profile = match string(fields, "bbr_profile")? {
-        None | Some("" | "standard") => BbrProfile::Standard,
-        Some("conservative") => BbrProfile::Conservative,
-        Some("aggressive") => BbrProfile::Aggressive,
-        _ => return Err(invalid(format!("{path}.bbr_profile: unknown profile"))),
+fn window(input: Option<&Window>, default: u64, path: &str, key: &str) -> DecodeResult<u64> {
+    let Some(input) = input else {
+        return Ok(default);
     };
-    Ok(QuicOptions {
-        bbr_profile,
-        brutal_debug: flag(fields, path, "brutal_debug")?,
-        idle_timeout: duration(fields, path, "idle_timeout", defaults.idle_timeout)?,
-        keep_alive: duration(fields, path, "keep_alive_period", defaults.keep_alive)?,
-        stream_receive_window: window(
-            fields,
-            path,
-            "stream_receive_window",
-            defaults.stream_receive_window,
-        )?,
-        connection_receive_window: window(
-            fields,
-            path,
-            "connection_receive_window",
-            defaults.connection_receive_window,
-        )?,
-        max_streams: max_streams.unwrap_or(defaults.max_streams),
-        initial_mtu: mtu,
-        disable_mtu_discovery: flag(fields, path, "disable_path_mtu_discovery")?,
-    })
-}
-
-fn window(fields: &Map<String, Value>, path: &str, key: &str, default: u64) -> DecodeResult<u64> {
-    match section_field(fields, key) {
-        None | Some(Value::Null) => Ok(default),
-        Some(Value::String(value)) => {
+    let bytes = match input {
+        Window::Bytes(bytes) => *bytes,
+        Window::Unit(value) => {
             let value = value.trim();
             let split = value
                 .find(|c: char| !c.is_ascii_digit() && c != '.')
@@ -468,82 +488,65 @@ fn window(fields: &Map<String, Value>, path: &str, key: &str, default: u64) -> D
                 "gib" => 1 << 30,
                 _ => return Err(invalid(format!("{path}.{key}: invalid byte unit"))),
             };
-            let bytes = amount
+            amount
                 .parse::<f64>()
                 .ok()
                 .map(|amount| amount * f64::from(scale))
                 .filter(|bytes| (0.0..(1u64 << 62) as f64).contains(bytes))
                 .ok_or_else(|| invalid(format!("{path}.{key}: invalid receive window")))?
-                as u64;
-            Ok(if bytes == 0 { default } else { bytes })
+                as u64
         }
-        _ => Ok(number(fields, path, key)?
-            .filter(|value| *value != 0)
-            .unwrap_or(default)),
-    }
+    };
+    Ok(if bytes == 0 { default } else { bytes })
 }
 
-fn bandwidth(fields: &Map<String, Value>, path: &str) -> DecodeResult<Bandwidth> {
-    let parse = |key| {
-        number(fields, path, key)?
-            .unwrap_or_default()
-            .checked_mul(125_000)
-            .ok_or_else(|| invalid(format!("{path}.{key}: bandwidth too large")))
-    };
-    Ok(Bandwidth {
-        up: parse("up_mbps")?,
-        down: parse("down_mbps")?,
-    })
-}
-
-fn masquerade(fields: &Map<String, Value>, path: &str) -> DecodeResult<Masquerade> {
-    let Some(value) = section_field(fields, "masquerade").filter(|value| !value.is_null()) else {
-        return Ok(Masquerade::NotFound);
-    };
-    let path = format!("{path}.masquerade");
-    if let Some(url) = value.as_str() {
-        if let Some(directory) = url.strip_prefix("file://").filter(|path| !path.is_empty()) {
-            return Ok(Masquerade::Files(PathBuf::from(directory)));
+impl MasqueradeInput {
+    fn build(self, path: &str) -> DecodeResult<Masquerade> {
+        let path = format!("{path}.masquerade");
+        match self {
+            Self::Url(url) => match url.strip_prefix("file://").filter(|path| !path.is_empty()) {
+                Some(directory) => Ok(Masquerade::Files(directory.into())),
+                None => proxy(&url, false, &path),
+            },
+            Self::Settings(settings) => match settings {
+                MasqueradeSettings::File { directory } if !directory.as_os_str().is_empty() => {
+                    Ok(Masquerade::Files(directory))
+                }
+                MasqueradeSettings::File { .. } => Err(invalid(format!(
+                    "{path}.directory: expected a nonempty path"
+                ))),
+                MasqueradeSettings::Proxy { url, rewrite_host } => {
+                    proxy(&url, rewrite_host.unwrap_or_default(), &path)
+                }
+                MasqueradeSettings::String {
+                    status_code,
+                    content,
+                    headers: fields,
+                } => {
+                    let status =
+                        http::StatusCode::from_u16(status_code.filter(|n| *n != 0).unwrap_or(200))
+                            .map_err(|_| {
+                                invalid(format!("{path}.status_code: invalid HTTP status"))
+                            })?;
+                    let mut headers = http::HeaderMap::new();
+                    for (name, values) in fields.unwrap_or_default() {
+                        let header = http::header::HeaderName::from_bytes(name.as_bytes())
+                            .map_err(|_| invalid(format!("{path}.headers: invalid header name")))?;
+                        for value in OneOrMany::into_vec(Some(values)) {
+                            let value = http::HeaderValue::from_str(&value).map_err(|_| {
+                                invalid(format!("{path}.headers.{name}: invalid header value"))
+                            })?;
+                            headers.append(header.clone(), value);
+                        }
+                    }
+                    Ok(Masquerade::String {
+                        status,
+                        headers,
+                        content: content.unwrap_or_default().into(),
+                    })
+                }
+            },
         }
-        return proxy(url, false, &path);
-    }
-    let fields = object(value, &path)?;
-    match string(fields, "type")? {
-        Some("file") => {
-            validate_fields(fields, &path, &["type", "directory"])?;
-            Ok(Masquerade::Files(
-                required(fields, &path, "directory")?.into(),
-            ))
-        }
-        Some("proxy") => {
-            validate_fields(fields, &path, &["type", "url", "rewrite_host"])?;
-            proxy(
-                required(fields, &path, "url")?,
-                flag(fields, &path, "rewrite_host")?,
-                &path,
-            )
-        }
-        Some("string") => {
-            validate_fields(
-                fields,
-                &path,
-                &["type", "status_code", "content", "headers"],
-            )?;
-            let status = number(fields, &path, "status_code")?
-                .filter(|status| *status > 0)
-                .unwrap_or(200);
-            let status = http::StatusCode::from_u16(u16::try_from(status).unwrap_or_default())
-                .map_err(|_| invalid(format!("{path}.status_code: invalid HTTP status")))?;
-            Ok(Masquerade::String {
-                status,
-                headers: headers(fields, &path)?,
-                content: string(fields, "content")?
-                    .unwrap_or_default()
-                    .to_owned()
-                    .into(),
-            })
-        }
-        _ => Err(invalid(format!("{path}.type: unsupported masquerade type"))),
     }
 }
 
@@ -560,59 +563,6 @@ fn proxy(url: &str, rewrite_host: bool, path: &str) -> DecodeResult<Masquerade> 
         .ok_or_else(|| invalid(format!("{path}: expected an HTTP or HTTPS URL")))?;
     Ok(Masquerade::Proxy { url, rewrite_host })
 }
-
-fn headers(fields: &Map<String, Value>, path: &str) -> DecodeResult<http::HeaderMap> {
-    let mut headers = http::HeaderMap::new();
-    if let Some(value) = section_field(fields, "headers").filter(|value| !value.is_null()) {
-        for (name, value) in object(value, &format!("{path}.headers"))? {
-            let header = http::header::HeaderName::from_bytes(name.as_bytes())
-                .map_err(|_| invalid(format!("{path}.headers: invalid header name")))?;
-            for value in value
-                .as_array()
-                .map_or(std::slice::from_ref(value), Vec::as_slice)
-            {
-                let text = value
-                    .as_str()
-                    .and_then(|value| http::header::HeaderValue::from_str(value).ok())
-                    .ok_or_else(|| {
-                        invalid(format!("{path}.headers.{name}: invalid header value"))
-                    })?;
-                headers.append(header.clone(), text);
-            }
-        }
-    }
-    Ok(headers)
-}
-
-fn required<'a>(fields: &'a Map<String, Value>, path: &str, key: &str) -> DecodeResult<&'a str> {
-    string(fields, key)?
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| invalid(format!("{path}.{key}: expected a nonempty string")))
-}
-
-fn number(fields: &Map<String, Value>, path: &str, key: &str) -> DecodeResult<Option<u64>> {
-    section_field(fields, key)
-        .filter(|value| !value.is_null())
-        .map(|value| {
-            value
-                .as_u64()
-                .ok_or_else(|| invalid(format!("{path}.{key}: expected a nonnegative integer")))
-        })
-        .transpose()
-}
-
-fn flag(fields: &Map<String, Value>, path: &str, key: &str) -> DecodeResult<bool> {
-    section_field(fields, key)
-        .filter(|value| !value.is_null())
-        .map(|value| {
-            value
-                .as_bool()
-                .ok_or_else(|| invalid(format!("{path}.{key}: expected a boolean")))
-        })
-        .transpose()
-        .map(Option::unwrap_or_default)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -631,7 +581,11 @@ mod tests {
             "obfs": {"type": "gecko", "password": "another secret"},
         });
         let OutboundKind::Hysteria2 { server, options } =
-            outbound(input.as_object().unwrap(), "outbounds[0]").unwrap()
+            serde_json::from_value::<super::super::OutboundInput>(input)
+                .unwrap()
+                .build(0)
+                .unwrap()
+                .kind
         else {
             panic!("expected a Hysteria 2 outbound");
         };

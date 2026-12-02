@@ -49,7 +49,7 @@ struct ConfigArgs {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Check configuration syntax and merging (defaults to config.json).
+    /// Check configuration syntax, merging, and field types (defaults to config.json).
     Check(ConfigArgs),
     /// Run a SOCKS5 or HTTP proxy (defaults to config.json).
     Run(ConfigArgs),

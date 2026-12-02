@@ -17,10 +17,13 @@ cheeze-transport = { path = "../cheeze-transport" }
 http = "1"
 httparse = "1"
 ipnet = "2"
+indexmap = { version = "2", features = ["serde"] }
 base64 = "0.22"
 
 
 quic-parser = { version = "0.1.5", default-features = false, features = ["aws-lc-rs"] }
+serde = { version = "1", features = ["derive"] }
+serde_path_to_error = "0.1"
 serde_json = { version = "1", features = ["preserve_order"] }
 tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }

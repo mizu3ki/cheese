@@ -540,7 +540,7 @@ mod tests {
                 {"type":"http","tag":"exit","server":"proxy.test","server_port":8080,"detour":"entry"}
             ]
         }"#).unwrap();
-        let configs = crate::config::decode_outbounds(config.document()).unwrap();
+        let configs = config.outbounds().to_vec();
         let graph = Outbounds::new(configs, Some(&config)).unwrap();
         let target = Destination::Domain("peer.test".into(), 443);
         let tcp = graph
@@ -613,7 +613,7 @@ mod tests {
         ]}"#,
         )
         .unwrap();
-        let configs = crate::config::decode_outbounds(config.document()).unwrap();
+        let configs = config.outbounds().to_vec();
         let outbounds = Outbounds::new(configs, Some(&config)).unwrap();
         let exit = outbounds.index(Some("exit")).unwrap();
         assert!(outbounds.0.entries[exit].stream().is_ok());

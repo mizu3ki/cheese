@@ -17,15 +17,17 @@ mod srs;
 
 use std::{borrow::Borrow, error::Error, fmt, net::IpAddr};
 
+use serde::Deserialize;
 use serde_json::{Map, Value};
 
-pub use action::{Action, ActionKind};
+pub use action::{Action, ActionKind, ActionParameters};
 pub use dns_response::{DnsRecord, DnsResponse, PredefinedResponse};
 pub use dns_scheduler::{DnsCursor, DnsDecision, DnsQueryId, DnsStep};
 pub use fields::{DnsQueryType, Network};
 use matcher::Matcher;
 pub use metadata::{Interface, InterfaceKind, NetworkMetadata, ProcessMetadata};
-use options::{RuleSection, object, string};
+use options::RuleInput;
+pub use options::{RuleSection, RuleSetOptions};
 pub use rule_set::RuleSetSource;
 use rule_set::RuleSets;
 
@@ -144,12 +146,35 @@ impl RuleProgram {
         kind: RuleKind,
         sources: &[(&str, RuleSetSource<'_>)],
     ) -> Result<Self, CompileError> {
+        let document = canonicalize_rule_document(config.borrow().clone());
+        let (options, definitions) = match kind {
+            RuleKind::Route => {
+                let input: RouteDocument = deserialize_rule_document(document)?;
+                let route = input.route.unwrap_or_default();
+                (route.options, route.definitions)
+            }
+            RuleKind::Dns => {
+                let input: DnsDocument = deserialize_rule_document(document)?;
+                (
+                    input.dns.unwrap_or_default(),
+                    input.route.unwrap_or_default(),
+                )
+            }
+        };
+        Self::from_rules(&options, &definitions, kind, sources)
+    }
+
+    /// Compiles one typed rule section with the supplied rule-set declarations.
+    pub fn from_rules(
+        options: &RuleSection,
+        definitions: &RuleSetOptions,
+        kind: RuleKind,
+        sources: &[(&str, RuleSetSource<'_>)],
+    ) -> Result<Self, CompileError> {
         let section = kind.section();
-        let document = config.borrow();
-        let options = RuleSection::decode(document, kind)?;
-        let mut rule_sets = RuleSets::from_document(document, sources)?;
+        let mut rule_sets = RuleSets::from_options(definitions, sources)?;
         let rules = options
-            .rules
+            .rules()
             .iter()
             .enumerate()
             .map(|(index, value)| {
@@ -169,7 +194,7 @@ impl RuleProgram {
         tracing::debug!(section, rules = rules.len(), "compiled rule program");
         Ok(Self {
             rules,
-            final_tag: options.final_tag.map(str::to_owned),
+            final_tag: options.final_tag().map(str::to_owned),
             legacy_dns,
             kind,
             has_race,
@@ -312,6 +337,50 @@ impl<'a> RuleCursor<'a> {
     }
 }
 
+#[derive(Deserialize)]
+struct RouteDocument {
+    route: Option<RouteDocumentSection>,
+}
+
+#[derive(Default, Deserialize)]
+struct RouteDocumentSection {
+    #[serde(flatten)]
+    options: RuleSection,
+    #[serde(flatten)]
+    definitions: RuleSetOptions,
+}
+
+#[derive(Deserialize)]
+struct DnsDocument {
+    route: Option<RuleSetOptions>,
+    dns: Option<RuleSection>,
+}
+
+fn canonicalize_rule_document(document: Map<String, Value>) -> Value {
+    Value::Object(
+        document
+            .into_iter()
+            .map(|(key, value)| {
+                let key = key.to_ascii_lowercase();
+                let value = match value {
+                    Value::Object(fields) if matches!(key.as_str(), "route" | "dns") => {
+                        config_json::canonicalize_section(fields)
+                    }
+                    value => value,
+                };
+                (key, value)
+            })
+            .collect(),
+    )
+}
+
+fn deserialize_rule_document<T: serde::de::DeserializeOwned>(
+    document: Value,
+) -> Result<T, CompileError> {
+    serde_path_to_error::deserialize(document)
+        .map_err(|error| CompileError::new(error.path().to_string(), error.inner().to_string()))
+}
+
 fn normalized_domain(context: &MatchContext<'_>) -> Option<String> {
     context
         .domain
@@ -335,22 +404,15 @@ struct Rule {
 
 impl Rule {
     fn compile(
-        value: &Value,
+        rule: &RuleInput,
         kind: RuleKind,
         path: &str,
         rule_sets: &mut RuleSets<'_>,
     ) -> Result<Self, CompileError> {
-        let fields = object(value).map_err(|error| CompileError::new(path, error))?;
         let mut action =
-            Action::compile(fields, kind).map_err(|error| CompileError::new(path, error))?;
-        let matcher = Matcher::compile(
-            fields,
-            Some(kind),
-            Some(action.kind()),
-            path,
-            rule_sets,
-            &[],
-        )?;
+            Action::compile(rule, kind).map_err(|error| CompileError::new(path, error))?;
+        let matcher =
+            Matcher::compile(rule, Some(kind), Some(action.kind()), path, rule_sets, &[])?;
         action.set_response_tag(matcher.response_tag());
         Ok(Self { matcher, action })
     }

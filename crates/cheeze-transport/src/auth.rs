@@ -5,6 +5,7 @@ use subtle::ConstantTimeEq;
 /// Username/password credentials shared by SOCKS5 and HTTP Basic authentication.
 ///
 /// The password is omitted from the `Debug` representation.
+#[derive(Clone)]
 pub struct Credentials {
     /// Username presented to the proxy.
     pub username: String,

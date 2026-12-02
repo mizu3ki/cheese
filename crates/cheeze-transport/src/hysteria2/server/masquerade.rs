@@ -23,7 +23,7 @@ const PROXY_TIMEOUT: Duration = Duration::from_secs(20);
 const BODY_LIMIT: usize = 16 * 1024 * 1024;
 
 /// How to answer HTTP/3 requests that do not authenticate as Hysteria 2.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub enum Masquerade {
     /// Sends the built-in HTTP 404 response.
     #[default]

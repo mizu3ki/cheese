@@ -32,6 +32,7 @@ pub struct Server {
 }
 
 /// Password credential and routing identity for an accepted Hysteria 2 user.
+#[derive(Clone)]
 pub struct User {
     /// Name made available to routing for authenticated requests.
     pub name: String,
@@ -48,7 +49,7 @@ impl std::fmt::Debug for User {
 }
 
 /// Authentication, masquerade, and QUIC settings for a Hysteria 2 inbound.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct ServerOptions {
     /// Accepted users. The first matching password supplies the routing identity.
     pub users: Vec<User>,

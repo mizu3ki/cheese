@@ -1,16 +1,14 @@
 use std::time::Duration;
 
+use crate::config::input::{Unsupported, present, reject_extra};
 use cheeze_transport::tcp::Destination;
-use serde_json::{Map, Value};
+use serde::Deserialize;
 
-use super::{
-    DecodeResult, DomainResolverConfig, decode_domain_resolver, invalid, object, section_field,
-    server_with_port, string, validate_fields,
-};
+use super::{DecodeResult, DomainResolverConfig, ResolverInput, ServerInput, invalid, resolver};
 
 const DEFAULT_INTERVAL: Duration = Duration::from_secs(30 * 60);
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct NtpConfig {
     pub server: Destination,
     pub interval: Duration,
@@ -18,67 +16,37 @@ pub(crate) struct NtpConfig {
     pub resolver: Option<DomainResolverConfig>,
 }
 
-impl NtpConfig {
-    pub fn decode(document: &Map<String, Value>) -> DecodeResult<Option<Self>> {
-        let Some(value) = section_field(document, "ntp").filter(|value| !value.is_null()) else {
-            return Ok(None);
-        };
-        let fields = object(value, "ntp")?;
-        if !flag(fields, "enabled")? {
+#[derive(Deserialize)]
+pub(in crate::config) struct NtpInput {
+    enabled: Option<bool>,
+    #[serde(flatten)]
+    server: ServerInput,
+    interval: Option<String>,
+    detour: Option<String>,
+    domain_resolver: Option<ResolverInput>,
+    write_to_system: Option<bool>,
+    #[serde(flatten)]
+    extra: Unsupported,
+}
+
+impl NtpInput {
+    pub(in crate::config) fn build(self) -> DecodeResult<Option<NtpConfig>> {
+        if !self.enabled.unwrap_or_default() {
             return Ok(None);
         }
-        validate_fields(
-            fields,
-            "ntp",
-            &[
-                "enabled",
-                "server",
-                "server_port",
-                "interval",
-                "detour",
-                "domain_resolver",
-                "write_to_system",
-            ],
-        )?;
-        if flag(fields, "write_to_system")? {
+        reject_extra(self.extra, "ntp")?;
+        if self.write_to_system.unwrap_or_default() {
             return Err(invalid("ntp.write_to_system: unsupported option"));
         }
-        let port = match section_field(fields, "server_port") {
-            None | Some(Value::Null) => 123,
-            Some(value) => value
-                .as_u64()
-                .and_then(|number| u16::try_from(number).ok())
-                .ok_or_else(|| invalid("ntp.server_port: expected a port"))?,
-        };
-        let server = server_with_port(fields, "ntp", Some(if port == 0 { 123 } else { port }))?;
-        let interval = match text(fields, "interval")? {
-            None | Some("") => DEFAULT_INTERVAL,
-            Some(value) => parse_interval(value).ok_or_else(|| {
-                invalid("ntp.interval: expected a nonnegative duration such as 30m")
-            })?,
-        };
-        Ok(Some(Self {
-            server,
+        let interval = parse_interval(self.interval.as_deref().unwrap_or_default())
+            .ok_or_else(|| invalid("ntp.interval: expected a nonnegative duration such as 30m"))?;
+        Ok(Some(NtpConfig {
+            server: self.server.destination("ntp", Some(123))?,
             interval,
-            detour: text(fields, "detour")?
-                .filter(|tag| !tag.is_empty())
-                .map(str::to_owned),
-            resolver: decode_domain_resolver(fields, "ntp")?,
+            detour: present(self.detour),
+            resolver: resolver(self.domain_resolver, "ntp.domain_resolver")?,
         }))
     }
-}
-
-fn flag(fields: &Map<String, Value>, key: &str) -> DecodeResult<bool> {
-    match section_field(fields, key) {
-        None | Some(Value::Null) => Ok(false),
-        Some(value) => value
-            .as_bool()
-            .ok_or_else(|| invalid(format!("ntp.{key}: expected a boolean"))),
-    }
-}
-
-fn text<'a>(fields: &'a Map<String, Value>, key: &str) -> DecodeResult<Option<&'a str>> {
-    string(fields, key).map_err(|error| invalid(format!("ntp.{error}")))
 }
 
 fn parse_interval(value: &str) -> Option<Duration> {
@@ -104,7 +72,7 @@ mod tests {
             r#"{"ntp":{"enabled":true,"server":"127.0.0.1","interval":"1m2.5s"}}"#,
         )
         .unwrap();
-        let ntp = NtpConfig::decode(config.document()).unwrap().unwrap();
+        let ntp = config.ntp().unwrap();
         assert_eq!(
             ntp.server,
             Destination::Ip("127.0.0.1:123".parse().unwrap())

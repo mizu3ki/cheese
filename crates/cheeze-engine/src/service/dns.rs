@@ -5,7 +5,6 @@ mod server;
 use std::{io, net::IpAddr};
 
 use cheeze_dns::{ExchangeOptions, Message, Resolver, ResponseCache, Strategy};
-use serde_json::{Map, Value};
 
 use super::{invalid, outbound::Outbounds};
 use mapping::{FakeIp, Reverse};
@@ -13,7 +12,7 @@ use server::Server;
 pub(super) use server::local_resolver;
 use std::sync::Arc;
 
-use crate::config::{DomainResolverConfig, domain_resolver, parse_domain_strategy, section_field};
+use crate::config::DomainResolverConfig;
 
 tokio::task_local! { static DNS_PATH: Vec<String>; }
 
@@ -30,24 +29,12 @@ pub(super) struct DnsRuntime {
 
 impl DnsRuntime {
     pub fn new(config: &crate::config::Config) -> io::Result<Self> {
-        let default_resolver = section_field(config.document(), "route")
-            .and_then(Value::as_object)
-            .map(|route| domain_resolver(route, "default_domain_resolver", "route"))
-            .transpose()
-            .map_err(invalid)?
-            .flatten();
-        let empty = Map::new();
-        let section = match section_field(config.document(), "dns") {
-            None | Some(Value::Null) => &empty,
-            Some(value) => value
-                .as_object()
-                .ok_or_else(|| invalid("dns: expected an object"))?,
-        };
-        let reverse = section_field(section, "reverse_mapping")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-            .then(Reverse::default);
-        let servers = decode_servers(section)?;
+        let options = config.dns();
+        let servers = options
+            .servers
+            .iter()
+            .map(|(tag, server)| Ok((tag.clone(), Server::from_config(server)?)))
+            .collect::<io::Result<Vec<_>>>()?;
         let mut fake_ips = servers.iter().filter_map(|(_, server)| match server {
             Server::FakeIp(store) => Some(store.clone()),
             _ => None,
@@ -56,29 +43,18 @@ impl DnsRuntime {
         if fake_ips.next().is_some() {
             return Err(invalid("only one FakeIP DNS server is supported"));
         }
-        let rules = cheeze_rules::RuleProgram::from_config(config, cheeze_rules::RuleKind::Dns)
+        let rules = config
+            .compile_rules(cheeze_rules::RuleKind::Dns)
             .map_err(invalid)?;
-        let final_server = section_field(section, "final")
-            .and_then(Value::as_str)
-            .filter(|tag| !tag.is_empty())
-            .map(str::to_owned);
-        let strategy = match section_field(section, "strategy") {
-            None | Some(Value::Null) => Strategy::default(),
-            Some(Value::String(value)) if value.is_empty() => Strategy::default(),
-            Some(value) => value
-                .as_str()
-                .and_then(parse_domain_strategy)
-                .ok_or_else(|| invalid("dns.strategy: invalid DNS strategy"))?,
-        };
         let runtime = Self {
             policy: cheeze_dns::Policy::new(rules),
             servers,
-            strategy,
-            final_server,
-            default_resolver,
+            strategy: options.strategy,
+            final_server: options.rules.final_tag().map(str::to_owned),
+            default_resolver: config.default_domain_resolver().cloned(),
             fake_ip,
-            reverse,
-            cache: cache_config::decode(config, section)?,
+            reverse: options.reverse_mapping.then(Reverse::default),
+            cache: cache_config::open(config)?,
         };
         if let Some(resolver) = &runtime.default_resolver {
             runtime.validate_tag(&resolver.server)?;
@@ -309,8 +285,7 @@ impl DnsRuntime {
                         !matches!(
                             action.kind(),
                             cheeze_rules::ActionKind::Route | cheeze_rules::ActionKind::Evaluate
-                        ) || !self
-                            .is_fake_ip(action.parameters().get("server").and_then(Value::as_str))
+                        ) || !self.is_fake_ip(action.parameters().server.as_deref())
                     },
                 )
                 .await
@@ -339,28 +314,4 @@ impl DnsRuntime {
         }
         Ok(response)
     }
-}
-
-fn decode_servers(section: &Map<String, Value>) -> io::Result<Vec<(String, Server)>> {
-    let mut servers = Vec::new();
-    let entries = match section_field(section, "servers") {
-        None | Some(Value::Null) => &[][..],
-        Some(Value::Array(entries)) => entries,
-        _ => return Err(invalid("dns.servers: expected an array")),
-    };
-    for (index, value) in entries.iter().enumerate() {
-        let fields = value
-            .as_object()
-            .ok_or_else(|| invalid(format!("dns.servers[{index}]: expected an object")))?;
-        let tag = section_field(fields, "tag")
-            .and_then(Value::as_str)
-            .filter(|tag| !tag.is_empty())
-            .map_or_else(|| index.to_string(), str::to_owned);
-        if servers.iter().any(|(known, _)| known == &tag) {
-            return Err(invalid(format!("duplicate DNS server tag {tag:?}")));
-        }
-        let transport = Server::decode(fields, &tag)?;
-        servers.push((tag, transport));
-    }
-    Ok(servers)
 }

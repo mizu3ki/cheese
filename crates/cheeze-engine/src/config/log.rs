@@ -1,8 +1,6 @@
 use std::{error::Error, fmt, path::PathBuf};
 
-use serde_json::Value;
-
-use super::section_field;
+use serde::Deserialize;
 
 /// Settings for the engine's optional text logging dispatcher.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -18,16 +16,19 @@ pub struct LogConfig {
 }
 
 /// Severity threshold for formatted tracing events.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
 pub enum LogLevel {
     /// Emit trace events and above. This is the default.
     #[default]
+    #[serde(alias = "")]
     Trace,
     /// Emit debug events and above.
     Debug,
     /// Emit informational events and above.
     Info,
     /// Emit warnings and errors.
+    #[serde(alias = "warning")]
     Warn,
     /// Emit errors only.
     Error,
@@ -51,47 +52,26 @@ pub enum LogOutput {
     File(PathBuf),
 }
 
-impl LogConfig {
-    pub(super) fn decode(value: Option<&Value>) -> Result<Self, LogConfigError> {
-        let fields = match value {
-            None | Some(Value::Null) => return Ok(Self::default()),
-            Some(Value::Object(fields)) => fields,
-            _ => return Err(LogConfigError::expected("log", "an object")),
-        };
-        let get = |name| section_field(fields, name).filter(|value| !value.is_null());
-        let boolean = |name, path| match get(name) {
-            None => Ok(false),
-            Some(value) => value
-                .as_bool()
-                .ok_or_else(|| LogConfigError::expected(path, "a boolean")),
-        };
-        let string = |name, path| match get(name) {
-            None => Ok(""),
-            Some(value) => value
-                .as_str()
-                .ok_or_else(|| LogConfigError::expected(path, "a string")),
-        };
-        let level = match string("level", "log.level")? {
-            "" | "trace" => LogLevel::Trace,
-            "debug" => LogLevel::Debug,
-            "info" => LogLevel::Info,
-            "warn" | "warning" => LogLevel::Warn,
-            "error" => LogLevel::Error,
-            "fatal" => LogLevel::Fatal,
-            "panic" => LogLevel::Panic,
-            name => return Err(LogConfigError::UnknownLevel(name.to_owned())),
-        };
-        let output = match string("output", "log.output")? {
-            "" | "stderr" => LogOutput::Stderr,
-            "stdout" => LogOutput::Stdout,
-            path => LogOutput::File(path.into()),
-        };
-        Ok(Self {
-            disabled: boolean("disabled", "log.disabled")?,
-            level,
-            output,
-            timestamp: boolean("timestamp", "log.timestamp")?,
-        })
+#[derive(Default, Deserialize)]
+pub(super) struct LogInput {
+    disabled: Option<bool>,
+    level: Option<LogLevel>,
+    output: Option<String>,
+    timestamp: Option<bool>,
+}
+
+impl From<LogInput> for LogConfig {
+    fn from(input: LogInput) -> Self {
+        Self {
+            disabled: input.disabled.unwrap_or_default(),
+            level: input.level.unwrap_or_default(),
+            output: match input.output.as_deref() {
+                None | Some("" | "stderr") => LogOutput::Stderr,
+                Some("stdout") => LogOutput::Stdout,
+                Some(path) => LogOutput::File(path.into()),
+            },
+            timestamp: input.timestamp.unwrap_or_default(),
+        }
     }
 }
 
@@ -107,12 +87,6 @@ pub enum LogConfigError {
     },
     /// The supplied threshold name is unsupported.
     UnknownLevel(String),
-}
-
-impl LogConfigError {
-    fn expected(path: &'static str, expected: &'static str) -> Self {
-        Self::ExpectedType { path, expected }
-    }
 }
 
 impl fmt::Display for LogConfigError {
@@ -150,7 +124,7 @@ mod tests {
     }
 
     #[test]
-    fn decodes_defaults_and_reports_invalid_fields_only_when_requested() {
+    fn decodes_defaults_and_reports_invalid_fields_during_load() {
         for source in [
             "{}",
             r#"{"LOG":null}"#,
@@ -161,10 +135,8 @@ mod tests {
                 LogConfig::default()
             );
         }
-        let config = Config::parse(r#"{"log":{"disabled":"true"}}"#).unwrap();
-        assert_eq!(
-            config.log_config().unwrap_err().to_string(),
-            "log.disabled: expected a boolean"
-        );
+        let error = Config::parse(r#"{"log":{"disabled":"true"}}"#).unwrap_err();
+        assert!(error.to_string().contains("log.disabled"));
+        assert!(error.to_string().contains("expected a boolean"));
     }
 }

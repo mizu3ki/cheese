@@ -7,6 +7,7 @@ use std::{
 use serde_json::{Map, Value};
 
 use super::Config;
+use super::service::ServiceConfigError;
 
 /// Failure to combine configuration documents in path order.
 #[derive(Debug)]
@@ -22,11 +23,14 @@ pub enum MergeError {
     },
     /// Serialization of the merged document failed.
     Serialize(serde_json::Error),
+    /// The merged document does not match the configuration schema.
+    InvalidConfig(ServiceConfigError),
 }
 
 impl fmt::Display for MergeError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::InvalidConfig(error) => error.fmt(formatter),
             Self::NoInputs => formatter.write_str("no configuration documents to merge"),
             Self::ExpectedObject {
                 source_path,
@@ -48,13 +52,14 @@ impl Error for MergeError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Serialize(error) => Some(error),
+            Self::InvalidConfig(error) => Some(error),
             _ => None,
         }
     }
 }
 
 pub(super) fn merge<'a, P: AsRef<Path>>(
-    configs: impl IntoIterator<Item = (P, &'a Config)>,
+    configs: impl IntoIterator<Item = (P, &'a Map<String, Value>)>,
 ) -> Result<Config, MergeError> {
     let mut configs: Vec<_> = configs.into_iter().collect();
     // Compare the original path spellings, as the CLI does before merging.
@@ -62,9 +67,9 @@ pub(super) fn merge<'a, P: AsRef<Path>>(
         .sort_by(|(left, _), (right, _)| left.as_ref().as_os_str().cmp(right.as_ref().as_os_str()));
     let mut configs = configs.into_iter();
     let (_, first) = configs.next().ok_or(MergeError::NoInputs)?;
-    let mut document = first.document.clone();
+    let mut document = first.clone();
     for (path, config) in configs {
-        merge_object(&mut document, &config.document).map_err(|keys| {
+        merge_object(&mut document, config).map_err(|keys| {
             let mut pointer = String::new();
             for key in keys.into_iter().rev() {
                 pointer.push('/');
@@ -81,7 +86,7 @@ pub(super) fn merge<'a, P: AsRef<Path>>(
 
     let mut source = serde_json::to_string_pretty(&document).map_err(MergeError::Serialize)?;
     source.push('\n');
-    Ok(Config { source, document })
+    Config::from_document(source, document).map_err(MergeError::InvalidConfig)
 }
 
 fn merge_object<'a>(
@@ -145,10 +150,12 @@ mod tests {
 
     #[test]
     fn merges_in_path_order_and_generates_parseable_json() {
-        let base =
-            Config::parse(r#"{"log":{"level":"info"},"outbounds":[{"tag":"base"}]}"#).unwrap();
+        let base = Config::parse(
+            r#"{"log":{"level":"info"},"outbounds":[{"type":"direct","tag":"base"}]}"#,
+        )
+        .unwrap();
         let extra = Config::parse(
-            r#"{"log":{"level":"debug","timestamp":true},"outbounds":[{"tag":"extra"}]}"#,
+            r#"{"log":{"level":"debug","timestamp":true},"outbounds":[{"type":"direct","tag":"extra"}]}"#,
         )
         .unwrap();
         let empty = Config::parse("null").unwrap();
@@ -166,13 +173,16 @@ mod tests {
         );
         assert_eq!(
             merged.document()["outbounds"],
-            json!([{"tag":"base"},{"tag":"extra"}])
+            json!([{"type":"direct","tag":"base"},{"type":"direct","tag":"extra"}])
         );
         assert_eq!(
             Config::parse(merged.source()).unwrap().document(),
             merged.document()
         );
-        assert_eq!(base.document()["outbounds"], json!([{"tag":"base"}]));
+        assert_eq!(
+            base.document()["outbounds"],
+            json!([{"type":"direct","tag":"base"}])
+        );
     }
 
     #[test]

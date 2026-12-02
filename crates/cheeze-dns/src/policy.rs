@@ -229,11 +229,7 @@ async fn finish(
 ) -> io::Result<Message> {
     match action.map(Action::kind) {
         Some(ActionKind::Reject) => {
-            if action
-                .and_then(|rule| rule.parameters().get("method"))
-                .and_then(|value| value.as_str())
-                == Some("drop")
-            {
+            if action.and_then(|rule| rule.parameters().method.as_deref()) == Some("drop") {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "DNS query dropped by rule",
@@ -275,8 +271,7 @@ fn prepare(
     server: &(impl Fn(Option<&str>) -> io::Result<Resolver> + Sync),
 ) -> io::Result<Exchange> {
     let tag = action
-        .and_then(|action| action.parameters().get("server"))
-        .and_then(|value| value.as_str())
+        .and_then(|action| action.parameters().server.as_deref())
         .or(fallback);
     let mut exchange = Exchange {
         server: server(tag)?,
@@ -284,30 +279,26 @@ fn prepare(
         strategy: None,
     };
     for option in options.iter().copied().chain(action) {
-        for (key, value) in option.parameters() {
-            if value.is_null() {
-                continue;
-            }
-            match key.as_str() {
-                "rewrite_ttl" => {
-                    exchange.options.rewrite_ttl = Some(
-                        value
-                            .as_u64()
-                            .and_then(|n| u32::try_from(n).ok())
-                            .ok_or_else(|| invalid("invalid DNS rewrite_ttl"))?,
-                    )
-                }
-                "strategy" => {
-                    exchange.strategy = parse_strategy(value.as_str().unwrap_or_default())
-                }
-                "disable_cache" => {
-                    exchange.options.disable_cache |= value
-                        .as_bool()
-                        .ok_or_else(|| invalid("invalid DNS disable_cache value"))?;
-                }
-                "tag" | "server" | "race" | "speculative" | "disable_optimistic_cache" => {}
-                _ => return Err(invalid(format!("unsupported DNS action option {key}"))),
-            }
+        let fields = option.parameters();
+        if let Some(key) = fields.keys().find(|key| {
+            !matches!(
+                *key,
+                "tag"
+                    | "server"
+                    | "race"
+                    | "speculative"
+                    | "disable_optimistic_cache"
+                    | "rewrite_ttl"
+                    | "strategy"
+                    | "disable_cache"
+            )
+        }) {
+            return Err(invalid(format!("unsupported DNS action option {key}")));
+        }
+        exchange.options.rewrite_ttl = fields.rewrite_ttl.or(exchange.options.rewrite_ttl);
+        exchange.options.disable_cache |= fields.disable_cache.unwrap_or_default();
+        if let Some(strategy) = fields.strategy.as_deref() {
+            exchange.strategy = parse_strategy(strategy);
         }
     }
     Ok(exchange)

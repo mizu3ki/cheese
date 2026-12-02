@@ -1,12 +1,12 @@
 use std::{borrow::Cow, collections::HashMap, sync::Arc};
 
-use serde_json::{Map, Value};
+use serde::Deserialize;
 
-use crate::config_json::{self, section_field};
+use crate::config_json;
 
-use super::options::{list, optional_rules};
+use super::options::{List, RuleInput, RuleSetOptions};
 use super::srs::AdGuard;
-use super::{CompileError, Matcher, object, string};
+use super::{CompileError, Matcher};
 
 /// Caller-provided contents of a local or remote rule set.
 #[derive(Clone, Copy, Debug)]
@@ -19,26 +19,29 @@ pub enum RuleSetSource<'a> {
 
 #[derive(Default)]
 struct LoadedSet<'a> {
-    values: Cow<'a, [Value]>,
+    values: Cow<'a, [RuleInput]>,
     adguard: Vec<Arc<AdGuard>>,
 }
 
-#[derive(Clone, Copy)]
-struct RuleSetConfig<'a> {
-    kind: RuleSetKind<'a>,
-    fields: &'a Map<String, Value>,
+#[derive(Deserialize)]
+pub(super) struct RuleSetConfig {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    tag: Option<List<String>>,
+    rules: Option<Vec<RuleInput>>,
+    path: Option<String>,
+    url: Option<String>,
+    format: Option<String>,
 }
 
-#[derive(Clone, Copy)]
-enum RuleSetKind<'a> {
-    Inline,
-    Local,
-    Remote,
-    Unsupported(&'a str),
+#[derive(Deserialize)]
+struct SourceDocument {
+    version: u64,
+    rules: Option<Vec<RuleInput>>,
 }
 
 enum RuleSetContent<'a> {
-    Inline(&'a [Value]),
+    Inline(&'a [RuleInput]),
     External(RuleSetFormat<'a>),
 }
 
@@ -59,44 +62,35 @@ impl<'a> RuleSetFormat<'a> {
     }
 }
 
-impl<'a> RuleSetConfig<'a> {
-    fn decode(value: &'a Value) -> Result<(Self, Vec<&'a str>), String> {
-        let fields = object(value)?;
-        let tags = tags(fields.get("tag"))?;
-        let kind = match string(fields, "type")?.unwrap_or_default() {
-            "" | "inline" => RuleSetKind::Inline,
-            "local" => RuleSetKind::Local,
-            "remote" => RuleSetKind::Remote,
-            name => RuleSetKind::Unsupported(name),
-        };
-        if tags.is_empty() || tags.iter().any(|tag| tag.is_empty()) {
+impl RuleSetConfig {
+    fn tags(&self) -> Result<&[String], String> {
+        let tags = List::slice(self.tag.as_ref());
+        if tags.is_empty() || tags.iter().any(String::is_empty) {
             return Err("missing rule-set tag".into());
         }
-        if tags.len() > 1 && matches!(kind, RuleSetKind::Inline) {
+        if tags.len() > 1 && matches!(self.kind.as_deref(), None | Some("" | "inline")) {
             return Err("inline rule-set does not support multiple tags".into());
         }
-        Ok((Self { kind, fields }, tags))
+        Ok(tags)
     }
 
-    // A declaration's content is decoded when a rule references its tag.
-    fn content(self) -> Result<RuleSetContent<'a>, String> {
-        let locator = match self.kind {
-            RuleSetKind::Inline => {
-                let rules = optional_rules(self.fields.get("rules"))?;
+    fn content(&self) -> Result<RuleSetContent<'_>, String> {
+        let (locator, path) = match self.kind.as_deref().unwrap_or_default() {
+            "" | "inline" => {
+                let rules = self.rules.as_deref().unwrap_or_default();
                 if rules.is_empty() {
                     return Err("empty inline rule-set".into());
                 }
                 return Ok(RuleSetContent::Inline(rules));
             }
-            RuleSetKind::Local => "path",
-            RuleSetKind::Remote => "url",
-            RuleSetKind::Unsupported(name) => {
-                return Err(format!("unsupported rule-set type {name:?}"));
-            }
+            "local" => ("path", self.path.as_deref()),
+            "remote" => ("url", self.url.as_deref()),
+            name => return Err(format!("unsupported rule-set type {name:?}")),
         };
-        let path =
-            string(self.fields, locator)?.ok_or_else(|| format!("missing rule-set {locator}"))?;
-        let format = string(self.fields, "format")?
+        let path = path.ok_or_else(|| format!("missing rule-set {locator}"))?;
+        let format = self
+            .format
+            .as_deref()
             .filter(|format| !format.is_empty())
             .map(|format| match format {
                 "source" => RuleSetFormat::Source,
@@ -111,33 +105,30 @@ impl<'a> RuleSetConfig<'a> {
 
 #[derive(Default)]
 pub(super) struct RuleSets<'a> {
-    definitions: HashMap<&'a str, (usize, RuleSetConfig<'a>)>,
+    definitions: HashMap<&'a str, (usize, &'a RuleSetConfig)>,
     compiled: HashMap<&'a str, Arc<[Matcher]>>,
     sources: &'a [(&'a str, RuleSetSource<'a>)],
 }
 
 impl<'a> RuleSets<'a> {
-    pub(super) fn from_document(
-        document: &'a Map<String, Value>,
+    pub(super) fn from_options(
+        options: &'a RuleSetOptions,
         sources: &'a [(&'a str, RuleSetSource<'a>)],
     ) -> Result<Self, CompileError> {
-        let definitions = section_field(document, "route")
-            .and_then(Value::as_object)
-            .and_then(|route| section_field(route, "rule_set"));
-        let definitions = optional_rules(definitions)
-            .map_err(|error| CompileError::new("route.rule_set", error))?;
+        let definitions = options.definitions();
         let mut result = Self {
             sources,
             ..Self::default()
         };
-        for (index, value) in definitions.iter().enumerate() {
+        for (index, definition) in definitions.iter().enumerate() {
             let path = format!("route.rule_set[{index}]");
-            let (definition, tags) =
-                RuleSetConfig::decode(value).map_err(|error| CompileError::new(&path, error))?;
+            let tags = definition
+                .tags()
+                .map_err(|error| CompileError::new(&path, error))?;
             for tag in tags {
                 if result
                     .definitions
-                    .insert(tag, (index, definition))
+                    .insert(tag.as_str(), (index, definition))
                     .is_some()
                 {
                     return Err(CompileError::new(
@@ -183,8 +174,7 @@ impl<'a> RuleSets<'a> {
             .enumerate()
             .map(|(index, value)| {
                 let path = format!("{path}.rules[{index}]");
-                let fields = object(value).map_err(|error| CompileError::new(&path, error))?;
-                Matcher::compile(fields, None, None, &path, self, &loaded.adguard)
+                Matcher::compile(value, None, None, &path, self, &loaded.adguard)
             })
             .collect::<Result<Vec<_>, _>>()?
             .into();
@@ -202,11 +192,13 @@ impl<'a> RuleSets<'a> {
         let values = match (format, source) {
             (RuleSetFormat::Source, RuleSetSource::Json(source)) => {
                 let document = config_json::parse(source).map_err(|error| error.to_string())?;
-                let version = section_field(&document, "version").and_then(Value::as_u64);
-                if !matches!(version, Some(1..=5)) {
+                let document: SourceDocument =
+                    serde_path_to_error::deserialize(config_json::canonicalize_section(document))
+                        .map_err(|error| error.to_string())?;
+                if !(1..=5).contains(&document.version) {
                     return Err("expected rule-set JSON version 1 through 5".into());
                 }
-                optional_rules(section_field(&document, "rules"))?.to_vec()
+                document.rules.unwrap_or_default()
             }
             (RuleSetFormat::Binary, RuleSetSource::Srs(data)) => {
                 let decoded = super::srs::decode(data)?;
@@ -238,15 +230,4 @@ fn guess_format(locator: &str) -> Option<RuleSetFormat<'static>> {
     } else {
         None
     }
-}
-
-pub(super) fn tags(value: Option<&Value>) -> Result<Vec<&str>, String> {
-    value.map_or_else(
-        || Ok(Vec::new()),
-        |value| {
-            list(value, |tag| {
-                tag.as_str().ok_or_else(|| "expected a string tag".into())
-            })
-        },
-    )
 }

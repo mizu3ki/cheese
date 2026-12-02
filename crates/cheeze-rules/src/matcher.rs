@@ -1,18 +1,22 @@
 use std::{net::IpAddr, ops::RangeInclusive, sync::Arc};
 
 use ipnet::IpNet;
-use serde_json::{Map, Value};
 
 use super::dns_response::{ResponseBinding, ResponsePredicate};
 use super::metadata::MetadataPredicate;
-use super::options::{
-    LogicalMode, RuleConditionOptions, RuleShape, TextField, TextMatchOptions, list,
-    optional_rules, text,
-};
-use super::srs::{ADGUARD_FIELD, AdGuard};
-use super::{
-    ActionKind, CompileError, DnsQueryType, MatchContext, Network, RuleKind, RuleSets, object,
-};
+use super::options::{Code, List, RuleInput};
+use super::srs::AdGuard;
+use super::{ActionKind, CompileError, DnsQueryType, MatchContext, Network, RuleKind, RuleSets};
+
+#[derive(Debug)]
+enum TextField {
+    Inbound,
+    Protocol,
+    AuthUser,
+    Domain,
+    DomainSuffix,
+    DomainKeyword,
+}
 
 #[derive(Debug)]
 pub(super) struct Matcher {
@@ -41,7 +45,7 @@ enum Condition {
 
 impl Matcher {
     pub(super) fn compile(
-        fields: &Map<String, Value>,
+        rule: &RuleInput,
         kind: Option<RuleKind>,
         action: Option<ActionKind>,
         path: &str,
@@ -49,46 +53,39 @@ impl Matcher {
         adguard: &[Arc<AdGuard>],
     ) -> Result<Self, CompileError> {
         let local_error = |error: String| CompileError::new(path, error);
-        let options = RuleConditionOptions::decode(fields).map_err(local_error)?;
+        let logical = rule.is_logical().map_err(local_error)?;
         let mut binding = None;
         let mut accept_empty = false;
-        let condition = match options.shape {
-            RuleShape::Default => {
-                if kind == Some(RuleKind::Dns) {
-                    binding = ResponseBinding::compile(fields.get("match_response"))
-                        .map_err(local_error)?;
-                    accept_empty = fields
-                        .get("rule_set_ip_cidr_accept_empty")
-                        .map(super::metadata::boolean)
-                        .transpose()
-                        .map_err(local_error)?
-                        .unwrap_or(false);
-                }
-                let mut groups =
-                    Groups::compile(fields, kind, action, adguard).map_err(local_error)?;
-                if kind == Some(RuleKind::Dns)
-                    && binding.is_none()
-                    && groups.requires_response_record()
-                {
-                    return Err(CompileError::new(
-                        path,
-                        "DNS response record fields require match_response",
-                    ));
-                }
-                if kind.is_some() {
-                    groups.rule_sets =
-                        RuleSetMatch::compile(fields, path, rule_sets, accept_empty)?;
-                }
-                if action.is_none() && groups.is_empty() && binding.is_none() {
-                    return Err(CompileError::new(path, "missing nested rule conditions"));
-                }
-                Condition::Default(Box::new(groups))
+        let condition = if logical {
+            compile_logical(rule, kind, action, path, rule_sets, adguard)?
+        } else {
+            if kind == Some(RuleKind::Dns) {
+                binding = ResponseBinding::compile(rule.conditions.match_response.as_ref())
+                    .map_err(local_error)?;
+                accept_empty = rule
+                    .conditions
+                    .rule_set_ip_cidr_accept_empty
+                    .unwrap_or_default();
             }
-            RuleShape::Logical => compile_logical(fields, kind, action, path, rule_sets, adguard)?,
+            let mut groups = Groups::compile(rule, kind, action, adguard).map_err(local_error)?;
+            if kind == Some(RuleKind::Dns) && binding.is_none() && groups.requires_response_record()
+            {
+                return Err(CompileError::new(
+                    path,
+                    "DNS response record fields require match_response",
+                ));
+            }
+            if kind.is_some() {
+                groups.rule_sets = RuleSetMatch::compile(rule, path, rule_sets, accept_empty)?;
+            }
+            if action.is_none() && groups.is_empty() && binding.is_none() {
+                return Err(CompileError::new(path, "missing nested rule conditions"));
+            }
+            Condition::Default(Box::new(groups))
         };
         Ok(Self {
             condition,
-            invert: options.invert,
+            invert: rule.invert.unwrap_or_default(),
             binding,
             accept_empty,
         })
@@ -252,48 +249,39 @@ impl Matcher {
 }
 
 fn compile_logical(
-    fields: &Map<String, Value>,
+    rule: &RuleInput,
     kind: Option<RuleKind>,
     action: Option<ActionKind>,
     path: &str,
     rule_sets: &mut RuleSets<'_>,
     adguard: &[Arc<AdGuard>],
 ) -> Result<Condition, CompileError> {
-    for key in fields.keys() {
-        if !structural_field(key, kind, action) && !matches!(key.as_str(), "mode" | "rules") {
-            return Err(CompileError::new(
-                path,
-                format!("unsupported logical rule field {key:?}"),
-            ));
-        }
+    if let Some(key) = rule.body_keys(kind, action).first() {
+        return Err(CompileError::new(
+            path,
+            format!("unsupported logical rule field {key:?}"),
+        ));
     }
-    let children =
-        optional_rules(fields.get("rules")).map_err(|error| CompileError::new(path, error))?;
+    let children = rule.rules.as_deref().unwrap_or_default();
     if children.is_empty() {
         return Err(CompileError::new(path, "missing logical sub-rules"));
     }
     let children = children
         .iter()
         .enumerate()
-        .map(|(index, value)| {
+        .map(|(index, rule)| {
             let child_path = format!("{path}.rules[{index}]");
-            let fields = object(value).map_err(|error| CompileError::new(&child_path, error))?;
-            Matcher::compile(fields, kind, None, &child_path, rule_sets, adguard)
+            Matcher::compile(rule, kind, None, &child_path, rule_sets, adguard)
         })
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(
-        match LogicalMode::decode(fields).map_err(|error| CompileError::new(path, error))? {
-            LogicalMode::And => Condition::And(children),
-            LogicalMode::Or => Condition::Or(children),
-        },
-    )
-}
-
-fn structural_field(key: &str, kind: Option<RuleKind>, action: Option<ActionKind>) -> bool {
-    matches!(key, "type" | "invert")
-        || kind
-            .zip(action)
-            .is_some_and(|(kind, action)| key == "action" || action.accepts_parameter(kind, key))
+    match rule.mode.as_deref() {
+        Some("and") => Ok(Condition::And(children)),
+        Some("or") => Ok(Condition::Or(children)),
+        _ => Err(CompileError::new(
+            path,
+            "logical mode must be 'and' or 'or'",
+        )),
+    }
 }
 
 #[derive(Debug, Default)]
@@ -309,31 +297,35 @@ struct Groups {
 
 impl Groups {
     fn compile(
-        fields: &Map<String, Value>,
+        rule: &RuleInput,
         kind: Option<RuleKind>,
         action: Option<ActionKind>,
         adguard: &[Arc<AdGuard>],
     ) -> Result<Self, String> {
         let mut groups = Self::default();
-        for (key, value) in fields {
-            if structural_field(key, kind, action)
-                || kind.is_some()
-                    && matches!(key.as_str(), "rule_set" | "rule_set_ip_cidr_match_source")
+        if rule.mode.is_some() || rule.rules.is_some() {
+            return Err("default rules do not support mode or sub-rules".into());
+        }
+        if let Some(index) = rule.adguard {
+            let matcher = adguard.get(index).ok_or("invalid binary domain matcher")?;
+            groups
+                .destination_address
+                .push(Predicate::AdGuard(Arc::clone(matcher)));
+        }
+        for key in rule.body_keys(kind, action) {
+            if kind.is_some() && matches!(key, "rule_set" | "rule_set_ip_cidr_match_source")
                 || kind == Some(RuleKind::Dns)
-                    && matches!(
-                        key.as_str(),
-                        "match_response" | "rule_set_ip_cidr_accept_empty"
-                    )
+                    && matches!(key, "match_response" | "rule_set_ip_cidr_accept_empty")
             {
                 continue;
             }
-            let predicate = Predicate::compile(key, value, kind, adguard)
-                .map_err(|error| format!("{key}: {error}"))?;
+            let predicate =
+                Predicate::compile(key, rule, kind).map_err(|error| format!("{key}: {error}"))?;
             if predicate.is_empty() {
                 continue;
             }
-            let group = match key.as_str() {
-                "domain" | "domain_suffix" | "domain_keyword" | "domain_regex" | ADGUARD_FIELD => {
+            let group = match key {
+                "domain" | "domain_suffix" | "domain_keyword" | "domain_regex" => {
                     &mut groups.destination_address
                 }
                 "ip_cidr" | "ip_is_private" | "ip_accept_any" => &mut groups.destination_cidr,
@@ -491,23 +483,16 @@ struct RuleSetMatch {
 
 impl RuleSetMatch {
     fn compile(
-        fields: &Map<String, Value>,
+        rule: &RuleInput,
         path: &str,
         rule_sets: &mut RuleSets<'_>,
         accept_empty: bool,
     ) -> Result<Option<Self>, CompileError> {
-        let tags = super::rule_set::tags(fields.get("rule_set"))
-            .map_err(|error| CompileError::new(path, format!("rule_set: {error}")))?;
-        let match_source = match fields.get("rule_set_ip_cidr_match_source") {
-            None | Some(Value::Null) => false,
-            Some(Value::Bool(value)) => *value,
-            _ => {
-                return Err(CompileError::new(
-                    path,
-                    "rule_set_ip_cidr_match_source: expected a boolean",
-                ));
-            }
-        };
+        let tags = List::slice(rule.conditions.rule_set.as_ref());
+        let match_source = rule
+            .conditions
+            .rule_set_ip_cidr_match_source
+            .unwrap_or_default();
         if tags.is_empty() {
             return Ok(None);
         }
@@ -581,55 +566,72 @@ enum Predicate {
 }
 
 impl Predicate {
-    fn compile(
-        key: &str,
-        value: &Value,
-        kind: Option<RuleKind>,
-        adguard: &[Arc<AdGuard>],
-    ) -> Result<Self, String> {
+    fn compile(key: &str, rule: &RuleInput, kind: Option<RuleKind>) -> Result<Self, String> {
+        let fields = &rule.conditions;
         if kind == Some(RuleKind::Dns)
-            && let Some(predicate) = ResponsePredicate::compile(key, value)?
+            && let Some(predicate) = ResponsePredicate::compile(key, fields)?
         {
             return Ok(Self::Response(predicate));
         }
-        if let Some(predicate) = MetadataPredicate::compile(key, value, kind)? {
+        if let Some(predicate) = MetadataPredicate::compile(key, rule, kind)? {
             return Ok(Self::Metadata(predicate));
         }
-        if let Some(TextMatchOptions { field, values }) =
-            TextMatchOptions::decode(key, value, kind)?
-        {
+        if let Some((field, values)) = text_condition(key, fields, kind)? {
             return Ok(Self::Text(field, values));
         }
         match key {
-            ADGUARD_FIELD if !adguard.is_empty() => value
-                .as_u64()
-                .and_then(|index| usize::try_from(index).ok())
-                .and_then(|index| adguard.get(index))
-                .cloned()
-                .map(Self::AdGuard)
-                .ok_or_else(|| "invalid binary domain matcher".into()),
-            "network" => Ok(Self::Network(list(value, |value| {
-                text(value).map(Network::from)
-            })?)),
-            "source_ip_cidr" => Ok(Self::Ip {
-                source: true,
-                prefixes: list(value, prefix)?,
-            }),
-            "ip_cidr" => Ok(Self::Ip {
-                source: false,
-                prefixes: list(value, prefix)?,
-            }),
-            "source_port" | "port" => Ok(Self::Port {
-                source: key == "source_port",
-                ranges: list(value, |value| integer(value).map(|port| port..=port))?,
-            }),
-            "source_port_range" | "port_range" => Ok(Self::Port {
-                source: key == "source_port_range",
-                ranges: list(value, port_range)?,
-            }),
-            "query_type" if kind != Some(RuleKind::Route) => {
-                Ok(Self::QueryType(list(value, query_type)?))
+            "inbound" | "protocol" | "auth_user" => Err("unsupported headless match field".into()),
+            "network" => Ok(Self::Network(
+                List::slice(fields.network.as_ref())
+                    .iter()
+                    .map(|name| Network::from(name.as_str()))
+                    .collect(),
+            )),
+            "source_ip_cidr" | "ip_cidr" => {
+                let source = key == "source_ip_cidr";
+                let values = if source {
+                    &fields.source_ip_cidr
+                } else {
+                    &fields.ip_cidr
+                };
+                let prefixes = List::slice(values.as_ref())
+                    .iter()
+                    .map(|value| prefix(value))
+                    .collect::<Result<_, _>>()?;
+                Ok(Self::Ip { source, prefixes })
             }
+            "source_port" | "port" => {
+                let source = key == "source_port";
+                let values = if source {
+                    &fields.source_port
+                } else {
+                    &fields.port
+                };
+                let ranges = List::slice(values.as_ref())
+                    .iter()
+                    .map(|&port| port..=port)
+                    .collect();
+                Ok(Self::Port { source, ranges })
+            }
+            "source_port_range" | "port_range" => {
+                let source = key == "source_port_range";
+                let values = if source {
+                    &fields.source_port_range
+                } else {
+                    &fields.port_range
+                };
+                let ranges = List::slice(values.as_ref())
+                    .iter()
+                    .map(|value| port_range(value))
+                    .collect::<Result<_, _>>()?;
+                Ok(Self::Port { source, ranges })
+            }
+            "query_type" if kind != Some(RuleKind::Route) => Ok(Self::QueryType(
+                List::slice(fields.query_type.as_ref())
+                    .iter()
+                    .map(query_type)
+                    .collect::<Result<_, _>>()?,
+            )),
             _ => Err("unsupported match field".into()),
         }
     }
@@ -715,6 +717,32 @@ impl TextField {
     }
 }
 
+fn text_condition(
+    key: &str,
+    fields: &super::options::Conditions,
+    kind: Option<RuleKind>,
+) -> Result<Option<(TextField, Vec<String>)>, String> {
+    let text = match key {
+        "inbound" if kind.is_some() => Some((TextField::Inbound, &fields.inbound)),
+        "protocol" if kind.is_some() => Some((TextField::Protocol, &fields.protocol)),
+        "auth_user" if kind.is_some() => Some((TextField::AuthUser, &fields.auth_user)),
+        "domain" => Some((TextField::Domain, &fields.domain)),
+        "domain_suffix" => Some((TextField::DomainSuffix, &fields.domain_suffix)),
+        "domain_keyword" => Some((TextField::DomainKeyword, &fields.domain_keyword)),
+        _ => None,
+    };
+    if let Some((field, input)) = text {
+        let values = List::slice(input.as_ref());
+        if matches!(field, TextField::Domain | TextField::DomainSuffix)
+            && values.iter().any(String::is_empty)
+        {
+            return Err("empty domain is not supported".into());
+        }
+        return Ok(Some((field, values.to_vec())));
+    }
+    Ok(None)
+}
+
 fn domain_suffix(domain: &str, suffix: &str) -> bool {
     if suffix.starts_with('.') {
         domain.ends_with(suffix)
@@ -726,23 +754,14 @@ fn domain_suffix(domain: &str, suffix: &str) -> bool {
     }
 }
 
-fn integer(value: &Value) -> Result<u16, String> {
-    value
-        .as_u64()
-        .and_then(|number| u16::try_from(number).ok())
-        .ok_or_else(|| "expected an unsigned 16-bit integer".into())
-}
-
-pub(super) fn prefix(value: &Value) -> Result<IpNet, String> {
-    let value = text(value)?;
+pub(super) fn prefix(value: &str) -> Result<IpNet, String> {
     value
         .parse::<IpNet>()
         .or_else(|_| value.parse::<IpAddr>().map(IpNet::from))
         .map_err(|_| format!("invalid IP or CIDR {value:?}"))
 }
 
-fn port_range(value: &Value) -> Result<RangeInclusive<u16>, String> {
-    let value = text(value)?;
+fn port_range(value: &str) -> Result<RangeInclusive<u16>, String> {
     let invalid = || format!("invalid port range {value:?}");
     let (start, end) = value.split_once(':').ok_or_else(invalid)?;
     let parse_bound = |value: &str, default| {
@@ -759,10 +778,11 @@ fn port_range(value: &Value) -> Result<RangeInclusive<u16>, String> {
     Ok(start..=end)
 }
 
-fn query_type(value: &Value) -> Result<DnsQueryType, String> {
-    let Some(name) = value.as_str() else {
-        return integer(value).map(DnsQueryType::from);
-    };
-    DnsQueryType::from_name(name)
-        .ok_or_else(|| format!("unsupported DNS query type name {name:?}; use its numeric code"))
+fn query_type(value: &Code<u16>) -> Result<DnsQueryType, String> {
+    match value {
+        Code::Number(code) => Ok((*code).into()),
+        Code::Name(name) => DnsQueryType::from_name(name).ok_or_else(|| {
+            format!("unsupported DNS query type name {name:?}; use its numeric code")
+        }),
+    }
 }

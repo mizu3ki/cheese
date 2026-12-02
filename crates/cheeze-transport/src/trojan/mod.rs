@@ -47,7 +47,7 @@ impl fmt::Debug for Key {
 }
 
 /// An accepted Trojan credential and its corresponding routing identity.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct User {
     /// User name passed to routing after authentication. An empty name is treated as absent.
     pub name: String,
@@ -58,7 +58,7 @@ pub struct User {
 /// Targets for connections whose initial bytes fail Trojan authentication.
 /// When an ALPN is negotiated and the ALPN map is nonempty, only a
 /// matching entry selects a target. Otherwise the default target applies.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Fallback {
     /// Fallback used when no ALPN was negotiated or the ALPN map is empty.
     pub default: Option<Destination>,

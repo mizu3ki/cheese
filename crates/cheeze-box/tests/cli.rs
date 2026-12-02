@@ -69,3 +69,41 @@ async fn fetch_through_socks_and_two_trojans_checks_each_tls_identity() {
     origin.served().await;
     server.stop().await;
 }
+
+#[tokio::test]
+async fn check_merges_configuration_before_validating_its_fields() {
+    let work = tempfile::tempdir().unwrap();
+    let first = work.path().join("01-valid.json");
+    let second = work.path().join("02-shadowed.json");
+    std::fs::write(&first, r#"{"log":{"disabled":true}}"#).unwrap();
+    std::fs::write(
+        &second,
+        r#"{"log":{"disabled":"invalid when used"},"outbounds":[{"type":"direct"}]}"#,
+    )
+    .unwrap();
+
+    let alone = Command::new(CHEEZE_BOX)
+        .arg("check")
+        .arg("-c")
+        .arg(&second)
+        .output()
+        .await
+        .unwrap();
+    assert!(!alone.status.success());
+    assert!(String::from_utf8_lossy(&alone.stderr).contains("log.disabled"));
+
+    let merged = Command::new(CHEEZE_BOX)
+        .arg("check")
+        .arg("-c")
+        .arg(&second)
+        .arg("-c")
+        .arg(&first)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        merged.status.success(),
+        "{}",
+        String::from_utf8_lossy(&merged.stderr)
+    );
+}

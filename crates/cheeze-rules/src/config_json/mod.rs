@@ -4,6 +4,7 @@ mod syntax;
 
 use std::{error::Error, fmt};
 
+use serde::Deserialize;
 use serde_json::{Map, Value};
 
 /// Parses JSON with comments and trailing commas. Top-level null is empty.
@@ -24,9 +25,51 @@ pub fn section_field<'a>(fields: &'a Map<String, Value>, name: &str) -> Option<&
         .map(|(_, value)| value)
 }
 
+/// A JSON field that accepts one value or an array of values.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+pub enum OneOrMany<T> {
+    /// A single value.
+    One(T),
+    /// Values in input order.
+    Many(Vec<T>),
+}
+
+impl<T> OneOrMany<T> {
+    /// Borrows the values. An absent field contains no values.
+    pub fn slice(input: Option<&Self>) -> &[T] {
+        match input {
+            None => &[],
+            Some(Self::One(value)) => std::slice::from_ref(value),
+            Some(Self::Many(values)) => values,
+        }
+    }
+
+    /// Consumes the values. An absent field produces an empty vector.
+    pub fn into_vec(input: Option<Self>) -> Vec<T> {
+        match input {
+            None => Vec::new(),
+            Some(Self::One(value)) => vec![value],
+            Some(Self::Many(values)) => values,
+        }
+    }
+}
+
+/// Applies ASCII-insensitive field names to a single configuration section.
+pub(crate) fn canonicalize_section(fields: Map<String, Value>) -> Value {
+    Value::Object(
+        fields
+            .into_iter()
+            .map(|(key, value)| (key.to_ascii_lowercase(), value))
+            .collect(),
+    )
+}
+
 /// Error parsing a sing-box JSON configuration or source rule set.
 #[derive(Debug)]
 pub enum ParseError {
+    /// The JSON object does not match the typed configuration schema.
+    Config(String),
     /// Invalid JSON or a top-level value other than an object or null.
     Json(serde_json::Error),
     /// An opening block comment delimiter had no matching closing delimiter.
@@ -42,6 +85,7 @@ impl fmt::Display for ParseError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Json(error) => error.fmt(formatter),
+            Self::Config(message) => formatter.write_str(message),
             Self::UnterminatedBlockComment { line, column } => {
                 write!(
                     formatter,
@@ -56,7 +100,7 @@ impl Error for ParseError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Json(error) => Some(error),
-            Self::UnterminatedBlockComment { .. } => None,
+            Self::Config(_) | Self::UnterminatedBlockComment { .. } => None,
         }
     }
 }

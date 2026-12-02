@@ -1,46 +1,81 @@
 //! Reading sing-box configuration documents.
 //!
-//! This entry point parses the document syntax. Field decoding and engine
-//! validation are separate steps that can build on this representation.
+//! Sources are normalized and merged before deserialization. The runtime
+//! receives typed settings and builds services and rule programs from them.
 
+mod dns;
 mod duration;
+mod input;
 mod log;
 mod merge;
 mod service;
 
+use serde::{Deserialize, de::IgnoredAny};
 use std::{borrow::Borrow, path::Path};
 
 pub use cheeze_rules::config_json::ParseError;
-pub(crate) use cheeze_rules::config_json::section_field;
+use cheeze_rules::config_json::section_field;
+pub(crate) use dns::DnsServer;
 
 pub(crate) use duration::parse_duration;
 pub use log::{LogConfig, LogConfigError, LogLevel, LogOutput};
 pub use merge::MergeError;
 use serde_json::{Map, Value};
+pub(crate) use service::NtpConfig;
 pub use service::{
     DomainResolverConfig, DomainStrategy, Hysteria2Inbound, Hysteria2Outbound, InboundConfig,
     InboundKind, InboundTlsConfig, OutboundConfig, OutboundKind, OutboundTlsConfig, ServiceConfig,
     ServiceConfigError, Socks5Network, TrojanInbound, TrojanOutbound,
 };
-pub(crate) use service::{
-    NtpConfig, decode_outbounds, dns_exchange_options, domain_resolver, parse_domain_strategy,
-    route_final,
-};
+
+#[derive(Deserialize)]
+struct ConfigInput {
+    log: Option<log::LogInput>,
+    inbounds: Option<Vec<service::InboundInput>>,
+    outbounds: Option<Vec<service::OutboundInput>>,
+    endpoints: Option<Vec<IgnoredAny>>,
+    dns: Option<dns::DnsInput>,
+    route: Option<RouteInput>,
+    ntp: Option<service::NtpInput>,
+    experimental: Option<dns::ExperimentalInput>,
+}
+
+#[derive(Default, Deserialize)]
+struct RouteInput {
+    #[serde(flatten)]
+    rules: cheeze_rules::RuleSection,
+    #[serde(flatten)]
+    rule_sets: cheeze_rules::RuleSetOptions,
+    default_domain_resolver: Option<service::ResolverInput>,
+}
 
 /// A configuration object and its original text, including comments.
-#[derive(Debug)]
 pub struct Config {
     source: String,
     document: Map<String, Value>,
+    log: LogConfig,
+    service: ServiceConfig,
+    ntp: Option<NtpConfig>,
+    dns: dns::DnsConfig,
+    route: cheeze_rules::RuleSection,
+    rule_sets: cheeze_rules::RuleSetOptions,
+    default_domain_resolver: Option<DomainResolverConfig>,
+    cache_file: Option<dns::CacheFile>,
+}
+
+impl std::fmt::Debug for Config {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("Config").finish_non_exhaustive()
+    }
 }
 
 impl Config {
-    /// Parses a JSON object with sing-box comments and trailing commas.
+    /// Parses and validates typed settings from a JSON object with sing-box syntax.
     /// A top-level JSON null is treated as an empty configuration.
     pub fn parse(source: impl Into<String>) -> Result<Self, ParseError> {
         let source = source.into();
         let document = cheeze_rules::config_json::parse(&source)?;
-        Ok(Self { source, document })
+        Self::from_document(source, document).map_err(|error| ParseError::Config(error.to_string()))
     }
 
     /// Merges parsed configurations in lexical order of their supplied paths.
@@ -50,7 +85,114 @@ impl Config {
     pub fn merge<'a, P: AsRef<Path>>(
         configs: impl IntoIterator<Item = (P, &'a Self)>,
     ) -> Result<Self, MergeError> {
-        merge::merge(configs)
+        merge::merge(
+            configs
+                .into_iter()
+                .map(|(path, config)| (path, &config.document)),
+        )
+    }
+
+    /// Reads one or more named source strings, merging before field validation.
+    pub fn parse_files<P: AsRef<Path>>(sources: Vec<(P, String)>) -> Result<Self, String> {
+        let mut sources = sources;
+        if sources.len() == 1
+            && let Some((path, source)) = sources.pop()
+        {
+            return Self::parse(source)
+                .map_err(|error| format!("decode config at {}: {error}", path.as_ref().display()));
+        }
+        let documents = sources
+            .into_iter()
+            .map(|(path, source)| {
+                let document = cheeze_rules::config_json::parse(source).map_err(|error| {
+                    format!("decode config at {}: {error}", path.as_ref().display())
+                })?;
+                Ok::<_, String>((path, document))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        merge::merge(documents.iter().map(|(path, document)| (path, document)))
+            .map_err(|error| format!("merge configuration: {error}"))
+    }
+
+    fn from_document(
+        source: String,
+        document: Map<String, Value>,
+    ) -> Result<Self, ServiceConfigError> {
+        use service::invalid;
+        let input: ConfigInput =
+            serde_path_to_error::deserialize(input::canonicalize_fields(document.clone()))
+                .map_err(|error| invalid(error.to_string()))?;
+        if input
+            .endpoints
+            .is_some_and(|endpoints| !endpoints.is_empty())
+        {
+            return Err(invalid("endpoints are not supported by the proxy service"));
+        }
+        let inbounds = input
+            .inbounds
+            .unwrap_or_default()
+            .into_iter()
+            .enumerate()
+            .map(|(index, input)| input.build(index))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut tags = std::collections::HashSet::new();
+        for (index, inbound) in inbounds.iter().enumerate() {
+            if !tags.insert(&inbound.tag) {
+                return Err(invalid(format!(
+                    "inbounds[{index}].tag: duplicate inbound tag {:?}",
+                    inbound.tag
+                )));
+            }
+        }
+        let outbounds = input
+            .outbounds
+            .unwrap_or_default()
+            .into_iter()
+            .enumerate()
+            .map(|(index, input)| input.build(index))
+            .collect::<Result<_, _>>()?;
+        let route = input.route.unwrap_or_default();
+        let dns = input.dns.unwrap_or_default().build()?;
+        let cache_file = if dns.disable_cache {
+            None
+        } else {
+            input
+                .experimental
+                .and_then(|experimental| experimental.cache_file)
+                .filter(|file| file.enabled == Some(true) && file.store_dns == Some(true))
+                .map(|file| {
+                    Ok(dns::CacheFile {
+                        namespace: cache_namespace(
+                            &document,
+                            file.cache_id.as_deref().unwrap_or_default(),
+                        )?,
+                        path: file.path.filter(|path| !path.as_os_str().is_empty()),
+                    })
+                })
+                .transpose()?
+        };
+        Ok(Self {
+            source,
+            document,
+            log: input.log.unwrap_or_default().into(),
+            service: ServiceConfig {
+                inbounds,
+                outbounds,
+            },
+            ntp: input
+                .ntp
+                .map(service::NtpInput::build)
+                .transpose()?
+                .flatten(),
+            dns,
+            route: route.rules,
+            rule_sets: route.rule_sets,
+            default_domain_resolver: service::resolver(
+                route.default_domain_resolver,
+                "route.default_domain_resolver",
+            )?,
+            cache_file,
+        })
     }
 
     /// Returns the input text verbatim for parsed configurations, or the
@@ -64,16 +206,64 @@ impl Config {
         &self.document
     }
 
-    /// Decodes the log section when a host is ready to configure logging.
+    /// Returns the validated logging settings.
     pub fn log_config(&self) -> Result<LogConfig, LogConfigError> {
-        LogConfig::decode(section_field(&self.document, "log"))
+        Ok(self.log.clone())
     }
 
-    /// Decodes the settings for proxy listeners and outbounds.
+    /// Returns validated proxy settings for a service with at least one inbound.
     /// The runtime resolves outbound detour tags when assembling its graph.
     pub fn service_config(&self) -> Result<ServiceConfig, ServiceConfigError> {
-        ServiceConfig::decode(&self.document)
+        if self.service.inbounds.is_empty() {
+            return Err(service::invalid("expected at least one inbound"));
+        }
+        Ok(self.service.clone())
     }
+    pub(crate) fn outbounds(&self) -> &[OutboundConfig] {
+        &self.service.outbounds
+    }
+    pub(crate) fn ntp(&self) -> Option<&NtpConfig> {
+        self.ntp.as_ref()
+    }
+    pub(crate) fn dns(&self) -> &dns::DnsConfig {
+        &self.dns
+    }
+    pub(crate) fn route_final(&self) -> Option<&str> {
+        self.route.final_tag()
+    }
+    pub(crate) fn default_domain_resolver(&self) -> Option<&DomainResolverConfig> {
+        self.default_domain_resolver.as_ref()
+    }
+    pub(crate) fn cache_file(&self) -> Option<&dns::CacheFile> {
+        self.cache_file.as_ref()
+    }
+    pub(crate) fn compile_rules(
+        &self,
+        kind: cheeze_rules::RuleKind,
+    ) -> Result<cheeze_rules::RuleProgram, cheeze_rules::CompileError> {
+        let rules = match kind {
+            cheeze_rules::RuleKind::Route => &self.route,
+            cheeze_rules::RuleKind::Dns => &self.dns.rules,
+        };
+        cheeze_rules::RuleProgram::from_rules(rules, &self.rule_sets, kind, &[])
+    }
+}
+
+fn cache_namespace(document: &Map<String, Value>, id: &str) -> Result<Vec<u8>, ServiceConfigError> {
+    let empty = Map::new();
+    let dns = section_field(document, "dns")
+        .and_then(Value::as_object)
+        .unwrap_or(&empty);
+    // Include the original upstream and detour options for cache compatibility.
+    serde_json::to_vec(&(
+        id,
+        dns,
+        section_field(document, "outbounds"),
+        section_field(document, "route")
+            .and_then(Value::as_object)
+            .and_then(|route| section_field(route, "default_domain_resolver")),
+    ))
+    .map_err(|error| service::invalid(format!("DNS cache namespace: {error}")))
 }
 
 impl Borrow<Map<String, Value>> for Config {
@@ -154,16 +344,52 @@ mod tests {
     }
 
     #[test]
-    fn accepts_well_formed_documents_with_unvalidated_fields() {
-        for source in [
-            r#"{"unknown":true}"#,
-            r#"{"outbounds":[{"type":"unknown"}]}"#,
-            r#"{"outbounds":[{"type":"direct","tag":"dup"},{"type":"direct","tag":"dup"}]}"#,
-            r#"{"dns":{"servers":[{"tag":"local","address":"local"}]}}"#,
-            r#"{"route":{"rules":[{"type":"logical","mode":"and","rules":[{"outbound":"direct"}]}]}}"#,
-            r#"{"log":{"disabled":"true"}}"#,
+    fn validates_all_supported_sections_when_reading_the_configuration() {
+        assert!(Config::parse(r#"{"unknown":true}"#).is_ok());
+        for (source, path) in [
+            (r#"{"outbounds":[{"type":"unknown"}]}"#, "outbounds[0]"),
+            (
+                r#"{"dns":{"servers":[{"tag":"local","address":"local"}]}}"#,
+                "dns.servers[0]",
+            ),
+            (r#"{"log":{"disabled":"true"}}"#, "log.disabled"),
+            (
+                r#"{"route":{"rules":[{"port":"80","outbound":"direct"}]}}"#,
+                "route",
+            ),
+            (r#"{"ntp":{"enabled":"true"}}"#, "ntp.enabled"),
         ] {
-            assert!(Config::parse(source).is_ok(), "rejected {source}");
+            let error = Config::parse(source).unwrap_err().to_string();
+            assert!(error.contains(path), "{source}: {error}");
+        }
+    }
+
+    #[test]
+    fn compiles_typed_rules_and_shared_rule_sets_from_one_configuration() {
+        use cheeze_rules::{ActionKind, MatchContext, RuleKind, Step};
+
+        let config = Config::parse(
+            r#"{
+            "ROUTE": {
+                "RULE_SET": [{"tag":"set","rules":[{"domain":"fixture.test"}]}],
+                "RULES": [{"rule_set":"set","outbound":"exit"}],
+                "FINAL":"direct"
+            },
+            "DNS": {"RULES": [{"rule_set":"set","server":"local"}]}
+        }"#,
+        )
+        .unwrap();
+        let context = MatchContext {
+            domain: Some("fixture.test"),
+            ..Default::default()
+        };
+        assert_eq!(config.route_final(), Some("direct"));
+        for kind in [RuleKind::Route, RuleKind::Dns] {
+            let program = config.compile_rules(kind).unwrap();
+            let Some(Step::Match { action, .. }) = program.cursor().advance(&context) else {
+                panic!("expected a matched rule for {kind:?}");
+            };
+            assert_eq!(action.kind(), ActionKind::Route);
         }
     }
 

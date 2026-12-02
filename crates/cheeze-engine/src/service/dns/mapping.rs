@@ -8,10 +8,8 @@ use std::{
 
 use cheeze_dns::{Message, RData, Record, RecordType};
 use ipnet::IpNet;
-use serde_json::{Map, Value};
 
 use super::invalid;
-use crate::config::section_field;
 
 pub(super) struct FakeIp {
     v4: Option<Mutex<Pool>>,
@@ -53,9 +51,9 @@ fn advance(ip: IpAddr) -> Option<IpAddr> {
 }
 
 impl FakeIp {
-    pub fn decode(fields: &Map<String, Value>) -> io::Result<Self> {
-        let v4 = pool(fields, "inet4_range", true)?;
-        let v6 = pool(fields, "inet6_range", false)?;
+    pub fn new(v4: Option<IpNet>, v6: Option<IpNet>) -> io::Result<Self> {
+        let v4 = v4.map(|range| pool(range, "inet4_range")).transpose()?;
+        let v6 = v6.map(|range| pool(range, "inet6_range")).transpose()?;
         if v4.is_none() && v6.is_none() {
             return Err(invalid("FakeIP requires inet4_range or inet6_range"));
         }
@@ -108,37 +106,27 @@ impl FakeIp {
     }
 }
 
-fn pool(fields: &Map<String, Value>, name: &str, ipv4: bool) -> io::Result<Option<Mutex<Pool>>> {
-    let Some(value) = section_field(fields, name).filter(|value| !value.is_null()) else {
-        return Ok(None);
-    };
-    let range = value
-        .as_str()
-        .and_then(|value| value.parse::<IpNet>().ok())
-        .filter(|range| range.addr().is_ipv4() == ipv4)
-        .ok_or_else(|| invalid(format!("FakeIP {name}: invalid prefix")))?;
+fn pool(range: IpNet, name: &str) -> io::Result<Mutex<Pool>> {
     let first = advance(range.network())
         .and_then(advance)
         .filter(|ip| *ip != range.broadcast() && range.contains(ip))
         .ok_or_else(|| invalid(format!("FakeIP {name}: prefix has no usable addresses")))?;
-    Ok(Some(Mutex::new(Pool {
+    Ok(Mutex::new(Pool {
         range,
         first,
         next: first,
         by_address: HashMap::new(),
         by_name: HashMap::new(),
-    })))
+    }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
     fn fake_ip_reuses_a_mapping_and_updates_both_directions_when_the_pool_wraps() {
-        let fields = json!({"inet4_range": "198.18.0.0/29"});
-        let store = FakeIp::decode(fields.as_object().unwrap()).unwrap();
+        let store = FakeIp::new(Some("198.18.0.0/29".parse().unwrap()), None).unwrap();
         let mut pool = store.v4.as_ref().unwrap().lock().unwrap();
         let first = pool.allocate("first.test");
         assert_eq!(first, "198.18.0.2".parse::<IpAddr>().unwrap());

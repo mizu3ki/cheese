@@ -9,20 +9,19 @@ use hickory_proto::{
         txt::Parser,
     },
 };
-use serde_json::Value;
 
 use super::{
     ActionKind, CompileError, MatchContext, Rule,
     metadata::is_private,
-    options::{list, text},
+    options::{Binding, Code, Conditions, List},
 };
 
 pub(super) fn legacy_mode(rules: &[Rule]) -> Result<bool, CompileError> {
     let uses_strategy = |rule: &Rule| {
         rule.action
             .parameters()
-            .get("strategy")
-            .and_then(Value::as_str)
+            .strategy
+            .as_deref()
             .is_some_and(|name| !name.is_empty())
     };
     let modern = rules.iter().any(|rule| {
@@ -36,8 +35,8 @@ pub(super) fn legacy_mode(rules: &[Rule]) -> Result<bool, CompileError> {
             || rule
                 .action
                 .parameters()
-                .get("disable_optimistic_cache")
-                .is_some_and(|value| *value == true)
+                .disable_optimistic_cache
+                .unwrap_or_default()
     });
     for (index, rule) in rules.iter().enumerate() {
         if modern && (uses_strategy(rule) || rule.matcher.rejects_modern()) {
@@ -91,7 +90,7 @@ pub(super) fn validate_evaluate_order(rules: &[Rule]) -> Result<(), CompileError
             }
         }
         if rule.action.kind() == ActionKind::Evaluate {
-            let tag = super::string(rule.action.parameters(), "tag").map_err(error)?;
+            let tag = rule.action.parameters().tag.as_deref();
             if let Some(tag) = tag.filter(|tag| !tag.is_empty()) {
                 if !named.insert(tag) {
                     return Err(error(format!("duplicate evaluate tag {tag:?}")));
@@ -118,6 +117,7 @@ pub struct DnsResponse<'a> {
 }
 
 /// Owned DNS response contents decoded from a predefined action.
+#[derive(Clone, Debug)]
 pub struct PredefinedResponse {
     /// DNS response code, including extended codes through 4095.
     pub rcode: u16,
@@ -130,20 +130,20 @@ pub struct PredefinedResponse {
 }
 
 impl PredefinedResponse {
-    /// Parses the response code and record sections from a predefined DNS action.
-    /// Omitted fields default to NOERROR and empty sections. Malformed records
-    /// and out-of-range response codes return a descriptive error.
+    /// Clones the response compiled for a predefined DNS action.
+    ///
+    /// Returns an error if the action does not supply a predefined response.
     pub fn from_action(action: &super::Action) -> Result<Self, String> {
-        let fields = action.parameters();
-        let records = |field| {
-            fields
-                .get(field)
-                .map(|value| list(value, parse_record))
-                .transpose()
-                .map(Option::unwrap_or_default)
-        };
+        action
+            .predefined_response()
+            .cloned()
+            .ok_or_else(|| "expected a predefined DNS action".into())
+    }
+
+    pub(super) fn compile(fields: &super::ActionParameters) -> Result<Self, String> {
         let rcode = fields
-            .get("rcode")
+            .rcode
+            .as_ref()
             .map(parse_rcode)
             .transpose()?
             .unwrap_or(0);
@@ -152,9 +152,9 @@ impl PredefinedResponse {
                 .ok()
                 .filter(|code| *code <= 4095)
                 .ok_or_else(|| "invalid predefined response code".to_string())?,
-            answer: records("answer")?,
-            authority: records("ns")?,
-            additional: records("extra")?,
+            answer: records(&fields.answer)?,
+            authority: records(&fields.ns)?,
+            additional: records(&fields.extra)?,
         })
     }
 }
@@ -192,11 +192,11 @@ pub(super) enum ResponseBinding {
 }
 
 impl ResponseBinding {
-    pub(super) fn compile(value: Option<&Value>) -> Result<Option<Self>, String> {
+    pub(super) fn compile(value: Option<&Binding>) -> Result<Option<Self>, String> {
         match value {
-            None | Some(Value::Null | Value::Bool(false)) => Ok(None),
-            Some(Value::Bool(true)) => Ok(Some(Self::Anonymous)),
-            Some(Value::String(tag)) if !tag.is_empty() => Ok(Some(Self::Named(tag.clone()))),
+            None | Some(Binding::Enabled(false)) => Ok(None),
+            Some(Binding::Enabled(true)) => Ok(Some(Self::Anonymous)),
+            Some(Binding::Named(tag)) if !tag.is_empty() => Ok(Some(Self::Named(tag.clone()))),
             _ => Err("match_response: expected a boolean or nonempty tag".into()),
         }
     }
@@ -232,16 +232,20 @@ pub(super) enum ResponsePredicate {
 }
 
 impl ResponsePredicate {
-    pub(super) fn compile(key: &str, value: &Value) -> Result<Option<Self>, String> {
+    pub(super) fn compile(key: &str, fields: &Conditions) -> Result<Option<Self>, String> {
         Ok(Some(match key {
-            "response_rcode" => {
-                Self::Rcode((!value.is_null()).then(|| parse_rcode(value)).transpose()?)
-            }
-            "response_answer" => Self::Answer(list(value, parse_record)?),
-            "response_ns" => Self::Authority(list(value, parse_record)?),
-            "response_extra" => Self::Additional(list(value, parse_record)?),
-            "ip_accept_any" => Self::AnyAddress(super::metadata::boolean(value)?),
-            "ip_is_private" => Self::PrivateAddress(super::metadata::boolean(value)?),
+            "response_rcode" => Self::Rcode(
+                fields
+                    .response_rcode
+                    .as_ref()
+                    .map(parse_rcode)
+                    .transpose()?,
+            ),
+            "response_answer" => Self::Answer(records(&fields.response_answer)?),
+            "response_ns" => Self::Authority(records(&fields.response_ns)?),
+            "response_extra" => Self::Additional(records(&fields.response_extra)?),
+            "ip_accept_any" => Self::AnyAddress(fields.ip_accept_any.unwrap_or_default()),
+            "ip_is_private" => Self::PrivateAddress(fields.ip_is_private.unwrap_or_default()),
             _ => return Ok(None),
         }))
     }
@@ -281,11 +285,18 @@ fn contains_record(expected: &[DnsRecord], actual: &[DnsRecord]) -> bool {
     })
 }
 
-fn parse_rcode(value: &Value) -> Result<i64, String> {
-    if let Some(code) = value.as_i64() {
-        return Ok(code);
-    }
-    let name = text(value)?;
+fn records(input: &Option<List<String>>) -> Result<Vec<DnsRecord>, String> {
+    List::slice(input.as_ref())
+        .iter()
+        .map(|value| parse_record(value))
+        .collect()
+}
+
+fn parse_rcode(value: &Code<i64>) -> Result<i64, String> {
+    let name = match value {
+        Code::Number(code) => return Ok(*code),
+        Code::Name(name) => name.as_str(),
+    };
     Ok(match name {
         "NOERROR" => 0,
         "FORMERR" => 1,
@@ -311,8 +322,7 @@ fn parse_rcode(value: &Value) -> Result<i64, String> {
     })
 }
 
-fn parse_record(value: &Value) -> Result<DnsRecord, String> {
-    let value = text(value)?;
+fn parse_record(value: &str) -> Result<DnsRecord, String> {
     if let Ok(binary) = STANDARD.decode(value.replace(['\r', '\n'], "")) {
         return DnsRecord::read(&mut BinDecoder::new(&binary)).map_err(|error| error.to_string());
     }

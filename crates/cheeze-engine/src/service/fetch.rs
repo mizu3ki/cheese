@@ -1,6 +1,6 @@
 use std::{collections::HashMap, io, sync::Arc};
 
-use cheeze_rules::{Network, RuleKind, RuleProgram};
+use cheeze_rules::{Network, RuleKind};
 use cheeze_transport::{
     http::{self, FetchProtocol},
     stream::{DialOptions, Open, StreamDialer},
@@ -14,7 +14,7 @@ use super::{
     outbound::Outbounds,
     router::{RouteDecision, RouteError, Router, Selection},
 };
-use crate::config::{Config, decode_outbounds, route_final};
+use crate::config::Config;
 
 type HttpClient = http::FetchClient<OutboundDialer>;
 
@@ -89,7 +89,7 @@ impl FetchClient {
         let outbounds = build_outbounds(config)?;
         let tag = outbound
             .filter(|tag| !tag.is_empty())
-            .or(route_final(config.document()).map_err(invalid)?);
+            .or(config.route_final());
         let outbound = outbounds
             .index(tag)
             .ok_or_else(|| invalid(format!("outbound not found: {}", tag.unwrap_or_default())))?;
@@ -109,7 +109,7 @@ impl FetchClient {
 
     /// Evaluates Route rules for each request and every redirected URL.
     pub fn routed(config: &Config) -> io::Result<Self> {
-        let rules = RuleProgram::from_config(config, RuleKind::Route).map_err(invalid)?;
+        let rules = config.compile_rules(RuleKind::Route).map_err(invalid)?;
         let router = Router {
             rules,
             outbounds: build_outbounds(config)?,
@@ -183,7 +183,7 @@ impl Routed {
 
 fn build_outbounds(config: &Config) -> io::Result<Arc<Outbounds>> {
     Ok(Arc::new(Outbounds::new(
-        decode_outbounds(config.document()).map_err(invalid)?,
+        config.outbounds().to_vec(),
         Some(config),
     )?))
 }

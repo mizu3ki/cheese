@@ -2,14 +2,12 @@ use std::{io, net::SocketAddr, sync::Arc};
 
 use cheeze_rules::{Action, ActionKind, MatchContext, Network, RuleProgram, Step};
 use cheeze_transport::tcp::Destination;
-use serde_json::Value;
 
 use super::{
     invalid,
     outbound::Outbounds,
     sniff::{Plan, Sniffed, Sniffer},
 };
-use crate::config::{dns_exchange_options, parse_domain_strategy};
 
 pub(super) struct Router {
     pub rules: RuleProgram,
@@ -70,10 +68,7 @@ impl Router {
                     ActionKind::RouteOptions | ActionKind::Route | ActionKind::Bypass => {
                         apply_options(action, &mut context, &mut resolved)?;
                         if action.kind() != ActionKind::RouteOptions {
-                            break (
-                                action.parameters().get("outbound").and_then(Value::as_str),
-                                Some(index),
-                            );
+                            break (action.parameters().outbound(), Some(index));
                         }
                     }
                     ActionKind::Resolve => {
@@ -172,21 +167,19 @@ impl Router {
         context: &MatchContext<'_>,
     ) -> io::Result<Vec<std::net::IpAddr>> {
         let fields = action.parameters();
-        let server = fields
-            .get("server")
-            .and_then(Value::as_str)
-            .filter(|tag| !tag.is_empty());
+        let server = fields.server.as_deref().filter(|tag| !tag.is_empty());
         let strategy = fields
-            .get("strategy")
-            .and_then(Value::as_str)
+            .strategy
+            .as_deref()
             .filter(|name| !name.is_empty())
             .map(|name| {
-                parse_domain_strategy(name).ok_or_else(|| invalid("invalid route resolve strategy"))
+                cheeze_dns::parse_strategy(name)
+                    .ok_or_else(|| invalid("invalid route resolve strategy"))
             })
             .transpose()?;
         if let Some(key) = fields.keys().find(|key| {
             !matches!(
-                key.as_str(),
+                *key,
                 "server"
                     | "strategy"
                     | "disable_cache"
@@ -202,7 +195,10 @@ impl Router {
                 server,
                 strategy,
                 context,
-                dns_exchange_options(fields, "route.resolve").map_err(invalid)?,
+                cheeze_dns::ExchangeOptions {
+                    disable_cache: fields.disable_cache.unwrap_or_default(),
+                    rewrite_ttl: fields.rewrite_ttl,
+                },
             )
             .await
     }
@@ -344,24 +340,20 @@ fn apply_options<'a>(
     context: &mut MatchContext<'a>,
     resolved: &mut Vec<std::net::IpAddr>,
 ) -> Result<(), RouteError> {
-    for (key, value) in action.parameters() {
-        let supported = match key.as_str() {
-            "outbound" => true,
-            "override_address" => {
-                value.is_null() || value.as_str().is_some_and(|host| !host.contains('\0'))
-            }
-            "override_port" => {
-                value.is_null()
-                    || value
-                        .as_u64()
-                        .is_some_and(|port| u16::try_from(port).is_ok())
-            }
-            _ => false,
-        };
-        if !supported {
-            tracing::debug!(key, "invalid or unsupported TCP route option");
-            return Err(RouteError::Unavailable);
-        }
+    let options = action.parameters();
+    if let Some(key) = options
+        .keys()
+        .find(|key| !matches!(*key, "outbound" | "override_address" | "override_port"))
+    {
+        tracing::debug!(key, "unsupported TCP route option");
+        return Err(RouteError::Unavailable);
+    }
+    if options
+        .override_address
+        .as_ref()
+        .is_some_and(|host| host.contains('\0'))
+    {
+        return Err(RouteError::Unavailable);
     }
     let previous = (context.destination_ip, context.destination_domain);
     action.apply_route_options(context);

@@ -199,10 +199,7 @@ impl<'program, 'response> DnsCursor<'program, 'response> {
                     return Some(DnsStep::Await);
                 }
                 let id = self.start_query();
-                let tag = action
-                    .parameters()
-                    .get("tag")
-                    .and_then(serde_json::Value::as_str);
+                let tag = action.parameters().tag.as_deref();
                 if let Some(tag) = tag.filter(|tag| !tag.is_empty()) {
                     self.named.insert(tag, id);
                 } else {

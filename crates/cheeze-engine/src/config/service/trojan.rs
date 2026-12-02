@@ -1,43 +1,22 @@
-use std::{collections::HashSet, fmt};
-
-use cheeze_tls::{CertificatePins, Versions};
-use cheeze_transport::trojan::{Fallback, Key, User};
-use serde_json::{Map, Value};
-
-use super::{
-    DecodeResult, OutboundKind, Socks5Network, components, enabled_tls, invalid, object,
-    proxy_tls::{PemData, pem, pins},
-    section_field, server, socks_network, string, validate_fields,
+use std::{
+    collections::{HashMap, HashSet},
+    fmt,
 };
 
-pub(super) const INBOUND_FIELDS: &[&str] = &[
-    "type",
-    "tag",
-    "listen",
-    "listen_port",
-    "tls",
-    "users",
-    "fallback",
-    "fallback_for_alpn",
-    "multiplex",
-    "transport",
-];
+use cheeze_tls::Versions;
+use cheeze_transport::trojan::{Fallback, Key, User};
+use serde::Deserialize;
+use serde::de::IgnoredAny;
 
-const OUTBOUND_FIELDS: &[&str] = &[
-    "type",
-    "tag",
-    "server",
-    "server_port",
-    "password",
-    "network",
-    "detour",
-    "domain_resolver",
-    "tls",
-    "multiplex",
-    "transport",
-];
+use super::proxy_tls::{ClientInput, PemData, ServerTlsInput, versions};
+use super::{
+    DecodeResult, NetworkInput, OutboundKind, PasswordUser, ServerInput, Socks5Network, invalid,
+    network_value,
+};
+use crate::config::input::{OneOrMany, Unsupported, reject_extra};
 
 /// Decoded settings for a Trojan listener.
+#[derive(Clone)]
 pub struct TrojanInbound {
     /// Accepted credentials and their routing identities.
     pub users: Vec<User>,
@@ -59,6 +38,7 @@ impl fmt::Debug for TrojanInbound {
 }
 
 /// Decoded settings for a Trojan outbound proxy.
+#[derive(Clone)]
 pub struct TrojanOutbound {
     /// Password-derived credential sent to the Trojan server.
     pub key: Key,
@@ -79,6 +59,7 @@ impl fmt::Debug for TrojanOutbound {
 }
 
 /// TLS settings for a Trojan listener.
+#[derive(Clone)]
 pub struct ServerTls {
     /// PEM certificate chain presented to clients.
     pub certificate: PemData,
@@ -91,6 +72,7 @@ pub struct ServerTls {
 }
 
 /// TLS settings for the carrier to an outbound Trojan proxy.
+#[derive(Clone)]
 pub struct ClientTls {
     /// TLS peer name. The proxy host is used when this is absent.
     pub server_name: Option<String>,
@@ -101,228 +83,183 @@ pub struct ClientTls {
     /// Suppresses the TLS Server Name Indication extension.
     pub disable_sni: bool,
     /// Alternative certificate or public-key pins for verifying the server.
-    pub pins: CertificatePins,
+    pub pins: cheeze_tls::CertificatePins,
     /// Raw ALPN identifiers advertised to the proxy server.
     pub alpn: Vec<Vec<u8>>,
     /// Accepted TLS protocol versions.
     pub versions: Versions,
 }
 
-pub(super) fn inbound(fields: &Map<String, Value>, path: &str) -> DecodeResult<TrojanInbound> {
-    extensions(fields, path)?;
-    let tls = server_tls(fields, path)?;
-    let fallback = fallback(fields, path)?;
-    if tls.is_none() && !fallback.by_alpn.is_empty() {
-        return Err(invalid(format!("{path}.fallback_for_alpn requires TLS")));
-    }
-    Ok(TrojanInbound {
-        users: users(fields, path)?,
-        fallback,
-        tls,
-    })
+#[derive(Deserialize)]
+pub(super) struct InboundInput {
+    users: Option<Vec<PasswordUser>>,
+    tls: Option<ServerTlsInput>,
+    fallback: Option<ServerInput>,
+    fallback_for_alpn: Option<HashMap<String, ServerInput>>,
+    #[serde(flatten)]
+    extensions: Extensions,
 }
 
-pub(super) fn outbound(fields: &Map<String, Value>, path: &str) -> DecodeResult<OutboundKind> {
-    validate_fields(fields, path, OUTBOUND_FIELDS)?;
-    extensions(fields, path)?;
-    Ok(OutboundKind::Trojan {
-        server: server(fields, path)?,
-        options: Box::new(TrojanOutbound {
-            key: key(fields, path)?,
-            network: socks_network(section_field(fields, "network"), path)?,
-            tls: client_tls(fields, path)?,
-        }),
-    })
+#[derive(Deserialize)]
+pub(super) struct OutboundInput {
+    #[serde(flatten)]
+    server: ServerInput,
+    password: Option<String>,
+    network: Option<OneOrMany<NetworkInput>>,
+    tls: Option<ClientInput>,
+    #[serde(flatten)]
+    extensions: Extensions,
 }
 
-fn users(fields: &Map<String, Value>, path: &str) -> DecodeResult<Vec<User>> {
-    let mut keys = HashSet::new();
-    components(fields, "users")?
-        .iter()
-        .enumerate()
-        .map(|(index, value)| {
-            let path = format!("{path}.users[{index}]");
-            let fields = object(value, &path)?;
-            validate_fields(fields, &path, &["name", "password"])?;
-            let key = key(fields, &path)?;
-            if !keys.insert(key.clone()) {
-                return Err(invalid(format!(
-                    "{path}.password: duplicate Trojan password"
-                )));
-            }
-            Ok(User {
-                name: string(fields, "name")?.unwrap_or_default().to_owned(),
-                key,
-            })
-        })
-        .collect()
+#[derive(Deserialize)]
+struct Extensions {
+    multiplex: Option<Multiplex>,
+    transport: Option<HashMap<String, IgnoredAny>>,
+    #[serde(flatten)]
+    extra: Unsupported,
 }
 
-fn key(fields: &Map<String, Value>, path: &str) -> DecodeResult<Key> {
-    let password = string(fields, "password")?
-        .filter(|password| !password.is_empty())
-        .ok_or_else(|| invalid(format!("{path}.password: expected a nonempty password")))?;
-    Ok(Key::new(password))
+#[derive(Deserialize)]
+struct Multiplex {
+    enabled: Option<bool>,
 }
 
-fn fallback(fields: &Map<String, Value>, path: &str) -> DecodeResult<Fallback> {
-    let decode = |value, path: &str| {
-        let values = object(value, path)?;
-        validate_fields(values, path, &["server", "server_port"])?;
-        server(values, path)
-    };
-    let default = section_field(fields, "fallback")
-        .filter(|value| !value.is_null())
-        .map(|value| decode(value, &format!("{path}.fallback")))
-        .transpose()?;
-    let by_alpn = section_field(fields, "fallback_for_alpn")
-        .filter(|value| !value.is_null())
-        .map(|value| {
-            object(value, &format!("{path}.fallback_for_alpn"))?
-                .iter()
-                .map(|(name, value)| {
-                    Ok((
-                        name.as_bytes().to_vec(),
-                        decode(value, &format!("{path}.fallback_for_alpn.{name}"))?,
-                    ))
-                })
-                .collect()
-        })
-        .transpose()?
-        .unwrap_or_default();
-    Ok(Fallback { default, by_alpn })
-}
-
-fn extensions(fields: &Map<String, Value>, path: &str) -> DecodeResult<()> {
-    if let Some(value) = section_field(fields, "multiplex").filter(|value| !value.is_null()) {
-        let options = object(value, &format!("{path}.multiplex"))?;
-        if !matches!(
-            section_field(options, "enabled"),
-            None | Some(Value::Null | Value::Bool(false))
-        ) {
+impl Extensions {
+    fn validate(self, path: &str) -> DecodeResult<()> {
+        reject_extra(self.extra, path)?;
+        if self
+            .multiplex
+            .and_then(|options| options.enabled)
+            .unwrap_or_default()
+        {
             return Err(invalid(format!(
                 "{path}.multiplex: Trojan multiplex is unsupported"
             )));
         }
-    }
-    if let Some(value) = section_field(fields, "transport").filter(|value| !value.is_null()) {
-        let options = object(value, &format!("{path}.transport"))?;
-        if !options.is_empty() {
+        if self.transport.is_some_and(|options| !options.is_empty()) {
             return Err(invalid(format!(
                 "{path}.transport: Trojan V2Ray transport is unsupported"
             )));
         }
+        Ok(())
     }
-    Ok(())
 }
 
-fn server_tls(fields: &Map<String, Value>, path: &str) -> DecodeResult<Option<ServerTls>> {
-    let Some(fields) = enabled_tls(
-        fields,
-        &format!("{path}.tls"),
-        &[
-            "enabled",
-            "certificate",
-            "certificate_path",
-            "key",
-            "key_path",
-            "alpn",
-            "min_version",
-            "max_version",
-        ],
-    )?
-    else {
-        return Ok(None);
-    };
-    let required = |key| {
-        pem(fields, path, key)?
-            .ok_or_else(|| invalid(format!("{path}.tls.{key}: expected PEM material")))
-    };
-    Ok(Some(ServerTls {
-        certificate: required("certificate")?,
-        key: required("key")?,
-        alpn: alpn(fields, path)?,
-        versions: versions(fields, path)?,
-    }))
-}
-
-fn client_tls(fields: &Map<String, Value>, path: &str) -> DecodeResult<Option<ClientTls>> {
-    let tls_path = format!("{path}.tls");
-    let Some(fields) = enabled_tls(
-        fields,
-        &tls_path,
-        &[
-            "enabled",
-            "server_name",
-            "insecure",
-            "disable_sni",
-            "certificate",
-            "certificate_path",
-            "certificate_sha256",
-            "certificate_public_key_sha256",
-            "alpn",
-            "min_version",
-            "max_version",
-        ],
-    )?
-    else {
-        return Ok(None);
-    };
-    let certificate = pem(fields, path, "certificate")?;
-    let pins = CertificatePins {
-        certificate: pins(fields, path, "certificate_sha256")?,
-        public_key: pins(fields, path, "certificate_public_key_sha256")?,
-    };
-    if certificate.is_some() && !pins.is_empty() {
-        return Err(invalid(format!(
-            "{tls_path}: certificate pins conflict with custom roots"
-        )));
+impl InboundInput {
+    pub(super) fn build(self, path: &str) -> DecodeResult<TrojanInbound> {
+        self.extensions.validate(path)?;
+        let tls = self
+            .tls
+            .filter(|tls| tls.enabled == Some(true))
+            .map(|mut tls| {
+                let (certificate, key) = tls.identity(path)?;
+                Ok(ServerTls {
+                    certificate,
+                    key,
+                    alpn: alpn(tls.alpn, path)?,
+                    versions: versions(
+                        tls.min_version.as_deref(),
+                        tls.max_version.as_deref(),
+                        path,
+                    )?,
+                })
+            })
+            .transpose()?;
+        let by_alpn: HashMap<_, _> = self
+            .fallback_for_alpn
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(tag, server)| {
+                let target =
+                    server.destination(&format!("{path}.fallback_for_alpn.{tag}"), None)?;
+                Ok((tag.into_bytes(), target))
+            })
+            .collect::<DecodeResult<_>>()?;
+        if tls.is_none() && !by_alpn.is_empty() {
+            return Err(invalid(format!("{path}.fallback_for_alpn requires TLS")));
+        }
+        let default = self
+            .fallback
+            .map(|server| server.destination(&format!("{path}.fallback"), None))
+            .transpose()?;
+        let mut keys = HashSet::new();
+        let users = self
+            .users
+            .unwrap_or_default()
+            .into_iter()
+            .enumerate()
+            .map(|(index, user)| {
+                let path = format!("{path}.users[{index}]");
+                let key = password(user.password, &path)?;
+                if !keys.insert(key.clone()) {
+                    return Err(invalid(format!(
+                        "{path}.password: duplicate Trojan password"
+                    )));
+                }
+                Ok(User {
+                    key,
+                    name: user.name.unwrap_or_default(),
+                })
+            })
+            .collect::<DecodeResult<_>>()?;
+        Ok(TrojanInbound {
+            users,
+            fallback: Fallback { default, by_alpn },
+            tls,
+        })
     }
-    let flag = |key| match section_field(fields, key) {
-        None | Some(Value::Null) => Ok(false),
-        Some(Value::Bool(flag)) => Ok(*flag),
-        _ => Err(invalid(format!("{tls_path}.{key}: expected a boolean"))),
-    };
-    Ok(Some(ClientTls {
-        server_name: string(fields, "server_name")?
-            .filter(|name| !name.is_empty())
-            .map(str::to_owned),
-        certificate,
-        insecure: flag("insecure")?,
-        disable_sni: flag("disable_sni")?,
-        pins,
-        alpn: alpn(fields, path)?,
-        versions: versions(fields, path)?,
-    }))
 }
 
-fn alpn(fields: &Map<String, Value>, path: &str) -> DecodeResult<Vec<Vec<u8>>> {
-    let Some(value) = section_field(fields, "alpn").filter(|value| !value.is_null()) else {
-        return Ok(Vec::new());
-    };
-    value
-        .as_array()
-        .map_or(std::slice::from_ref(value), Vec::as_slice)
-        .iter()
-        .map(|entry| {
-            entry
-                .as_str()
-                .filter(|name| (1..=255).contains(&name.len()))
-                .map(|name| name.as_bytes().to_vec())
-                .ok_or_else(|| invalid(format!("{path}.tls.alpn: expected a protocol name")))
+impl OutboundInput {
+    pub(super) fn build(self, path: &str) -> DecodeResult<OutboundKind> {
+        self.extensions.validate(path)?;
+        let tls = self
+            .tls
+            .filter(|tls| tls.enabled == Some(true))
+            .map(|mut tls| {
+                let (certificate, pins) = tls.trust(path)?;
+                Ok(ClientTls {
+                    server_name: crate::config::input::present(tls.server_name),
+                    certificate,
+                    insecure: tls.insecure.unwrap_or_default(),
+                    disable_sni: tls.disable_sni.unwrap_or_default(),
+                    pins,
+                    alpn: alpn(tls.alpn, path)?,
+                    versions: versions(
+                        tls.min_version.as_deref(),
+                        tls.max_version.as_deref(),
+                        path,
+                    )?,
+                })
+            })
+            .transpose()?;
+        Ok(OutboundKind::Trojan {
+            server: self.server.destination(path, None)?,
+            options: Box::new(TrojanOutbound {
+                key: password(self.password, path)?,
+                network: network_value(self.network),
+                tls,
+            }),
+        })
+    }
+}
+
+fn password(password: Option<String>, path: &str) -> DecodeResult<Key> {
+    crate::config::input::present(password)
+        .map(|password| Key::new(&password))
+        .ok_or_else(|| invalid(format!("{path}.password: expected a nonempty password")))
+}
+
+fn alpn(input: Option<OneOrMany<String>>, path: &str) -> DecodeResult<Vec<Vec<u8>>> {
+    OneOrMany::into_vec(input)
+        .into_iter()
+        .map(|name| {
+            if !(1..=255).contains(&name.len()) {
+                return Err(invalid(format!(
+                    "{path}.tls.alpn: expected a protocol name"
+                )));
+            }
+            Ok(name.into_bytes())
         })
         .collect()
-}
-
-fn versions(fields: &Map<String, Value>, path: &str) -> DecodeResult<Versions> {
-    let minimum = string(fields, "min_version")?.unwrap_or_default();
-    let maximum = string(fields, "max_version")?.unwrap_or_default();
-    match (minimum, maximum) {
-        ("" | "1.0" | "1.1" | "1.2", "" | "1.3") => Ok(Versions::Both),
-        ("" | "1.0" | "1.1" | "1.2", "1.2") => Ok(Versions::Tls12),
-        ("1.3", "" | "1.3") => Ok(Versions::Tls13),
-        _ => Err(invalid(format!(
-            "{path}.tls: expected a TLS version range including 1.2 or 1.3"
-        ))),
-    }
 }
