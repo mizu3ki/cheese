@@ -1,0 +1,14 @@
+[package]
+name = "cheese-router"
+version = "0.1.0"
+edition = "2024"
+
+[lints]
+workspace = true
+
+[dependencies]
+cheese-dns = { path = "../cheese-dns" }
+cheese-rules = { path = "../cheese-rules" }
+cheese-sniff = { path = "../cheese-sniff" }
+cheese-transport = { path = "../cheese-transport" }
+tracing = { version = "0.1", default-features = false, features = ["std"] }

@@ -1,4 +1,4 @@
-use cheese_rules::Network;
+use std::time::Duration;
 use tokio::{io::AsyncWriteExt, sync::mpsc};
 
 use super::*;
@@ -15,7 +15,7 @@ fn decode(hex: &str) -> Vec<u8> {
 fn plan(protocols: Vec<Protocol>) -> Plan {
     Plan {
         protocols,
-        timeout: DEFAULT_TIMEOUT,
+        timeout: Duration::from_millis(300),
     }
 }
 
@@ -40,7 +40,7 @@ async fn sniffs_a_client_hello_split_across_records_and_keeps_the_wire_bytes() {
     };
     let (sent, found) = tokio::join!(
         client.write_all(&wire),
-        sniffer.sniff(plan(Protocol::on(&Network::Tcp).to_vec()))
+        sniffer.sniff(plan(Protocol::TCP.to_vec()))
     );
     sent.unwrap();
     let found = found.unwrap();

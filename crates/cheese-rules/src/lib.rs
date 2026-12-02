@@ -13,6 +13,7 @@ mod matcher;
 mod metadata;
 mod options;
 mod rule_set;
+pub mod sources;
 mod srs;
 
 use std::{borrow::Borrow, error::Error, fmt, net::IpAddr};

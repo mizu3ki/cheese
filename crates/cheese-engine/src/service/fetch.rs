@@ -1,3 +1,4 @@
+use cheese_router::{RouteDecision, RouteError, Router, Selection};
 use std::{collections::HashMap, io, sync::Arc};
 
 use cheese_rules::{Network, RuleKind};
@@ -9,11 +10,7 @@ use cheese_transport::{
 };
 use tokio::{io::AsyncWrite, sync::Mutex};
 
-use super::{
-    invalid,
-    outbound::Outbounds,
-    router::{RouteDecision, RouteError, Router, Selection},
-};
+use super::{invalid, outbound::Outbounds};
 use crate::config::Config;
 
 type HttpClient = http::FetchClient<OutboundDialer>;
@@ -30,6 +27,7 @@ enum Mode {
 
 struct Routed {
     router: Router,
+    outbounds: Arc<Outbounds>,
     clients: Mutex<HashMap<Selection, Arc<HttpClient>>>,
 }
 
@@ -122,13 +120,11 @@ impl FetchClient {
     /// Evaluates Route rules for each request and every redirected URL.
     pub fn routed(config: &Config) -> io::Result<Self> {
         let rules = config.compile_rules(RuleKind::Route).map_err(invalid)?;
-        let router = Router {
-            rules: std::sync::RwLock::new(Arc::new(rules)),
-            outbounds: build_outbounds(config)?,
-        };
+        let router = Router::new(rules);
         Ok(Self {
             mode: Mode::Routed(Routed {
                 router,
+                outbounds: build_outbounds(config)?,
                 clients: Mutex::new(HashMap::new()),
             }),
         })
@@ -162,7 +158,14 @@ impl Routed {
         };
         let decision = self
             .router
-            .select(None, target, None, network, &mut Some(sniffed))
+            .select(
+                self.outbounds.as_ref(),
+                None,
+                target,
+                None,
+                network,
+                &mut Some(sniffed),
+            )
             .await
             .map_err(|error| match error {
                 RouteError::Rejected => io::Error::new(
@@ -181,11 +184,15 @@ impl Routed {
                 "HTTP fetch cannot hijack DNS",
             ));
         };
+        let outbound = self
+            .outbounds
+            .index(Some(&selection.outbound))
+            .ok_or_else(|| invalid("route outbound disappeared"))?;
         let mut clients = self.clients.lock().await;
         let client = clients.entry(selection.clone()).or_insert_with(|| {
             Arc::new(http::FetchClient::new(OutboundDialer {
-                outbounds: Arc::clone(&self.router.outbounds),
-                outbound: selection.outbound,
+                outbounds: Arc::clone(&self.outbounds),
+                outbound,
                 targets: selection.targets,
             }))
         });

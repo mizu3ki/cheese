@@ -1,64 +1,30 @@
-mod packet;
-
-use std::{
-    io,
-    net::{IpAddr, SocketAddr},
-    sync::{
-        Arc,
-        atomic::{AtomicI64, Ordering},
-    },
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
-};
+use std::{io, net::IpAddr, sync::Arc};
 
 use cheese_rules::{MatchContext, Network};
-use cheese_tls::{TimeProvider, UnixTime};
-use cheese_transport::{tcp::Destination, udp};
-use tokio::time::{sleep, timeout};
+use cheese_tls::TimeProvider;
+use cheese_transport::{tcp::Destination, udp::DatagramPath};
 
 use super::{invalid, outbound::Outbounds};
 use crate::config::NtpConfig;
 
-const SYNC_TIMEOUT: Duration = Duration::from_secs(5);
-const PEER_TIMEOUT: Duration = Duration::from_secs(2);
-
-#[derive(Debug, Default)]
-struct Clock {
-    offset_ns: AtomicI64,
-}
-
-impl TimeProvider for Clock {
-    fn current_time(&self) -> Option<UnixTime> {
-        let offset = self.offset_ns.load(Ordering::Relaxed);
-        let magnitude = Duration::from_nanos(offset.unsigned_abs());
-        let now = SystemTime::now();
-        let now = if offset < 0 {
-            now.checked_sub(magnitude)?
-        } else {
-            now.checked_add(magnitude)?
-        };
-        now.duration_since(UNIX_EPOCH)
-            .ok()
-            .map(UnixTime::since_unix_epoch)
-    }
-}
-
 pub(super) struct Service {
     options: NtpConfig,
     outbound: Option<usize>,
-    clock: Arc<Clock>,
+    inner: cheese_ntp::Service,
 }
 
 impl Service {
     pub fn new(options: NtpConfig) -> Self {
+        let inner = cheese_ntp::Service::new(options.server.clone(), options.interval);
         Self {
             options,
             outbound: None,
-            clock: Arc::new(Clock::default()),
+            inner,
         }
     }
 
     pub fn time_provider(&self) -> Arc<dyn TimeProvider> {
-        self.clock.clone()
+        self.inner.time_provider()
     }
 
     pub fn bind(&mut self, outbounds: &Outbounds) -> io::Result<()> {
@@ -86,154 +52,65 @@ impl Service {
     }
 
     pub async fn refresh(&self, outbounds: &Outbounds) {
-        let server = &self.options.server;
-        let detour = self.options.detour.as_deref();
-        let result = timeout(SYNC_TIMEOUT, self.query(outbounds)).await;
-        match result.map_err(io::Error::from).and_then(|result| result) {
-            Ok(offset_ns) => {
-                self.clock.offset_ns.store(offset_ns, Ordering::Relaxed);
-                tracing::debug!(target: "ntp", ?server, detour, offset_ns, "NTP clock synchronized");
-            }
-            Err(error) => {
-                tracing::warn!(target: "ntp", ?server, detour, %error, "NTP synchronization failed")
-            }
-        }
+        self.inner
+            .refresh(&Path {
+                service: self,
+                outbounds,
+            })
+            .await;
     }
 
     pub async fn run(&self, outbounds: &Outbounds) {
-        loop {
-            sleep(self.options.interval).await;
-            self.refresh(outbounds).await;
-        }
+        self.inner
+            .run(&Path {
+                service: self,
+                outbounds,
+            })
+            .await;
+    }
+}
+
+struct Path<'a> {
+    service: &'a Service,
+    outbounds: &'a Outbounds,
+}
+
+impl cheese_ntp::Network for Path<'_> {
+    fn detour(&self) -> Option<&str> {
+        self.service.options.detour.as_deref()
     }
 
-    async fn query(&self, outbounds: &Outbounds) -> io::Result<i64> {
-        let deadline = tokio::time::Instant::now() + SYNC_TIMEOUT;
-        let path = match (&self.options.server, &self.options.resolver, self.outbound) {
-            (Destination::Domain(host, port), resolver, detour)
-                if resolver.is_some() || detour.is_none() =>
-            {
-                let addresses = self
-                    .resolve(outbounds, host, resolver.as_ref())
-                    .await?
-                    .into_iter()
-                    .map(|ip| SocketAddr::new(ip, *port))
-                    .collect::<Vec<_>>();
-                if let Some(index) = detour {
-                    return query_candidates(&addresses, deadline, SYNC_TIMEOUT, async |address| {
-                        let path = outbounds.open_udp(index, &Destination::Ip(address)).await?;
-                        query_path(path).await
-                    })
-                    .await;
-                }
-                udp::DatagramPath::Direct(addresses)
-            }
-            (target, _, Some(index)) => outbounds.open_udp(index, target).await?,
-            (Destination::Ip(address), _, None) => udp::DatagramPath::Direct(vec![*address]),
-            (Destination::Domain(..), _, None) => unreachable!("direct domain resolved above"),
-        };
-        match path {
-            udp::DatagramPath::Direct(addresses) => {
-                query_candidates(&addresses, deadline, PEER_TIMEOUT, async |address| {
-                    query_path(udp::DatagramPath::Direct(vec![address])).await
-                })
-                .await
-            }
-            udp::DatagramPath::DirectWith(addresses, options) => {
-                query_candidates(&addresses, deadline, PEER_TIMEOUT, async |address| {
-                    query_path(udp::DatagramPath::DirectWith(
-                        vec![address],
-                        options.clone(),
-                    ))
-                    .await
-                })
-                .await
-            }
-            path => query_path(path).await,
-        }
+    fn resolve_before_detour(&self) -> bool {
+        self.service.options.resolver.is_some()
     }
 
-    async fn resolve(
-        &self,
-        outbounds: &Outbounds,
-        host: &str,
-        resolver: Option<&crate::config::DomainResolverConfig>,
-    ) -> io::Result<Vec<IpAddr>> {
-        outbounds
+    async fn resolve(&self, host: &str, port: u16) -> io::Result<Vec<IpAddr>> {
+        self.outbounds
             .lookup_dial(
                 host,
-                resolver,
+                self.service.options.resolver.as_ref(),
                 &MatchContext {
                     network: Some(Network::Udp),
                     destination_domain: Some(host),
-                    destination_port: port(&self.options.server),
+                    destination_port: port,
                     ..Default::default()
                 },
             )
             .await
     }
-}
 
-async fn query_candidates(
-    addresses: &[SocketAddr],
-    deadline: tokio::time::Instant,
-    limit: Duration,
-    attempt: impl AsyncFn(SocketAddr) -> io::Result<i64>,
-) -> io::Result<i64> {
-    let mut last = io::Error::new(io::ErrorKind::NotFound, "no NTP server addresses");
-    for (index, &address) in addresses.iter().enumerate() {
-        let remaining = u32::try_from(addresses.len() - index).unwrap_or(u32::MAX);
-        let budget = deadline.saturating_duration_since(tokio::time::Instant::now()) / remaining;
-        match timeout(limit.min(budget), attempt(address)).await {
-            Ok(Ok(offset)) => return Ok(offset),
-            Ok(Err(error)) => last = error,
-            Err(elapsed) => last = elapsed.into(),
-        }
-    }
-    Err(last)
-}
-
-async fn query_path(path: udp::DatagramPath) -> io::Result<i64> {
-    let socket = path.connect().await?;
-    let request = packet::request(SystemTime::now())?;
-    let sent = Instant::now();
-    socket.send(&request).await?;
-    let mut reply = [0; 512];
-    let size = socket.recv(&mut reply).await?;
-    packet::offset(&request, &reply[..size], sent.elapsed())
-}
-
-fn port(target: &Destination) -> u16 {
-    match target {
-        Destination::Ip(address) => address.port(),
-        Destination::Domain(_, port) => *port,
+    async fn open(&self, target: &Destination) -> io::Result<DatagramPath> {
+        let index = self
+            .service
+            .outbound
+            .ok_or_else(|| invalid("ntp.detour is unbound"))?;
+        self.outbounds.open_udp(index, target).await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use crate::config::Config;
-
-    #[tokio::test]
-    async fn silent_ntp_peer_leaves_time_for_a_later_reply() {
-        use super::*;
-        let peers = [([127, 0, 0, 1], 123).into(), ([127, 0, 0, 2], 123).into()];
-        let result = query_candidates(
-            &peers,
-            tokio::time::Instant::now() + Duration::from_millis(100),
-            PEER_TIMEOUT,
-            async |peer| {
-                if peer == peers[0] {
-                    std::future::pending().await
-                } else {
-                    Ok(42)
-                }
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(result, 42);
-    }
 
     #[tokio::test]
     async fn bind_rejects_unknown_ntp_resolver() {

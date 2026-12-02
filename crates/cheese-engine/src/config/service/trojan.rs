@@ -5,7 +5,8 @@ use std::{
 };
 
 use cheese_tls::Versions;
-use cheese_transport::trojan::{Fallback, Key, Transport, User};
+use cheese_transport::trojan::{Fallback, Key, User};
+use cheese_v2ray::Transport;
 use serde::Deserialize;
 
 use super::proxy_tls::{
@@ -30,7 +31,7 @@ pub struct TrojanInbound {
     /// Optional HTTP-based carrier.
     pub transport: Option<Transport>,
     /// Optional sing-box multiplex settings accepted on this listener.
-    pub multiplex: Option<cheese_transport::trojan::MultiplexOptions>,
+    pub multiplex: Option<cheese_multiplex::Options>,
 }
 
 impl fmt::Debug for TrojanInbound {
@@ -56,7 +57,7 @@ pub struct TrojanOutbound {
     /// Optional HTTP-based carrier.
     pub transport: Option<Transport>,
     /// Optional H2 multiplex connection pool.
-    pub multiplex: Option<cheese_transport::trojan::MultiplexOptions>,
+    pub multiplex: Option<cheese_multiplex::Options>,
 }
 
 impl fmt::Debug for TrojanOutbound {
@@ -298,13 +299,13 @@ struct Brutal {
 }
 
 impl Brutal {
-    fn build(self, path: &str) -> DecodeResult<cheese_transport::trojan::BrutalBandwidth> {
+    fn build(self, path: &str) -> DecodeResult<cheese_multiplex::brutal::Bandwidth> {
         let speed = |mbps: Option<u64>, field| {
             mbps.filter(|mbps| *mbps > 0)
                 .and_then(|mbps| mbps.checked_mul(125_000))
                 .ok_or_else(|| invalid(format!("{path}.multiplex.brutal.{field}: invalid speed")))
         };
-        Ok(cheese_transport::trojan::BrutalBandwidth {
+        Ok(cheese_multiplex::brutal::Bandwidth {
             send: speed(self.up_mbps, "up_mbps")?,
             receive: speed(self.down_mbps, "down_mbps")?,
         })
@@ -312,22 +313,22 @@ impl Brutal {
 }
 
 impl Multiplex {
-    fn build(self, path: &str) -> DecodeResult<Option<cheese_transport::trojan::MultiplexOptions>> {
+    fn build(self, path: &str) -> DecodeResult<Option<cheese_multiplex::Options>> {
         if self.enabled != Some(true) {
             return Ok(None);
         }
-        use cheese_transport::trojan::MultiplexProtocol;
+        use cheese_multiplex::Protocol;
         let protocol = match self.protocol.as_deref() {
-            None | Some("" | "h2mux") => MultiplexProtocol::H2mux,
-            Some("smux") => MultiplexProtocol::Smux,
-            Some("yamux") => MultiplexProtocol::Yamux,
+            None | Some("" | "h2mux") => Protocol::H2mux,
+            Some("smux") => Protocol::Smux,
+            Some("yamux") => Protocol::Yamux,
             _ => {
                 return Err(invalid(format!(
                     "{path}.multiplex.protocol: expected h2mux, smux, or yamux"
                 )));
             }
         };
-        Ok(Some(cheese_transport::trojan::MultiplexOptions {
+        Ok(Some(cheese_multiplex::Options {
             protocol,
             min_streams: self.min_streams.filter(|value| *value > 0),
             max_streams: self.max_streams.filter(|value| *value > 0),
@@ -342,10 +343,7 @@ impl Multiplex {
     }
 }
 
-type ExtensionsConfig = (
-    Option<Transport>,
-    Option<cheese_transport::trojan::MultiplexOptions>,
-);
+type ExtensionsConfig = (Option<Transport>, Option<cheese_multiplex::Options>);
 
 impl Extensions {
     fn build(self, path: &str) -> DecodeResult<ExtensionsConfig> {

@@ -1,3 +1,4 @@
+use cheese_router::{RouteDecision, RouteError, Selection};
 use std::{collections::HashMap, io, net::SocketAddr, sync::Arc, time::Duration};
 
 use cheese_rules::{MatchContext, Network};
@@ -12,12 +13,7 @@ use tokio::{
     time::{Instant, sleep},
 };
 
-use super::{
-    State,
-    outbound::Outbounds,
-    router::{RouteDecision, RouteError, Selection},
-    sniff::DatagramSniffer,
-};
+use super::{State, outbound::Outbounds, sniff::DatagramSniffer};
 
 const FLOW_IDLE: Duration = Duration::from_secs(300);
 const MAX_FLOWS: usize = 128;
@@ -157,6 +153,7 @@ impl<S: DatagramSession> Flow<S> {
         let decision = state
             .router
             .select(
+                state.outbounds.as_ref(),
                 Some((&self.inbound, self.key.source)),
                 &self.key.destination,
                 self.association.auth_user(),
@@ -173,10 +170,7 @@ impl<S: DatagramSession> Flow<S> {
                 }
                 self.relay(upstream, queue).await
             }
-            Ok(RouteDecision::HijackDns) => {
-                self.serve_dns(&state.router.outbounds, pending, queue)
-                    .await
-            }
+            Ok(RouteDecision::HijackDns) => self.serve_dns(&state.outbounds, pending, queue).await,
             Err(RouteError::Resolve(error)) => Err(error),
             Err(RouteError::Rejected) => Ok(()),
             Err(RouteError::Unavailable) => Err(io::Error::new(
@@ -272,12 +266,15 @@ impl<S: DatagramSession> Flow<S> {
 }
 
 async fn open(state: &State, selection: Selection, first: &[u8]) -> io::Result<udp::Session> {
-    let outbounds = &state.router.outbounds;
+    let outbounds = &state.outbounds;
+    let outbound = outbounds
+        .index(Some(&selection.outbound))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "route outbound disappeared"))?;
     let mut error = io::Error::new(io::ErrorKind::NotFound, "no UDP route target");
     for target in &selection.targets {
         let result = async {
             let upstream = outbounds
-                .open_udp(selection.outbound, target)
+                .open_udp(outbound, target)
                 .await?
                 .connect()
                 .await?;

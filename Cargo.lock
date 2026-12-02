@@ -136,22 +136,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "async_smux"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5d324ca299eb8c82b3b6db749c07b46485b36bff4566bf566da889b6649430f7"
-dependencies = [
- "bytes",
- "futures",
- "futures-sink",
- "log",
- "parking_lot",
- "thiserror",
- "tokio",
- "tokio-util",
-]
-
-[[package]]
 name = "atomic-waker"
 version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -295,14 +279,21 @@ name = "cheese-dns"
 version = "0.1.0"
 dependencies = [
  "cheese-rules",
+ "cheese-tls",
+ "cheese-transport",
+ "fastrand",
  "hickory-proto",
+ "http",
  "ipnet",
  "moka",
+ "nix",
  "redb",
  "sha2",
+ "socket2",
  "tempfile",
  "tokio",
  "tracing",
+ "zbus",
 ]
 
 [[package]]
@@ -311,28 +302,59 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "cheese-dns",
+ "cheese-multiplex",
+ "cheese-ntp",
+ "cheese-router",
  "cheese-rules",
+ "cheese-sniff",
  "cheese-tls",
  "cheese-transport",
- "fastrand",
- "hickory-proto",
+ "cheese-v2ray",
  "http",
- "httparse",
  "indexmap",
  "ipnet",
- "nix",
- "quic-parser",
- "redb",
  "serde",
  "serde_json",
  "serde_path_to_error",
- "socket2",
  "tokio",
  "tracing",
  "tracing-subscriber",
  "url",
  "uuid",
- "zbus",
+]
+
+[[package]]
+name = "cheese-multiplex"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "fastrand",
+ "h2",
+ "http",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
+name = "cheese-ntp"
+version = "0.1.0"
+dependencies = [
+ "cheese-tls",
+ "cheese-transport",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "cheese-router"
+version = "0.1.0"
+dependencies = [
+ "cheese-dns",
+ "cheese-rules",
+ "cheese-sniff",
+ "cheese-transport",
+ "tracing",
 ]
 
 [[package]]
@@ -343,11 +365,23 @@ dependencies = [
  "flate2",
  "hickory-proto",
  "ipnet",
+ "redb",
  "regex",
  "serde",
  "serde_json",
  "serde_path_to_error",
+ "tokio",
  "tracing",
+]
+
+[[package]]
+name = "cheese-sniff"
+version = "0.1.0"
+dependencies = [
+ "hickory-proto",
+ "http",
+ "httparse",
+ "quic-parser",
 ]
 
 [[package]]
@@ -370,19 +404,18 @@ name = "cheese-transport"
 version = "0.1.0"
 dependencies = [
  "async-compression",
- "async_smux",
  "base64",
  "blake2",
  "bytes",
+ "cheese-multiplex",
  "cheese-tls",
+ "cheese-v2ray",
  "fastrand",
  "futures-util",
  "getrandom 0.4.3",
- "h2",
  "h3",
  "h3-quinn",
  "http-body-util",
- "httparse",
  "hyper",
  "hyper-util",
  "libc",
@@ -397,12 +430,29 @@ dependencies = [
  "socket2",
  "subtle",
  "tokio",
- "tokio-tungstenite",
  "tokio-util",
  "tower-service",
  "tracing",
  "url",
- "yamux",
+]
+
+[[package]]
+name = "cheese-v2ray"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "bytes",
+ "cheese-tls",
+ "fastrand",
+ "futures-util",
+ "getrandom 0.4.3",
+ "h2",
+ "http",
+ "httparse",
+ "quinn",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
 ]
 
 [[package]]
@@ -1400,12 +1450,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "nohash-hasher"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2bf50223579dc7cdcfb3bfcacf7069ff68243f8c363f62ffa99cf000a6b9c451"
-
-[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1471,26 +1515,6 @@ name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
-
-[[package]]
-name = "pin-project"
-version = "1.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a6c2123f4708bbd422630a6dae7c03f678b1ce1f1c99e4c4b3beac69c8174cc9"
-dependencies = [
- "pin-project-internal",
-]
-
-[[package]]
-name = "pin-project-internal"
-version = "1.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "358938fd6df944c1e44bb328b60fb275f13c804aac47ba26a1165d45a3f87756"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.10",
-]
 
 [[package]]
 name = "pin-project-lite"
@@ -2031,12 +2055,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
-name = "static_assertions"
-version = "1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
-
-[[package]]
 name = "strsim"
 version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2203,7 +2221,6 @@ checksum = "e464cf451ba96ebfc6f9b6542f17ee8b8956e33f1e40d9690624e59d7a7f8a4b"
 dependencies = [
  "bytes",
  "futures-core",
- "futures-io",
  "futures-sink",
  "futures-util",
  "libc",
@@ -2587,21 +2604,6 @@ name = "writeable"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
-
-[[package]]
-name = "yamux"
-version = "0.14.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4f4e661d6ba6f09a768e31c6f3d88f9fac596ad5d376515d598a37b62d220b34"
-dependencies = [
- "futures",
- "log",
- "nohash-hasher",
- "parking_lot",
- "pin-project",
- "static_assertions",
- "web-time",
-]
 
 [[package]]
 name = "yoke"

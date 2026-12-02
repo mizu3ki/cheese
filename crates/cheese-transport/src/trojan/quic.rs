@@ -1,10 +1,7 @@
 use std::{future::Future, io, net::SocketAddr, sync::Arc, time::Duration};
 
-use quinn::{
-    Connection, Endpoint, TokioRuntime,
-    crypto::rustls::{QuicClientConfig, QuicServerConfig},
-};
-use tokio::{io::join, sync::Mutex, task::JoinSet, time::timeout};
+use quinn::{Connection, Endpoint};
+use tokio::time::timeout;
 
 use crate::{
     inbound::Handler,
@@ -18,29 +15,23 @@ use super::{Fallback, User};
 /// V2Ray QUIC carrier that opens one bidirectional stream per Trojan request.
 pub struct Client {
     lower: Arc<dyn DatagramDialer>,
-    config: quinn::ClientConfig,
+    carrier: cheese_v2ray::quic::Client,
     name: String,
     handshake_timeout: Option<Duration>,
-    link: Mutex<Option<(Endpoint, Connection)>>,
 }
 
 impl Client {
     /// Prepares the QUIC client. The carrier connects when it opens its first stream.
     pub fn new(
         lower: Arc<dyn DatagramDialer>,
-        mut tls: cheese_tls::ClientConfig,
+        tls: cheese_tls::ClientConfig,
         name: String,
     ) -> io::Result<Self> {
-        if tls.alpn_protocols.is_empty() {
-            tls.alpn_protocols.push(b"h3".to_vec());
-        }
-        let crypto = QuicClientConfig::try_from(tls).map_err(io::Error::other)?;
         Ok(Self {
             lower,
-            config: quinn::ClientConfig::new(Arc::new(crypto)),
+            carrier: cheese_v2ray::quic::Client::new(tls)?,
             name,
             handshake_timeout: None,
-            link: Mutex::default(),
         })
     }
 
@@ -51,28 +42,24 @@ impl Client {
     }
 
     async fn open(&self, server: &Destination, opts: DialOptions) -> io::Result<Session> {
-        let (local, connection) = {
-            let mut link = self.link.lock().await;
-            if link
-                .as_ref()
-                .is_none_or(|(_, conn)| conn.close_reason().is_some())
-            {
+        let (stream, local) = self
+            .carrier
+            .open(async |config| {
                 let targets = timeout(opts.socket_timeout, self.lower.targets(server)).await??;
-                let next = crate::quic::race(targets, |target| async move {
-                    let path =
-                        timeout(opts.socket_timeout, self.lower.open_datagram(&target, opts))
-                            .await??;
-                    crate::quic::connect(path, &self.config, &self.name, self.handshake_timeout)
-                        .await
+                crate::quic::race(targets, |target| {
+                    let config = config.clone();
+                    async move {
+                        let path =
+                            timeout(opts.socket_timeout, self.lower.open_datagram(&target, opts))
+                                .await??;
+                        crate::quic::connect(path, &config, &self.name, self.handshake_timeout)
+                            .await
+                    }
                 })
-                .await?;
-                *link = Some(next);
-            }
-            let (endpoint, connection) = link.as_ref().expect("QUIC connection established");
-            (endpoint.local_addr()?, connection.clone())
-        };
-        let (send, receive) = connection.open_bi().await.map_err(io::Error::other)?;
-        Ok(Session::from_stream(join(receive, send), local))
+                .await
+            })
+            .await?;
+        Ok(Session::from_stream(stream, local))
     }
 }
 
@@ -100,23 +87,13 @@ impl Server {
     /// Binds an endpoint and prepares to accept Trojan byte streams over QUIC.
     pub fn bind(
         address: SocketAddr,
-        mut tls: cheese_tls::ServerConfig,
+        tls: cheese_tls::ServerConfig,
         socket: &crate::socket::Options,
         users: Vec<User>,
         fallback: Fallback,
         multiplex: Option<super::MultiplexOptions>,
     ) -> io::Result<Self> {
-        if tls.alpn_protocols.is_empty() {
-            tls.alpn_protocols.push(b"h3".to_vec());
-        }
-        let crypto = QuicServerConfig::try_from(tls).map_err(io::Error::other)?;
-        let config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
-        let endpoint = Endpoint::new(
-            Default::default(),
-            Some(config),
-            socket.bind_std_udp(address)?,
-            Arc::new(TokioRuntime),
-        )?;
+        let endpoint = cheese_v2ray::quic::bind(socket.bind_std_udp(address)?, tls)?;
         Ok(Self {
             endpoint,
             users: users.into(),
@@ -174,30 +151,21 @@ async fn serve(
     handler: Arc<impl Handler + Clone + 'static>,
     multiplex: Option<super::MultiplexOptions>,
 ) -> io::Result<()> {
-    let alpn = connection
-        .handshake_data()
-        .and_then(|data| data.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
-        .and_then(|data| data.protocol)
-        .map(Arc::<[u8]>::from);
-    let mut tasks = JoinSet::new();
-    loop {
-        tokio::select! {
-            next = connection.accept_bi(), if tasks.len() < 256 => {
-                let (send, receive) = next.map_err(io::Error::other)?;
-                let users = users.clone();
-                let fallback = fallback.clone();
-                let handler = handler.clone();
-                let alpn = alpn.clone();
-                tasks.spawn(async move {
-                    let session = Session::from_stream(join(receive, send), peer);
-                    super::serve_stream_with_mux(session, peer, alpn.as_deref(), &users, &fallback, &*handler, multiplex).await
-                });
-            }
-            Some(result) = tasks.join_next(), if !tasks.is_empty() => {
-                if let Err(error) = result.map_err(io::Error::other).flatten() {
-                    tracing::debug!(%peer, %error, "Trojan QUIC stream ended");
-                }
-            }
+    cheese_v2ray::quic::serve(connection, move |stream, alpn| {
+        let (users, fallback, handler) = (users.clone(), fallback.clone(), handler.clone());
+        async move {
+            let session = Session::from_stream(stream, peer);
+            super::serve_stream_with_mux(
+                session,
+                peer,
+                alpn.as_deref(),
+                &users,
+                &fallback,
+                &*handler,
+                multiplex,
+            )
+            .await
         }
-    }
+    })
+    .await
 }

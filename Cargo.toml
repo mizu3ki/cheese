@@ -4,9 +4,14 @@ members = [
     "crates/cheese-box",
     "crates/cheese-dns",
     "crates/cheese-engine",
+    "crates/cheese-multiplex",
+    "crates/cheese-ntp",
+    "crates/cheese-router",
     "crates/cheese-rules",
+    "crates/cheese-sniff",
     "crates/cheese-tls",
     "crates/cheese-transport",
+    "crates/cheese-v2ray",
 ]
 resolver = "3"
 

@@ -9,6 +9,7 @@ mod log;
 mod merge;
 mod service;
 
+use cheese_rules::sources::{LoadedRuleSet, RuleDefinitions, compile_rule_program};
 use serde::{Deserialize, de::IgnoredAny};
 use std::{
     borrow::Borrow,
@@ -16,12 +17,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use cheese_dns::runtime::{CacheFile, DnsServer, DomainResolverConfig, ResolvedConfig};
 pub use cheese_rules::config_json::ParseError;
 use cheese_rules::config_json::section_field;
 pub use dns::InboundDns;
-pub(crate) use dns::{
-    CacheFile as DnsCacheFile, DnsServer, ResolvedConfig, duration as dns_duration,
-};
 
 pub(crate) use cheese_rules::config_json::parse_duration;
 pub use log::{LogConfig, LogConfigError, LogLevel, LogOutput};
@@ -29,9 +28,9 @@ pub use merge::MergeError;
 use serde_json::{Map, Value};
 pub(crate) use service::NtpConfig;
 pub use service::{
-    DomainResolverConfig, DomainStrategy, Hysteria2Inbound, Hysteria2Outbound, InboundConfig,
-    InboundKind, InboundTlsConfig, OutboundConfig, OutboundKind, OutboundTlsConfig, ServiceConfig,
-    ServiceConfigError, Socks5Network, TrojanInbound, TrojanOutbound, TuicInbound, TuicOutbound,
+    Hysteria2Inbound, Hysteria2Outbound, InboundConfig, InboundKind, InboundTlsConfig,
+    OutboundConfig, OutboundKind, OutboundTlsConfig, ServiceConfig, ServiceConfigError,
+    Socks5Network, TrojanInbound, TrojanOutbound, TuicInbound, TuicOutbound,
 };
 
 #[derive(Deserialize)]
@@ -126,7 +125,7 @@ pub struct Config {
     route: cheese_rules::RuleSection,
     rule_sets: cheese_rules::RuleSetOptions,
     default_domain_resolver: Option<DomainResolverConfig>,
-    cache_file: Option<dns::CacheFile>,
+    cache_file: Option<CacheFile>,
     dns_services: Vec<ResolvedConfig>,
     dhcp_lease_files: Vec<std::path::PathBuf>,
     rule_sources: tokio::sync::OnceCell<Vec<LoadedRuleSet>>,
@@ -308,7 +307,7 @@ impl Config {
     pub(crate) fn dns_services(&self) -> &[ResolvedConfig] {
         &self.dns_services
     }
-    pub(crate) fn cache_file(&self) -> Option<&DnsCacheFile> {
+    pub(crate) fn cache_file(&self) -> Option<&CacheFile> {
         self.cache_file.as_ref()
     }
     pub(crate) fn rule_sources(&self) -> &tokio::sync::OnceCell<Vec<LoadedRuleSet>> {
@@ -355,48 +354,16 @@ impl Config {
     }
 }
 
-pub(crate) struct RuleDefinitions {
-    pub route: cheese_rules::RuleSection,
-    pub dns: cheese_rules::RuleSection,
-    pub sets: cheese_rules::RuleSetOptions,
-}
-
-pub(crate) fn compile_rule_program(
-    rules: &cheese_rules::RuleSection,
-    definitions: &cheese_rules::RuleSetOptions,
-    kind: cheese_rules::RuleKind,
-    sources: &[LoadedRuleSet],
-) -> Result<cheese_rules::RuleProgram, cheese_rules::CompileError> {
-    let sources: Vec<_> = sources
-        .iter()
-        .map(|source| match source {
-            LoadedRuleSet::Source(tag, text) => {
-                (tag.as_str(), cheese_rules::RuleSetSource::Json(text))
-            }
-            LoadedRuleSet::Binary(tag, data) => {
-                (tag.as_str(), cheese_rules::RuleSetSource::Srs(data))
-            }
-        })
-        .collect();
-    cheese_rules::RuleProgram::from_rules(rules, definitions, kind, &sources)
-}
-
-#[derive(Clone, PartialEq)]
-pub(crate) enum LoadedRuleSet {
-    Source(String, String),
-    Binary(String, Vec<u8>),
-}
-
 fn build_cache_file(
     input: Option<dns::ExperimentalInput>,
     document: &Map<String, Value>,
-) -> Result<Option<dns::CacheFile>, ServiceConfigError> {
+) -> Result<Option<CacheFile>, ServiceConfigError> {
     input
         .and_then(|experimental| experimental.cache_file)
         .filter(|file| file.enabled == Some(true))
         .map(|file| {
             let id = file.cache_id.unwrap_or_default();
-            Ok(dns::CacheFile {
+            Ok(CacheFile {
                 namespace: cache_namespace(document, &id)?,
                 id: id.clone(),
                 path: file.path.filter(|path| !path.as_os_str().is_empty()),

@@ -296,7 +296,7 @@ pub(super) fn assemble<D: Dialer + 'static>(
     detours: &[Option<usize>],
     order: Vec<usize>,
     dialer: Arc<D>,
-    dns: Option<DnsRuntime>,
+    dns: Option<Arc<DnsRuntime>>,
     clock: Option<Arc<dyn TimeProvider>>,
 ) -> io::Result<Outbounds> {
     let graph = Arc::new(OnceLock::new());
@@ -311,7 +311,7 @@ pub(super) fn assemble<D: Dialer + 'static>(
             config,
             detour,
             dialer.clone(),
-            dns.as_ref(),
+            dns.as_deref(),
             graph.clone(),
             clock.clone(),
         )
@@ -423,7 +423,7 @@ impl<D: Dialer + 'static> Layers<'_, D> {
         clock: Option<Arc<dyn TimeProvider>>,
     ) -> io::Result<Access> {
         let encrypted = options.tls.is_some();
-        let lower = if matches!(options.transport, Some(trojan::Transport::Quic)) {
+        let lower = if matches!(options.transport, Some(cheese_v2ray::Transport::Quic)) {
             let tls = options
                 .tls
                 .as_ref()

@@ -1,6 +1,5 @@
 //! Proxy service driven by the Route rule program.
 
-mod dns;
 mod fetch;
 mod inbound;
 mod ntp;
@@ -25,10 +24,10 @@ use tokio::{
 };
 
 use crate::config::Config;
+use cheese_router::{RouteDecision, RouteError, Router};
 use inbound::Inbound;
 pub use inbound::InboundHandler;
 use outbound::Outbounds;
-use router::{RouteDecision, RouteError, Router};
 use sniff::{Sniffer, StreamSniffer};
 
 /// A bound proxy runtime with inbound listeners, routing, and an outbound graph.
@@ -58,11 +57,12 @@ pub struct Service {
     inbounds: Vec<Inbound>,
     state: Arc<State>,
     ntp: Option<ntp::Service>,
-    rule_refresh: Option<rule_sources::Refresh>,
+    rule_refresh: Option<cheese_rules::sources::Refresh>,
 }
 
 struct State {
     router: Router,
+    outbounds: Arc<Outbounds>,
     inbound_detours: HashMap<Arc<str>, Arc<inbound::InboundSettings>>,
 }
 
@@ -114,13 +114,11 @@ impl Service {
         Ok(Self {
             inbounds,
             ntp,
-            rule_refresh: rule_sources::Refresh::new(config)?,
+            rule_refresh: rule_sources::refresh(config)?,
             state: Arc::new(State {
                 inbound_detours,
-                router: Router {
-                    rules: std::sync::RwLock::new(Arc::new(rules)),
-                    outbounds: Arc::new(outbounds),
-                },
+                router: Router::new(rules),
+                outbounds: Arc::new(outbounds),
             }),
         })
     }
@@ -147,7 +145,7 @@ impl Service {
     /// Serves connections until shutdown, then closes all listeners and active streams.
     pub async fn run_until(self, shutdown: impl Future<Output = io::Result<()>>) -> io::Result<()> {
         tokio::pin!(shutdown);
-        let outbounds = &self.state.router.outbounds;
+        let outbounds = &self.state.outbounds;
         if let Some(ntp) = &self.ntp {
             tokio::select! {
                 biased;
@@ -163,7 +161,17 @@ impl Service {
         outbounds.spawn_dns_services(&mut listeners, signal.clone());
         let refresh_rules = async {
             if let Some(refresh) = self.rule_refresh {
-                return refresh.run(self.state.clone()).await;
+                return refresh
+                    .run(
+                        async |tag, url| {
+                            fetch::download_rule_set(outbounds.clone(), tag, url).await
+                        },
+                        |route, dns| {
+                            self.state.router.replace_rules(route);
+                            outbounds.replace_dns_rules(dns);
+                        },
+                    )
+                    .await;
             }
             std::future::pending::<io::Result<()>>().await
         };
@@ -222,10 +230,9 @@ fn inbound_detour_indexes(
         let can_inject = match &inbounds[index].kind {
             InboundKind::Socks(_) | InboundKind::Http { .. } => true,
             InboundKind::Direct { network, .. } => *network != Socks5Network::Udp,
-            InboundKind::Trojan(settings) => !matches!(
-                settings.transport,
-                Some(cheese_transport::trojan::Transport::Quic)
-            ),
+            InboundKind::Trojan(settings) => {
+                !matches!(settings.transport, Some(cheese_v2ray::Transport::Quic))
+            }
             _ => false,
         };
         if !can_inject {
@@ -245,13 +252,7 @@ impl State {
         peer: SocketAddr,
         request: ConnectRequest,
     ) -> Result<Session, ConnectError> {
-        if !self
-            .router
-            .rules
-            .read()
-            .unwrap()
-            .has_action(ActionKind::Sniff)
-        {
+        if !self.router.has_action(ActionKind::Sniff) {
             let decision = self
                 .tcp_route(inbound_tag, peer, &request, &mut None)
                 .await?;
@@ -302,6 +303,7 @@ impl State {
     ) -> Result<RouteDecision, ConnectError> {
         self.router
             .select(
+                self.outbounds.as_ref(),
                 Some((inbound_tag, peer)),
                 &request.destination,
                 request.auth_user.as_deref(),
@@ -326,21 +328,18 @@ impl State {
         let selection = match decision {
             RouteDecision::Dial(selection) => selection,
             RouteDecision::HijackDns => {
-                return Ok(self.router.outbounds.dns_stream(
-                    inbound_tag,
-                    peer,
-                    request.auth_user.clone(),
-                ));
+                return Ok(self
+                    .outbounds
+                    .dns_stream(inbound_tag, peer, request.auth_user.clone()));
             }
         };
+        let outbound = self
+            .outbounds
+            .index(Some(&selection.outbound))
+            .ok_or(ConnectError::Unavailable)?;
         let mut error = io::Error::new(io::ErrorKind::NotFound, "no route target");
         for target in &selection.targets {
-            match self
-                .router
-                .outbounds
-                .connect_tcp(selection.outbound, target)
-                .await
-            {
+            match self.outbounds.connect_tcp(outbound, target).await {
                 Ok(session) => return Ok(session),
                 Err(failed) => error = failed,
             }

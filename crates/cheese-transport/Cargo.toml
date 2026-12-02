@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+cheese-multiplex = { path = "../cheese-multiplex" }
+cheese-v2ray = { path = "../cheese-v2ray" }
 async-compression = { version = "0.4", features = ["gzip", "tokio"] }
 base64 = "0.22"
 blake2 = "0.10"
@@ -11,15 +13,12 @@ blake2 = "0.10"
 bytes = "1"
 fastrand = "2"
 getrandom = "0.4"
-h2 = "0.4"
-
 
 cheese-tls = { path = "../cheese-tls" }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 h3 = "0.0.8"
 h3-quinn = "0.0.10"
 http-body-util = "0.1"
-httparse = "1"
 hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "tokio"] }
 percent-encoding = "2"
@@ -30,16 +29,12 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 socket2 = { version = "0.6", features = ["all"] }
 
-
 subtle = "2"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "sync", "time"] }
-tokio-util = { version = "0.7", features = ["compat", "io", "rt"] }
+tokio-util = { version = "0.7", features = ["io", "rt"] }
 tower-service = "0.3"
 url = "2"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
-tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
-async_smux = "0.4"
-yamux = "0.14"
 port-control-client = { version = "0.2.2", default-features = false, features = ["nat-pmp", "upnp"] }
 
 [target.'cfg(unix)'.dependencies]

@@ -3,10 +3,10 @@ use std::{collections::HashMap, fmt, net::IpAddr, path::PathBuf, sync::Arc};
 use cheese_transport::{dns::Protocol, tcp::Destination};
 use serde::Deserialize;
 
-use super::DomainResolverConfig;
 use super::input::{OneOrMany, present};
 use super::service::proxy_tls::{ClientInput, PemData, ServerTlsInput, versions};
 use super::service::{DecodeResult, ResolverInput, ServerInput, StrategyInput, invalid, resolver};
+use cheese_dns::runtime::{DnsServer, RemoteDns, ResolvedConfig, SecureFactory};
 
 #[derive(Default, Deserialize)]
 pub(super) struct DnsInput {
@@ -68,15 +68,6 @@ pub(super) struct CacheFileInput {
     pub(super) cache_id: Option<String>,
 }
 
-pub(crate) struct CacheFile {
-    pub path: Option<PathBuf>,
-    pub namespace: Vec<u8>,
-    pub id: String,
-    pub store_dns: bool,
-    pub rdrc_timeout: Option<std::time::Duration>,
-    pub fakeip_namespace: Option<String>,
-}
-
 pub(crate) struct DnsConfig {
     pub servers: Vec<(String, DnsServer)>,
     pub strategy: cheese_dns::Strategy,
@@ -88,45 +79,7 @@ pub(crate) struct DnsConfig {
     pub cache_policy: cheese_dns::CachePolicy,
 }
 
-pub(crate) enum DnsServer {
-    Local {
-        prefer_go: bool,
-        neighbor_domain: Vec<String>,
-        detour: Option<String>,
-    },
-    FakeIp {
-        v4: Option<ipnet::IpNet>,
-        v6: Option<ipnet::IpNet>,
-    },
-    Remote(Box<RemoteDns>),
-    Hosts {
-        paths: Vec<PathBuf>,
-        predefined: HashMap<String, Vec<IpAddr>>,
-    },
-    Dhcp {
-        interface: Option<String>,
-        detour: Option<String>,
-    },
-    Mdns {
-        interfaces: Vec<String>,
-    },
-    Resolved {
-        service: String,
-        accept_default: bool,
-    },
-}
-
-pub(crate) struct RemoteDns {
-    pub protocol: Protocol,
-    pub target: Destination,
-    pub detour: Option<String>,
-    pub bootstrap: Option<DomainResolverConfig>,
-    pub secure: Option<SecureDns>,
-    pub socket: cheese_transport::socket::Options,
-    pub connect_timeout: Option<std::time::Duration>,
-}
-
-pub(crate) struct SecureDns {
+struct SecureDns {
     certificate: Option<PemData>,
     client_identity: Option<super::service::proxy_tls::ClientIdentity>,
     pins: cheese_tls::CertificatePins,
@@ -142,7 +95,7 @@ pub(crate) struct SecureDns {
 }
 
 impl SecureDns {
-    pub fn build(
+    fn build(
         &self,
         clock: Option<Arc<dyn cheese_tls::TimeProvider>>,
     ) -> std::io::Result<cheese_transport::dns::SecureOptions> {
@@ -495,10 +448,11 @@ impl ServerOptions {
                 "{path}: missing domain_resolver for DNS server host"
             )));
         }
-        let secure = if matches!(protocol, Protocol::Tcp | Protocol::Udp) {
+        let secure: Option<SecureFactory> = if matches!(protocol, Protocol::Tcp | Protocol::Udp) {
             None
         } else {
-            Some(self.secure(&target, &path)?)
+            let tls = self.secure(&target, &path)?;
+            Some(Arc::new(move |clock| tls.build(clock)))
         };
         Ok(DnsServer::Remote(Box::new(RemoteDns {
             protocol,
@@ -600,12 +554,6 @@ pub(super) enum ServiceInput {
         listen: Option<IpAddr>,
         listen_port: Option<u16>,
     },
-}
-
-#[derive(Clone)]
-pub(crate) struct ResolvedConfig {
-    pub tag: String,
-    pub address: std::net::SocketAddr,
 }
 
 pub(super) fn build_services(services: Vec<ServiceInput>) -> DecodeResult<Vec<ResolvedConfig>> {

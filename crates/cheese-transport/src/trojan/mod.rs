@@ -1,18 +1,13 @@
 //! Trojan streams and framed datagrams over a TLS or TCP carrier.
 
 mod brutal;
-mod carrier;
-mod http2;
 mod mux;
-mod mux_padding;
-mod mux_session;
 mod packet;
-pub use brutal::Bandwidth as BrutalBandwidth;
-pub use mux::{
-    Client as MultiplexClient, Options as MultiplexOptions, Protocol as MultiplexProtocol,
-};
+
+use cheese_multiplex::Options as MultiplexOptions;
+pub use mux::Client as MultiplexClient;
 mod quic;
-pub use carrier::Transport;
+use cheese_v2ray::{StreamIo, Transport};
 pub use quic::{Client as QuicClient, Server as QuicServer};
 mod stream;
 
@@ -153,11 +148,17 @@ impl Client {
         match &self.transport {
             Some(transport) => {
                 let control = carrier.tcp_control.clone();
-                let (mut session, header) = timeout(
+                let bound = carrier.bound_addr();
+                let authority = match &self.server {
+                    Destination::Ip(address) => address.to_string(),
+                    Destination::Domain(host, port) => format!("{host}:{port}"),
+                };
+                let (stream, header) = timeout(
                     opts.handshake_timeout,
-                    transport.connect(carrier, &self.server, header, self.encrypted),
+                    transport.connect(StreamIo::new(carrier), &authority, header, self.encrypted),
                 )
                 .await??;
+                let mut session = Session::from_stream(stream, bound);
                 session.tcp_control = control;
                 Ok((session, header))
             }
@@ -227,6 +228,32 @@ pub async fn serve_stream_with_mux(
         },
     )
     .await
+}
+
+/// Negotiates a V2Ray transport and delivers each decoded byte stream as a Trojan session.
+pub async fn serve_transport<F>(
+    carrier: Session,
+    transport: &Transport,
+    alpn: Option<&[u8]>,
+    mut handle: impl FnMut(Session) -> F,
+) -> io::Result<()>
+where
+    F: std::future::Future<Output = io::Result<()>> + Send + 'static,
+{
+    let bound = carrier.bound_addr();
+    let control = carrier.tcp_control.clone();
+    let mut carrier = StreamIo::new(carrier);
+    let mut handle = move |stream| {
+        let mut session = Session::from_stream(stream, bound);
+        session.tcp_control = control.clone();
+        handle(session)
+    };
+    if timeout(HANDSHAKE_TIMEOUT, transport.uses_http2(&mut carrier, alpn)).await?? {
+        transport.serve_http2(carrier, handle).await
+    } else {
+        let stream = timeout(HANDSHAKE_TIMEOUT, transport.accept(carrier)).await??;
+        handle(stream).await
+    }
 }
 
 async fn serve_inner(

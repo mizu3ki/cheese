@@ -1,0 +1,13 @@
+[package]
+name = "cheese-ntp"
+version = "0.1.0"
+edition = "2024"
+
+[lints]
+workspace = true
+
+[dependencies]
+cheese-tls = { path = "../cheese-tls" }
+cheese-transport = { path = "../cheese-transport" }
+tokio = { version = "1", features = ["macros", "rt", "time"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
