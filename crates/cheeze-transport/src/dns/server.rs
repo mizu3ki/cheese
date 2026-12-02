@@ -1,4 +1,4 @@
-use std::{convert::Infallible, future::Future, io, net::SocketAddr, sync::Arc};
+use std::{convert::Infallible, future::Future, io, net::SocketAddr, num::NonZeroUsize, sync::Arc};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use bytes::{Buf, Bytes};
@@ -145,12 +145,12 @@ impl Socket {
     where
         F: Future<Output = Reply> + Send + 'static,
     {
-        let mut tasks = JoinSet::new();
-        let result = match self {
+        match self {
             Self::Udp(socket) => {
+                let mut tasks = JoinSet::new();
                 let socket = Arc::new(socket);
                 let mut buffer = vec![0; MAX_MESSAGE];
-                loop {
+                let result = loop {
                     tokio::select! {
                         biased;
                         _ = shutdown.changed() => break Ok(()),
@@ -170,30 +170,27 @@ impl Socket {
                             });
                         }
                     }
-                }
+                };
+                tasks.shutdown().await;
+                result
             }
-            Self::Tcp(socket, protocol, tls) => {
+            Self::Tcp(listener, protocol, tls) => {
                 let tls = Arc::new(tls);
-                loop {
-                    tokio::select! {
-                        biased;
-                        _ = shutdown.changed() => break Ok(()),
-                        Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
-                        accepted = socket.accept(), if tasks.len() < MAX_TASKS => {
-                            let (stream, peer) = match accepted {
-                                Ok(connection) => connection,
-                                Err(error) => break Err(error),
-                            };
-                            let (handler, tls, path) = (handler.clone(), tls.clone(), path.clone());
-                            tasks.spawn(async move {
-                                let call = move |packet| handler(peer, protocol, packet);
-                                if let Err(error) = serve_tcp(stream, protocol, tls.as_ref().as_ref(), path, call).await {
-                                    tracing::debug!(%peer, %error, "DNS stream ended");
-                                }
-                            });
+                crate::tcp::serve_until(
+                    listener,
+                    NonZeroUsize::new(MAX_TASKS),
+                    move |stream, peer| {
+                        let (handler, tls, path) = (handler.clone(), tls.clone(), path.clone());
+                        async move {
+                            let call = move |packet| handler(peer, protocol, packet);
+                            serve_tcp(stream, protocol, tls.as_ref().as_ref(), path, call).await
                         }
-                    }
-                }
+                    },
+                    async {
+                        let _ = shutdown.changed().await;
+                    },
+                )
+                .await
             }
             Self::Quic(endpoint, protocol) => {
                 crate::quic::serve_until(
@@ -219,9 +216,7 @@ impl Socket {
                 .await;
                 Ok(())
             }
-        };
-        tasks.shutdown().await;
-        result
+        }
     }
 }
 

@@ -7,10 +7,10 @@ use cheeze_transport::{
     http, hysteria2,
     inbound::{DatagramSession, Handler},
     socks5,
-    tcp::{ConnectError, ConnectRequest, Session},
+    tcp::{self, ConnectError, ConnectRequest, Session},
     trojan, tuic,
 };
-use tokio::{sync::watch, task::JoinSet};
+use tokio::sync::watch;
 
 use super::{State, udp_forward};
 use crate::config::{Hysteria2Inbound, InboundConfig, InboundKind, TrojanInbound, TuicInbound};
@@ -352,37 +352,23 @@ impl TcpInbound {
 
     async fn run(self, state: Arc<State>, mut shutdown: watch::Receiver<()>) -> io::Result<()> {
         tracing::info!(inbound = self.settings.protocol.name(), tag = %self.settings.tag, listen = %self.listener.local_addr()?, "proxy listener started");
-        let mut clients = JoinSet::new();
-        let result = loop {
-            tokio::select! {
-                biased;
-                _ = shutdown.changed() => break Ok(()),
-                Some(result) = clients.join_next(), if !clients.is_empty() => {
-                    if let Err(error) = result {
-                        tracing::warn!(tag = %self.settings.tag, %error, "proxy connection task failed");
-                    }
-                }
-                accepted = self.listener.accept() => {
-                    let (client, peer) = match accepted {
-                        Ok(connection) => connection,
-                        Err(error) => break Err(io::Error::new(
-                            error.kind(),
-                            format!("accept on inbound {:?}: {error}", self.settings.tag),
-                        )),
-                    };
-                    let state = Arc::clone(&state);
-                    let settings = Arc::clone(&self.settings);
-                    clients.spawn(async move {
-                        let handler = InboundHandler::new(state, settings.tag.clone());
-                        if let Err(error) = settings.serve(client, peer, &handler).await {
-                            tracing::debug!(tag = %settings.tag, %peer, %error, "proxy connection ended");
-                        }
-                    });
-                }
-            }
-        };
-        drop(self.listener);
-        clients.shutdown().await;
-        result
+        let tag = self.settings.tag.clone();
+        let settings = self.settings;
+        tcp::serve_until(
+            self.listener,
+            None,
+            move |client, peer| {
+                let handler = InboundHandler::new(state.clone(), settings.tag.clone());
+                let settings = settings.clone();
+                async move { settings.serve(client, peer, &handler).await }
+            },
+            async {
+                let _ = shutdown.changed().await;
+            },
+        )
+        .await
+        .map_err(|error| {
+            io::Error::new(error.kind(), format!("accept on inbound {tag:?}: {error}"))
+        })
     }
 }

@@ -10,6 +10,9 @@ use bytes::{Buf, Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
+mod listener;
+pub use listener::serve_until;
+
 /// A host and port, represented either as a socket address or as an unresolved name.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum Destination {
