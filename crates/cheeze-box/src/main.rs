@@ -49,9 +49,9 @@ struct ConfigArgs {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Check configuration syntax, merging, and field types (defaults to config.json).
+    /// Validate merged configuration and DNS capabilities (defaults to config.json).
     Check(ConfigArgs),
-    /// Run a SOCKS5 or HTTP proxy (defaults to config.json).
+    /// Run the configured proxy and DNS services (defaults to config.json).
     Run(ConfigArgs),
     /// Run standalone network tools.
     Tools(tools::ToolsArgs),
@@ -78,7 +78,11 @@ impl ConfigArgs {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
-        Command::Check(args) => cli.config.append(args).load(false).map(|_| ()),
+        Command::Check(args) => cli
+            .config
+            .append(args)
+            .load(false)
+            .and_then(|config| run::check(&config)),
         Command::Run(args) => cli.config.append(args).load(false).and_then(run::run),
         Command::Tools(args) => args.run(cli.config),
     };

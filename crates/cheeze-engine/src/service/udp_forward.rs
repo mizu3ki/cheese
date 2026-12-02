@@ -259,12 +259,10 @@ impl<S: DatagramSession> Flow<S> {
                 protocol: Some("dns"),
                 ..Default::default()
             };
-            let result = async {
-                let response = outbounds.exchange_dns(&packet, &context).await?;
-                flow.reply(&response).await
-            }
-            .await;
-            if let Err(error) = result {
+            if let cheeze_transport::dns::Reply::Message(response) =
+                outbounds.answer_dns(&packet, &context, true).await
+                && let Err(error) = flow.reply(&response).await
+            {
                 tracing::debug!(%error, "intercepted UDP DNS exchange failed");
             }
         });

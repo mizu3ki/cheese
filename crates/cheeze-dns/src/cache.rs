@@ -1,7 +1,7 @@
 mod disk;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     future::Future,
     io,
     path::PathBuf,
@@ -11,7 +11,7 @@ use std::{
 
 use hickory_proto::op::ResponseCode;
 use moka::{future::Cache, policy::Expiry};
-use tokio::sync::OnceCell;
+use tokio::{sync::OnceCell, task::JoinSet};
 
 use crate::{ExchangeOptions, Message, RData, RecordType};
 
@@ -19,7 +19,80 @@ use crate::{ExchangeOptions, Message, RData, RecordType};
 #[derive(Clone)]
 pub struct ResponseCache {
     backend: Backend,
-    flights: Arc<Mutex<HashMap<Key, Arc<Completed>>>>,
+    flights: Arc<Mutex<Flights>>,
+    policy: CachePolicy,
+    refresh: Arc<Mutex<Refresh>>,
+}
+
+/// Stores the outcome of legacy DNS address filters for a fixed duration.
+#[derive(Clone)]
+pub struct RejectedCache {
+    disk: Arc<disk::Backend>,
+    duration: Duration,
+}
+
+impl RejectedCache {
+    /// Creates a persistent rejection cache, opened on first use.
+    pub fn persistent(path: PathBuf, namespace: &[u8], duration: Duration) -> Self {
+        Self {
+            disk: Arc::new(disk::Backend::new(path, namespace, CachePolicy::default())),
+            duration,
+        }
+    }
+
+    pub(super) async fn contains(&self, server: &str, query: &Message) -> bool {
+        self.disk.get(&Self::key(server, query)).await.is_some()
+    }
+
+    pub(super) async fn insert(&self, server: &str, query: &Message) {
+        let Some(deadline) = Instant::now().checked_add(self.duration) else {
+            return;
+        };
+        let duration_ms = u64::try_from(self.duration.as_millis()).unwrap_or(u64::MAX);
+        let expiration = Expiration {
+            deadline,
+            unix_millis: unix_millis().saturating_add(duration_ms),
+        };
+        let marker = Message::error_msg(0, query.metadata.op_code, ResponseCode::Refused);
+        self.disk
+            .insert(
+                &Self::key(server, query),
+                Arc::new(Answer {
+                    response: marker,
+                    expiration: Some(expiration),
+                }),
+            )
+            .await;
+    }
+
+    /// Removes the persistent legacy filter results in this namespace.
+    pub async fn clear(&self) {
+        self.disk.clear().await;
+    }
+
+    fn key(server: &str, query: &Message) -> Key {
+        let question = &query.queries[0];
+        let mut bytes = server.as_bytes().to_vec();
+        bytes.push(0);
+        bytes.extend_from_slice(&u16::from(question.query_type()).to_be_bytes());
+        bytes.extend_from_slice(question.name().to_ascii().to_ascii_lowercase().as_bytes());
+        Key(bytes.into())
+    }
+}
+
+/// Freshness and retention policies for cached DNS answers.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CachePolicy {
+    /// How long an expired answer can still be served while refreshing it.
+    pub stale_for: Duration,
+    /// Keep returning cached answers until eviction, without aging TTLs.
+    pub disable_expire: bool,
+}
+
+#[derive(Default)]
+struct Refresh {
+    keys: HashSet<Key>,
+    tasks: JoinSet<Key>,
 }
 
 #[derive(Clone)]
@@ -46,14 +119,18 @@ impl Key {
         {
             return None;
         }
+        use hickory_proto::rr::rdata::opt::EdnsCode;
         let edns_payload = match query.edns.as_ref() {
             Some(edns)
                 if edns.version() == 0
-                    && !edns.flags().dnssec_ok
                     && edns.flags().z == 0
-                    && edns.options().options.is_empty() =>
+                    && edns
+                        .options()
+                        .options
+                        .iter()
+                        .all(|(key, _)| *key == EdnsCode::Subnet) =>
             {
-                u32::from(edns.max_payload())
+                u32::from(edns.max_payload()) | (u32::from(edns.flags().dnssec_ok) << 16)
             }
             Some(_) => return None,
             None => 0,
@@ -72,6 +149,12 @@ impl Key {
         // Use a separate entry for each response TTL policy.
         let ttl = options.rewrite_ttl.map_or(u64::MAX, u64::from);
         bytes.extend_from_slice(&ttl.to_be_bytes());
+        if let Some(subnet) = crate::options::client_subnet(query) {
+            let subnet = subnet.trunc().to_string();
+            bytes.push(0);
+            bytes.push(u8::try_from(subnet.len()).ok()?);
+            bytes.extend_from_slice(subnet.as_bytes());
+        }
         bytes.extend_from_slice(name.as_bytes());
         Some(Self(bytes.into()))
     }
@@ -119,11 +202,25 @@ impl Answer {
         }
     }
 
-    fn for_query(&self, query: &Message) -> Message {
+    fn is_fresh(&self, policy: CachePolicy) -> bool {
+        policy.disable_expire
+            || self
+                .expiration
+                .as_ref()
+                .is_none_or(|expiry| expiry.deadline > Instant::now())
+    }
+
+    fn stale_for_query(&self, query: &Message) -> Message {
+        let mut response = self.adapt(query, false);
+        rewrite_ttl(&mut response, 1);
+        response
+    }
+
+    fn adapt(&self, query: &Message, preserve_ttl: bool) -> Message {
         let mut response = self.response.clone();
         response.metadata.id = query.metadata.id;
         response.queries.clone_from(&query.queries);
-        if let Some(expiration) = &self.expiration {
+        if !preserve_ttl && let Some(expiration) = &self.expiration {
             let remaining = expiration
                 .deadline
                 .saturating_duration_since(Instant::now());
@@ -179,15 +276,18 @@ fn unix_millis() -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
-struct AnswerExpiry;
+struct AnswerExpiry(CachePolicy);
 
 impl Expiry<Key, Arc<Answer>> for AnswerExpiry {
     fn expire_after_create(&self, _: &Key, answer: &Arc<Answer>, now: Instant) -> Option<Duration> {
+        if self.0.disable_expire {
+            return None;
+        }
+        let deadline = answer.expiration.as_ref()?.deadline;
         Some(
-            answer
-                .expiration
-                .as_ref()?
-                .deadline
+            deadline
+                .checked_add(self.0.stale_for)
+                .unwrap_or(deadline)
                 .saturating_duration_since(now),
         )
     }
@@ -204,10 +304,12 @@ impl Expiry<Key, Arc<Answer>> for AnswerExpiry {
 }
 
 type Completed = OnceCell<Result<Arc<Answer>, Arc<io::Error>>>;
+type FlightKey = (Key, Duration);
+type Flights = HashMap<FlightKey, Arc<Completed>>;
 
 struct Flight<'a> {
-    key: Key,
-    flights: &'a Mutex<HashMap<Key, Arc<Completed>>>,
+    key: FlightKey,
+    flights: &'a Mutex<Flights>,
     completed: Arc<Completed>,
 }
 
@@ -225,23 +327,41 @@ impl ResponseCache {
     /// Creates an in-memory cache with the given maximum entry count.
     /// Cacheable responses expire according to their DNS TTLs.
     pub fn memory(capacity: u64) -> Self {
-        Self::new(Backend::Memory(
-            Cache::builder()
-                .max_capacity(capacity)
-                .expire_after(AnswerExpiry)
-                .build(),
-        ))
+        Self::memory_with_policy(capacity, CachePolicy::default())
+    }
+
+    /// Creates a memory cache with explicit expiration and refresh policy.
+    pub fn memory_with_policy(capacity: u64, policy: CachePolicy) -> Self {
+        Self::new(
+            Backend::Memory(
+                Cache::builder()
+                    .max_capacity(capacity)
+                    .expire_after(AnswerExpiry(policy))
+                    .build(),
+            ),
+            policy,
+        )
     }
 
     /// Opens a cheeze-box cache on first use. The namespace identifies the upstream configuration.
     pub fn persistent(path: PathBuf, namespace: &[u8]) -> Self {
-        Self::new(Backend::Disk(Arc::new(disk::Backend::new(path, namespace))))
+        Self::persistent_with_policy(path, namespace, CachePolicy::default())
     }
 
-    fn new(backend: Backend) -> Self {
+    /// Creates a persistent response cache with explicit expiration and refresh policy.
+    pub fn persistent_with_policy(path: PathBuf, namespace: &[u8], policy: CachePolicy) -> Self {
+        Self::new(
+            Backend::Disk(Arc::new(disk::Backend::new(path, namespace, policy))),
+            policy,
+        )
+    }
+
+    fn new(backend: Backend, policy: CachePolicy) -> Self {
         Self {
             backend,
             flights: Arc::new(Mutex::new(HashMap::new())),
+            policy,
+            refresh: Arc::default(),
         }
     }
 
@@ -251,7 +371,7 @@ impl ResponseCache {
         query: &Message,
         options: ExchangeOptions,
         coalesce: bool,
-        request: impl Future<Output = io::Result<Message>>,
+        request: impl Future<Output = io::Result<Message>> + Send + 'static,
     ) -> io::Result<Message> {
         let Some(key) = Key::new(upstream, query, options) else {
             tracing::trace!(upstream, reason = "uncacheable_query", "DNS cache bypassed");
@@ -261,11 +381,16 @@ impl ResponseCache {
             }
             return Ok(response);
         };
-        if let Backend::Memory(cache) = &self.backend
-            && let Some(answer) = cache.get(&key).await
-        {
-            tracing::trace!(upstream, backend = "memory", "DNS cache hit");
-            return Ok(answer.for_query(query));
+        if let Some(answer) = self.backend.get(&key).await {
+            if answer.is_fresh(self.policy) {
+                return Ok(answer.adapt(query, self.policy.disable_expire));
+            }
+            if !options.disable_optimistic_cache {
+                if coalesce {
+                    self.refresh(key, options, request);
+                }
+                return Ok(answer.stale_for_query(query));
+            }
         }
         // Bootstrap and detour lookups can depend on another upstream. They may
         // reuse stored responses but never wait for a different query's flight.
@@ -273,24 +398,76 @@ impl ResponseCache {
             return self
                 .load(upstream, &key, options, request)
                 .await
-                .map(|answer| answer.for_query(query));
+                .map(|answer| answer.adapt(query, self.policy.disable_expire));
         }
-        let flight = self.flight(key);
+        let flight = self.flight(key, options);
         let result = flight
             .completed
             .get_or_init(async || {
-                self.load(upstream, &flight.key, options, request)
+                self.load(upstream, &flight.key.0, options, request)
                     .await
                     .map_err(Arc::new)
             })
             .await;
         match result {
-            Ok(answer) => Ok(answer.for_query(query)),
+            Ok(answer) => Ok(answer.adapt(query, self.policy.disable_expire)),
             Err(error) => Err(io::Error::new(error.kind(), error.clone())),
         }
     }
 
-    fn flight(&self, key: Key) -> Flight<'_> {
+    /// Invalidates stored responses and cancels optimistic refreshes.
+    pub async fn clear(&self) {
+        self.shutdown().await;
+        match &self.backend {
+            Backend::Memory(cache) => cache.invalidate_all(),
+            Backend::Disk(cache) => cache.clear().await,
+        }
+    }
+
+    /// Cancels and joins optimistic refreshes owned by this cache.
+    pub async fn shutdown(&self) {
+        let mut tasks = {
+            let mut refresh = self.refresh.lock().unwrap();
+            refresh.keys.clear();
+            std::mem::take(&mut refresh.tasks)
+        };
+        tasks.shutdown().await;
+    }
+
+    fn refresh(
+        &self,
+        key: Key,
+        options: ExchangeOptions,
+        request: impl Future<Output = io::Result<Message>> + Send + 'static,
+    ) {
+        let mut refresh = self.refresh.lock().unwrap();
+        while let Some(Ok(key)) = refresh.tasks.try_join_next() {
+            refresh.keys.remove(&key);
+        }
+        if refresh.keys.len() >= 256 || !refresh.keys.insert(key.clone()) {
+            return;
+        }
+        let cache = Self {
+            refresh: Arc::default(),
+            ..self.clone()
+        };
+        refresh.tasks.spawn(async move {
+            let flight = cache.flight(key.clone(), options);
+            let _ = flight
+                .completed
+                .get_or_init(|| async {
+                    cache
+                        .load("optimistic", &key, options, request)
+                        .await
+                        .map_err(Arc::new)
+                })
+                .await;
+            key
+        });
+    }
+
+    fn flight(&self, key: Key, options: ExchangeOptions) -> Flight<'_> {
+        let key = (key, options.timeout.unwrap_or(crate::QUERY_TIMEOUT));
         let mut flights = self.flights.lock().unwrap();
         let completed = flights.entry(key.clone()).or_default().clone();
         Flight {
@@ -311,7 +488,9 @@ impl ResponseCache {
             Backend::Memory(_) => "memory",
             Backend::Disk(_) => "disk",
         };
-        if let Some(answer) = self.backend.get(key).await {
+        if let Some(answer) = self.backend.get(key).await
+            && answer.is_fresh(self.policy)
+        {
             tracing::trace!(upstream, backend, "DNS cache hit");
             return Ok(answer);
         }
@@ -416,9 +595,88 @@ mod tests {
         let uncached = a.with_options(ExchangeOptions {
             disable_cache: true,
             rewrite_ttl: None,
+            ..Default::default()
         });
         uncached.exchange(&two).await.unwrap();
         assert_eq!(count.load(Ordering::Relaxed), 3);
+    }
+
+    #[tokio::test]
+    async fn serves_stale_once_and_coalesces_a_background_refresh() {
+        let cache = ResponseCache::memory_with_policy(
+            1024,
+            CachePolicy {
+                stale_for: Duration::from_secs(60),
+                ..Default::default()
+            },
+        );
+        let request = query("test.example.", 5);
+        let options = ExchangeOptions::default();
+        let key = Key::new("upstream", &request, options).unwrap();
+        let mut cached = Answer::from_upstream(answer(&request, 60), options);
+        cached.expiration.as_mut().unwrap().deadline -= Duration::from_secs(61);
+        cache.backend.insert(&key, Arc::new(cached)).await;
+
+        let count = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(tokio::sync::Notify::new());
+        let resolver = {
+            let count = count.clone();
+            let release = release.clone();
+            Resolver::with_exchange(move |request| {
+                let count = count.clone();
+                let release = release.clone();
+                Box::pin(async move {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    release.notified().await;
+                    Ok(answer(&request, 90))
+                })
+            })
+            .with_cache(cache.clone(), "upstream", true)
+        };
+        for _ in 0..2 {
+            let response = resolver.exchange(&request).await.unwrap();
+            assert_eq!(response.answers[0].ttl, 1);
+            assert_eq!(response.metadata.id, request.metadata.id);
+        }
+        release.notify_one();
+        let fresh = resolver
+            .with_options(ExchangeOptions {
+                disable_optimistic_cache: true,
+                ..Default::default()
+            })
+            .exchange(&request)
+            .await
+            .unwrap();
+        assert!(fresh.answers[0].ttl >= 89);
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        cache.shutdown().await;
+    }
+
+    #[test]
+    fn distinguishes_effective_edns_subnet_and_dnssec() {
+        let request = query("test.example.", 5);
+        let plain = ExchangeOptions::default();
+        let first = ExchangeOptions {
+            client_subnet: Some(crate::Subnet::parse("192.0.2.45/24").unwrap()),
+            ..plain
+        };
+        let second = ExchangeOptions {
+            client_subnet: Some(crate::Subnet::parse("203.0.113.61/24").unwrap()),
+            ..plain
+        };
+        let first_query = first.prepare(&request);
+        let second_query = second.prepare(&request);
+        assert!(
+            Key::new("upstream", &first_query, plain) != Key::new("upstream", &second_query, plain)
+        );
+        let mut dnssec = first_query.clone();
+        dnssec.edns.as_mut().unwrap().set_dnssec_ok(true);
+        assert!(Key::new("upstream", &first_query, plain) != Key::new("upstream", &dnssec, plain));
+        let removed = ExchangeOptions {
+            client_subnet: Some(crate::Subnet::Remove),
+            ..plain
+        };
+        assert!(crate::options::client_subnet(&removed.prepare(&first_query)).is_none());
     }
 
     #[test]
@@ -437,7 +695,7 @@ mod tests {
             let ttl = response_ttl(&original);
             let mut cached = Answer::from_upstream(original, ExchangeOptions::default());
             cached.expiration.as_mut().unwrap().deadline -= Duration::from_secs(5);
-            let aged = cached.for_query(&request);
+            let aged = cached.adapt(&request, false);
             assert_eq!(response_ttl(&aged), ttl - 5);
         }
 

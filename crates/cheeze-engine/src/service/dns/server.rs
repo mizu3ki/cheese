@@ -1,26 +1,30 @@
 use std::{io, net::SocketAddr, sync::Arc};
 
-use cheeze_dns::{
-    Datagram, Message, RData, Record, RecordType, Resolver, exchange_over_tcp, exchange_over_udp,
-};
+use cheeze_dns::{Datagram, Message, Resolver, exchange_over_tcp, exchange_over_udp};
 use cheeze_rules::{MatchContext, Network};
-use cheeze_transport::{tcp::Destination, udp};
-use tokio::net::{UdpSocket, lookup_host};
+use cheeze_transport::{
+    dns::{Protocol, SecureClient},
+    stream::{DialOptions, Open, StreamDialer},
+    tcp::Destination,
+    udp::{self, DatagramDialer, DatagramPath},
+};
+use tokio::{net::UdpSocket, time::Instant};
 
-use super::{Outbounds, invalid, mapping::FakeIp};
+use super::{Outbounds, invalid, mapping::FakeIp, platform};
 use crate::config::{DnsServer, DomainResolverConfig};
 
 #[derive(Clone)]
 pub(super) enum Server {
-    Local,
+    Local(Arc<platform::Local>),
     FakeIp(Arc<FakeIp>),
     Remote(Remote),
-    Unsupported(String),
+    Platform(Arc<platform::Server>),
 }
 
 #[derive(Clone)]
 pub(super) struct Remote {
-    pub(super) tcp: bool,
+    pub(super) protocol: Protocol,
+    secure: Option<Arc<SecureClient>>,
     target: Destination,
     pub detour: Option<String>,
     pub outbound: Option<usize>,
@@ -28,54 +32,88 @@ pub(super) struct Remote {
 }
 
 impl Server {
-    pub fn from_config(config: &DnsServer) -> io::Result<Self> {
+    pub fn from_config(
+        config: &DnsServer,
+        clock: Option<Arc<dyn cheeze_tls::TimeProvider>>,
+        platform: &platform::Registry,
+        cache: Option<&crate::config::DnsCacheFile>,
+        neighbors: &Arc<platform::Neighbors>,
+    ) -> io::Result<Self> {
         Ok(match config {
-            DnsServer::Local => Self::Local,
-            DnsServer::FakeIp { v4, v6 } => Self::FakeIp(Arc::new(FakeIp::new(*v4, *v6)?)),
-            DnsServer::Remote {
-                tcp,
-                target,
+            DnsServer::Local {
+                prefer_go,
+                neighbor_domain,
                 detour,
-                bootstrap,
-            } => Self::Remote(Remote {
-                tcp: *tcp,
-                target: target.clone(),
-                detour: detour.clone(),
+            } => Self::Local(Arc::new(platform::Local::new(
+                *prefer_go,
+                neighbor_domain.clone(),
+                neighbors.clone(),
+                detour.clone(),
+                platform.service().map(|(config, _)| config.address),
+            ))),
+            DnsServer::FakeIp { v4, v6 } => Self::FakeIp(Arc::new(FakeIp::new(*v4, *v6, cache)?)),
+            DnsServer::Remote(remote) => Self::Remote(Remote {
+                protocol: remote.protocol,
+                target: remote.target.clone(),
+                detour: remote.detour.clone(),
                 outbound: None,
-                bootstrap: bootstrap.clone(),
+                bootstrap: remote.bootstrap.clone(),
+                secure: remote
+                    .secure
+                    .as_ref()
+                    .map(|tls| SecureClient::new(remote.protocol, tls.build(clock)?).map(Arc::new))
+                    .transpose()?,
             }),
-            DnsServer::Unsupported(kind) => Self::Unsupported(kind.clone()),
+            config => Self::Platform(Arc::new(platform.build(config)?)),
         })
+    }
+
+    pub async fn prefers(&self, name: &str) -> bool {
+        match self {
+            Self::Platform(server) => server.prefers(name),
+            Self::Local(server) => server.prefers(name).await,
+            _ => false,
+        }
     }
 
     pub fn kind(&self) -> &str {
         match self {
-            Self::Local => "local",
+            Self::Local(_) => "local",
             Self::FakeIp(_) => "fakeip",
-            Self::Remote(server) if server.tcp => "tcp",
-            Self::Remote(_) => "udp",
-            Self::Unsupported(kind) => kind,
+            Self::Remote(server) => server.protocol.name(),
+            Self::Platform(server) => server.kind(),
         }
     }
 
-    pub async fn exchange(&self, outbounds: &Outbounds, query: &Message) -> io::Result<Message> {
+    pub fn zero_id(&self) -> bool {
+        matches!(self, Self::Remote(server) if matches!(server.protocol, Protocol::Https | Protocol::H3 | Protocol::Quic))
+    }
+
+    pub async fn exchange(
+        &self,
+        outbounds: &Outbounds,
+        query: &Message,
+        deadline: Instant,
+    ) -> io::Result<Message> {
         match self {
-            Self::Local => system_exchange(query).await,
-            Self::FakeIp(server) => server.exchange(query),
-            Self::Remote(server) => server.exchange(outbounds, query).await,
-            Self::Unsupported(kind) => {
-                Err(invalid(format!("unsupported DNS server type {kind:?}")))
-            }
+            Self::Local(server) => server.exchange(query, deadline, Some(outbounds)).await,
+            Self::FakeIp(server) => server.exchange(query).await,
+            Self::Remote(server) => server.exchange(outbounds, query, deadline).await,
+            Self::Platform(server) => server.exchange(outbounds, query, deadline).await,
         }
     }
 }
 
 impl Remote {
-    async fn exchange(&self, outbounds: &Outbounds, query: &Message) -> io::Result<Message> {
-        let deadline = tokio::time::Instant::now() + cheeze_dns::QUERY_TIMEOUT;
+    async fn exchange(
+        &self,
+        outbounds: &Outbounds,
+        query: &Message,
+        deadline: Instant,
+    ) -> io::Result<Message> {
         let destinations = self.destinations(outbounds).await?;
         try_candidates(&destinations,deadline,|target| async move {
-            self.exchange_target(outbounds,target,query).await.inspect_err(|error|{
+            self.exchange_target(outbounds,target,query,deadline).await.inspect_err(|error|{
                 tracing::debug!(?target,detour=self.detour.as_deref(),%error,"DNS upstream attempt failed");
             })
         }).await
@@ -92,7 +130,11 @@ impl Remote {
                 Some(&bootstrap.server),
                 bootstrap.strategy,
                 &MatchContext {
-                    network: Some(if self.tcp { Network::Tcp } else { Network::Udp }),
+                    network: Some(if self.protocol.datagram() {
+                        Network::Udp
+                    } else {
+                        Network::Tcp
+                    }),
                     ..Default::default()
                 },
                 bootstrap.exchange,
@@ -109,12 +151,22 @@ impl Remote {
         outbounds: &Outbounds,
         target: &Destination,
         query: &Message,
+        deadline: Instant,
     ) -> io::Result<Message> {
-        if !self.tcp {
+        if let Some(secure) = &self.secure {
+            let path = RemotePath {
+                outbounds,
+                index: self.outbound,
+            };
+            let packet = query.to_vec().map_err(io::Error::other)?;
+            let answer = secure.exchange(target, &packet, &path, &path).await?;
+            return cheeze_dns::validate_response(query, &answer);
+        }
+        if self.protocol == Protocol::Udp {
             let answer = if let Some(index) = self.outbound {
-                exchange_udp_path(outbounds.open_udp(index, target).await?, query).await?
+                exchange_udp_path(outbounds.open_udp(index, target).await?, query, deadline).await?
             } else if let Destination::Ip(address) = target {
-                exchange_udp_addresses(&[*address], query).await?
+                exchange_udp_addresses(&[*address], query, deadline).await?
             } else {
                 return Err(invalid("DNS server hostname has not been resolved"));
             };
@@ -131,33 +183,118 @@ impl Remote {
     }
 }
 
-async fn exchange_udp_path(path: udp::DatagramPath, query: &Message) -> io::Result<Message> {
+pub(super) async fn classic_exchange(
+    outbounds: &Outbounds,
+    index: Option<usize>,
+    target: SocketAddr,
+    query: &Message,
+    deadline: Instant,
+) -> io::Result<Message> {
+    Remote {
+        protocol: Protocol::Udp,
+        secure: None,
+        target: Destination::Ip(target),
+        detour: None,
+        outbound: index,
+        bootstrap: None,
+    }
+    .exchange(outbounds, query, deadline)
+    .await
+}
+
+pub(super) async fn resolved_tls(
+    outbounds: &Outbounds,
+    address: SocketAddr,
+    name: String,
+    query: &Message,
+) -> io::Result<Message> {
+    let client = SecureClient::new(
+        Protocol::Tls,
+        cheeze_transport::dns::SecureOptions {
+            tls: cheeze_tls::client_config(None)?,
+            server_name: name,
+            uri: http::Uri::from_static("https://localhost/dns-query"),
+            method: http::Method::POST,
+            headers: http::HeaderMap::new(),
+        },
+    )?;
+    let path = RemotePath {
+        outbounds,
+        index: None,
+    };
+    let packet = query.to_vec().map_err(io::Error::other)?;
+    let answer = client
+        .exchange(&Destination::Ip(address), &packet, &path, &path)
+        .await?;
+    cheeze_dns::validate_response(query, &answer)
+}
+
+struct RemotePath<'a> {
+    outbounds: &'a Outbounds,
+    index: Option<usize>,
+}
+
+impl StreamDialer for RemotePath<'_> {
+    fn open_stream<'a>(&'a self, target: &'a Destination, options: DialOptions) -> Open<'a> {
+        Box::pin(async move {
+            if let Some(index) = self.index {
+                self.outbounds.open_stream(index, target, options).await
+            } else {
+                self.outbounds.direct().open_stream(target, options).await
+            }
+        })
+    }
+}
+
+impl DatagramDialer for RemotePath<'_> {
+    fn open_datagram<'a>(
+        &'a self,
+        target: &'a Destination,
+        options: DialOptions,
+    ) -> Open<'a, DatagramPath> {
+        Box::pin(async move {
+            match (self.index, target) {
+                (Some(index), _) => self.outbounds.open_datagram(index, target, options).await,
+                (None, Destination::Ip(ip)) => Ok(DatagramPath::Direct(vec![*ip])),
+                _ => Err(invalid("unresolved secure DNS destination")),
+            }
+        })
+    }
+}
+
+async fn exchange_udp_path(
+    path: udp::DatagramPath,
+    query: &Message,
+    deadline: Instant,
+) -> io::Result<Message> {
     match path {
-        udp::DatagramPath::Direct(addresses) => exchange_udp_addresses(&addresses, query).await,
+        udp::DatagramPath::Direct(addresses) => {
+            exchange_udp_addresses(&addresses, query, deadline).await
+        }
         path => exchange_over_udp(&ProxyDatagram(path.connect().await?), query).await,
     }
 }
 
-async fn exchange_udp_addresses(addresses: &[SocketAddr], query: &Message) -> io::Result<Message> {
-    try_candidates(
-        addresses,
-        tokio::time::Instant::now() + cheeze_dns::QUERY_TIMEOUT,
-        |addr| async move {
-            let local: SocketAddr = if addr.is_ipv4() {
-                ([0; 4], 0).into()
-            } else {
-                ([0; 8], 0).into()
-            };
-            let socket = UdpSocket::bind(local).await?;
-            socket.connect(addr).await?;
-            exchange_over_udp(&socket, query).await
-        },
-    )
+async fn exchange_udp_addresses(
+    addresses: &[SocketAddr],
+    query: &Message,
+    deadline: Instant,
+) -> io::Result<Message> {
+    try_candidates(addresses, deadline, |addr| async move {
+        let local: SocketAddr = if addr.is_ipv4() {
+            ([0; 4], 0).into()
+        } else {
+            ([0; 8], 0).into()
+        };
+        let socket = UdpSocket::bind(local).await?;
+        socket.connect(addr).await?;
+        exchange_over_udp(&socket, query).await
+    })
     .await
 }
 
 // Leave time for later candidates if an earlier server silently drops the query.
-async fn try_candidates<'a, T, F>(
+pub(super) async fn try_candidates<'a, T, F>(
     candidates: &'a [T],
     deadline: tokio::time::Instant,
     exchange: impl Fn(&'a T) -> F,
@@ -197,35 +334,14 @@ impl Datagram for ProxyDatagram {
 }
 
 pub(crate) fn local_resolver() -> Resolver {
-    Resolver::with_exchange(|query| Box::pin(async move { system_exchange(&query).await }))
-}
-
-async fn system_exchange(query: &Message) -> io::Result<Message> {
-    let question = &query.queries[0];
-    let hosts = question.name().to_ascii();
-    let record_type = question.query_type();
-    if !matches!(record_type, RecordType::A | RecordType::AAAA) {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "local DNS supports A and AAAA queries",
-        ));
-    }
-    let addresses = lookup_host((hosts.trim_end_matches('.'), 0)).await?;
-    let mut answer = Message::response(query.metadata.id, query.metadata.op_code);
-    answer.queries = query.queries.clone();
-    answer.metadata.recursion_available = true;
-    let ipv4 = record_type == RecordType::A;
-    for ip in addresses
-        .map(|addr| addr.ip())
-        .filter(|ip| ip.is_ipv4() == ipv4)
-    {
-        answer.answers.push(Record::from_rdata(
-            question.name().clone(),
-            60,
-            RData::from(ip),
-        ));
-    }
-    Ok(answer)
+    Arc::new(platform::Local::new(
+        false,
+        Vec::new(),
+        Arc::new(platform::Neighbors::new(&[])),
+        None,
+        None,
+    ))
+    .resolver()
 }
 
 #[cfg(test)]

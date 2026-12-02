@@ -84,6 +84,18 @@ impl udp::DatagramDialer for OutboundDialer {
 }
 
 impl FetchClient {
+    /// Loads external rule-set resources before configuring a fixed outbound fetch.
+    pub async fn prepare(config: &Config, outbound: Option<&str>) -> io::Result<Self> {
+        super::rule_sources::prepare(config).await?;
+        Self::new(config, outbound)
+    }
+
+    /// Loads external rule-set resources before configuring routed fetch.
+    pub async fn prepare_routed(config: &Config) -> io::Result<Self> {
+        super::rule_sources::prepare(config).await?;
+        Self::routed(config)
+    }
+
     /// Uses an explicit tag, or the default outbound selected by the configuration.
     pub fn new(config: &Config, outbound: Option<&str>) -> io::Result<Self> {
         let outbounds = build_outbounds(config)?;
@@ -111,7 +123,7 @@ impl FetchClient {
     pub fn routed(config: &Config) -> io::Result<Self> {
         let rules = config.compile_rules(RuleKind::Route).map_err(invalid)?;
         let router = Router {
-            rules,
+            rules: std::sync::RwLock::new(Arc::new(rules)),
             outbounds: build_outbounds(config)?,
         };
         Ok(Self {
@@ -179,6 +191,28 @@ impl Routed {
         });
         Ok(Arc::clone(client))
     }
+}
+
+pub(super) async fn download_rule_set(
+    outbounds: Arc<Outbounds>,
+    tag: Option<String>,
+    url: String,
+) -> io::Result<Vec<u8>> {
+    let outbound = outbounds
+        .index(tag.as_deref())
+        .ok_or_else(|| invalid(format!("rule-set download outbound {tag:?} not found")))?;
+    let client = http::FetchClient::new(OutboundDialer {
+        outbounds,
+        outbound,
+        targets: Vec::new(),
+    });
+    let mut payload = Vec::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        client.fetch(&url, &mut payload),
+    )
+    .await??;
+    Ok(payload)
 }
 
 fn build_outbounds(config: &Config) -> io::Result<Arc<Outbounds>> {

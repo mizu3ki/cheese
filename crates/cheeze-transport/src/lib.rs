@@ -7,6 +7,7 @@
 mod address;
 /// Username/password credentials and validation for proxy protocols.
 pub mod auth;
+pub mod dns;
 pub mod http;
 pub mod hysteria2;
 mod quic;

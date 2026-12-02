@@ -63,7 +63,9 @@ fn fetch(config: &Config, outbound: Option<&str>, urls: &[String]) -> Result<(),
         .map_err(|error| format!("initialize runtime: {error}"))?;
     tracing::dispatcher::with_default(&dispatch, || {
         runtime.block_on(async {
-            let client = FetchClient::new(config, outbound).map_err(|error| error.to_string())?;
+            let client = FetchClient::prepare(config, outbound)
+                .await
+                .map_err(|error| error.to_string())?;
             let mut stdout = io::stdout();
             for (index, url) in urls.iter().enumerate() {
                 client

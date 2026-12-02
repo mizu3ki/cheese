@@ -79,6 +79,35 @@ pub async fn exchange_over_tcp(
     Ok(response)
 }
 
+/// Serializes a UDP response within the querying client's advertised limit.
+pub fn udp_response(query: &Message, mut response: Message) -> io::Result<Vec<u8>> {
+    let size = usize::from(query.max_payload().clamp(512, 4096));
+    let mut packet = response.to_vec().map_err(io::Error::other)?;
+    if packet.len() > size {
+        response.metadata.truncation = true;
+        response.answers.clear();
+        response.authorities.clear();
+        response.additionals.clear();
+        if let Some(edns) = &mut response.edns {
+            edns.options_mut().options.clear();
+        }
+        packet = response.to_vec().map_err(io::Error::other)?;
+    }
+    Ok(packet)
+}
+
+/// Parses a wire response and checks that it answers the sent query.
+pub fn validate_response(query: &Message, packet: &[u8]) -> io::Result<Message> {
+    let answer = Message::from_vec(packet).map_err(io::Error::other)?;
+    if !matches_query(query, &answer) || answer.metadata.truncation {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid DNS response",
+        ));
+    }
+    Ok(answer)
+}
+
 fn matches_query(query: &Message, response: &Message) -> bool {
     response.metadata.message_type == MessageType::Response
         && response.metadata.id == query.metadata.id

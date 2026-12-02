@@ -1,3 +1,9 @@
+use std::{
+    collections::VecDeque,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+
 use serde::Deserialize;
 
 use super::{
@@ -68,8 +74,10 @@ action_parameters! {
     pub disable_optimistic_cache: bool,
     /// Overrides the DNS response TTL in seconds.
     pub rewrite_ttl: u32,
-    client_subnet: String,
-    remove_client_subnet: bool,
+    /// Client address or prefix to send using EDNS Client Subnet.
+    pub client_subnet: String,
+    /// Removes an incoming or globally configured EDNS Client Subnet.
+    pub remove_client_subnet: bool,
     race: bool,
     speculative: bool,
     /// Hostname or IP to substitute as the routed destination.
@@ -155,6 +163,7 @@ pub struct Action {
     parameters: ActionParameters,
     response_tag: Option<String>,
     predefined: Option<Box<super::PredefinedResponse>>,
+    reject_window: Option<Box<Mutex<VecDeque<Instant>>>>,
 }
 
 impl Action {
@@ -166,6 +175,36 @@ impl Action {
     /// Returns the typed configuration parameters for the executor.
     pub fn parameters(&self) -> &ActionParameters {
         &self.parameters
+    }
+
+    /// Returns whether a DNS reject action should drop this query.
+    ///
+    /// A default reject drops queries after 50 matches in a rolling 30-second
+    /// window unless its configuration disables automatic dropping.
+    pub fn drops_dns_request(&self) -> bool {
+        if self.kind != ActionKind::Reject {
+            return false;
+        }
+        if self.parameters.method.as_deref() == Some("drop") {
+            return true;
+        }
+        let Some(window) = &self.reject_window else {
+            return false;
+        };
+        let mut window = window.lock().unwrap();
+        let now = Instant::now();
+        while window
+            .front()
+            .is_some_and(|time| now.duration_since(*time) > Duration::from_secs(30))
+        {
+            window.pop_front();
+        }
+        let drop = window.len() == 50;
+        if drop {
+            window.pop_front();
+        }
+        window.push_back(now);
+        drop
     }
 
     /// Returns the response records compiled for a predefined DNS action.
@@ -255,6 +294,21 @@ impl Action {
         if kind == ActionKind::RouteOptions && !parameters.has_route_options(section) {
             return Err("route-options requires at least one option".into());
         }
+        let mut reject_window = None;
+        if section == RuleKind::Dns && kind == ActionKind::Reject {
+            match parameters.method.as_deref() {
+                None | Some("" | "default") => {
+                    if parameters.no_drop != Some(true) {
+                        reject_window = Some(Box::new(Mutex::new(VecDeque::new())));
+                    }
+                }
+                Some("drop") if parameters.no_drop == Some(true) => {
+                    return Err("no_drop conflicts with reject method drop".into());
+                }
+                Some("drop") => {}
+                Some(_) => return Err("DNS reject method must be default or drop".into()),
+            }
+        }
         let predefined = (kind == ActionKind::Predefined)
             .then(|| super::PredefinedResponse::compile(&parameters).map(Box::new))
             .transpose()?;
@@ -263,6 +317,7 @@ impl Action {
             parameters,
             response_tag: None,
             predefined,
+            reject_window,
         })
     }
 }

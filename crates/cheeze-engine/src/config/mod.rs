@@ -4,7 +4,6 @@
 //! receives typed settings and builds services and rule programs from them.
 
 mod dns;
-mod duration;
 mod input;
 mod log;
 mod merge;
@@ -15,9 +14,12 @@ use std::{borrow::Borrow, path::Path};
 
 pub use cheeze_rules::config_json::ParseError;
 use cheeze_rules::config_json::section_field;
-pub(crate) use dns::DnsServer;
+pub use dns::InboundDns;
+pub(crate) use dns::{
+    CacheFile as DnsCacheFile, DnsServer, ResolvedConfig, duration as dns_duration,
+};
 
-pub(crate) use duration::parse_duration;
+pub(crate) use cheeze_rules::config_json::parse_duration;
 pub use log::{LogConfig, LogConfigError, LogLevel, LogOutput};
 pub use merge::MergeError;
 use serde_json::{Map, Value};
@@ -38,6 +40,7 @@ struct ConfigInput {
     route: Option<RouteInput>,
     ntp: Option<service::NtpInput>,
     experimental: Option<dns::ExperimentalInput>,
+    services: Option<Vec<dns::ServiceInput>>,
 }
 
 #[derive(Default, Deserialize)]
@@ -47,6 +50,7 @@ struct RouteInput {
     #[serde(flatten)]
     rule_sets: cheeze_rules::RuleSetOptions,
     default_domain_resolver: Option<service::ResolverInput>,
+    dhcp_lease_files: Option<input::OneOrMany<std::path::PathBuf>>,
 }
 
 /// A configuration object and its original text, including comments.
@@ -61,6 +65,9 @@ pub struct Config {
     rule_sets: cheeze_rules::RuleSetOptions,
     default_domain_resolver: Option<DomainResolverConfig>,
     cache_file: Option<dns::CacheFile>,
+    dns_services: Vec<ResolvedConfig>,
+    dhcp_lease_files: Vec<std::path::PathBuf>,
+    rule_sources: tokio::sync::OnceCell<Vec<LoadedRuleSet>>,
 }
 
 impl std::fmt::Debug for Config {
@@ -153,24 +160,7 @@ impl Config {
             .collect::<Result<_, _>>()?;
         let route = input.route.unwrap_or_default();
         let dns = input.dns.unwrap_or_default().build()?;
-        let cache_file = if dns.disable_cache {
-            None
-        } else {
-            input
-                .experimental
-                .and_then(|experimental| experimental.cache_file)
-                .filter(|file| file.enabled == Some(true) && file.store_dns == Some(true))
-                .map(|file| {
-                    Ok(dns::CacheFile {
-                        namespace: cache_namespace(
-                            &document,
-                            file.cache_id.as_deref().unwrap_or_default(),
-                        )?,
-                        path: file.path.filter(|path| !path.as_os_str().is_empty()),
-                    })
-                })
-                .transpose()?
-        };
+        let cache_file = build_cache_file(input.experimental, &document)?;
         Ok(Self {
             source,
             document,
@@ -192,6 +182,9 @@ impl Config {
                 "route.default_domain_resolver",
             )?,
             cache_file,
+            dns_services: dns::build_services(input.services.unwrap_or_default())?,
+            dhcp_lease_files: input::OneOrMany::into_vec(route.dhcp_lease_files),
+            rule_sources: tokio::sync::OnceCell::new(),
         })
     }
 
@@ -214,7 +207,7 @@ impl Config {
     /// Returns validated proxy settings for a service with at least one inbound.
     /// The runtime resolves outbound detour tags when assembling its graph.
     pub fn service_config(&self) -> Result<ServiceConfig, ServiceConfigError> {
-        if self.service.inbounds.is_empty() {
+        if self.service.inbounds.is_empty() && self.dns_services.is_empty() {
             return Err(service::invalid("expected at least one inbound"));
         }
         Ok(self.service.clone())
@@ -234,19 +227,120 @@ impl Config {
     pub(crate) fn default_domain_resolver(&self) -> Option<&DomainResolverConfig> {
         self.default_domain_resolver.as_ref()
     }
-    pub(crate) fn cache_file(&self) -> Option<&dns::CacheFile> {
+    pub(crate) fn dhcp_lease_files(&self) -> &[std::path::PathBuf] {
+        &self.dhcp_lease_files
+    }
+    pub(crate) fn dns_services(&self) -> &[ResolvedConfig] {
+        &self.dns_services
+    }
+    pub(crate) fn cache_file(&self) -> Option<&DnsCacheFile> {
         self.cache_file.as_ref()
     }
+    pub(crate) fn rule_sources(&self) -> &tokio::sync::OnceCell<Vec<LoadedRuleSet>> {
+        &self.rule_sources
+    }
+
+    pub(crate) fn rule_resources(
+        &self,
+    ) -> Result<Vec<cheeze_rules::ExternalRuleSet<'_>>, cheeze_rules::CompileError> {
+        self.rule_sets
+            .external_sources(&[&self.route, &self.dns.rules])
+    }
+
+    pub(crate) fn rule_definitions(&self) -> RuleDefinitions {
+        RuleDefinitions {
+            route: self.route.clone(),
+            dns: self.dns.rules.clone(),
+            sets: self.rule_sets.clone(),
+        }
+    }
+
     pub(crate) fn compile_rules(
         &self,
         kind: cheeze_rules::RuleKind,
+    ) -> Result<cheeze_rules::RuleProgram, cheeze_rules::CompileError> {
+        let sources = self
+            .rule_sources
+            .get()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        self.compile_rules_with(kind, sources)
+    }
+
+    pub(crate) fn compile_rules_with(
+        &self,
+        kind: cheeze_rules::RuleKind,
+        sources: &[LoadedRuleSet],
     ) -> Result<cheeze_rules::RuleProgram, cheeze_rules::CompileError> {
         let rules = match kind {
             cheeze_rules::RuleKind::Route => &self.route,
             cheeze_rules::RuleKind::Dns => &self.dns.rules,
         };
-        cheeze_rules::RuleProgram::from_rules(rules, &self.rule_sets, kind, &[])
+        compile_rule_program(rules, &self.rule_sets, kind, sources)
     }
+}
+
+pub(crate) struct RuleDefinitions {
+    pub route: cheeze_rules::RuleSection,
+    pub dns: cheeze_rules::RuleSection,
+    pub sets: cheeze_rules::RuleSetOptions,
+}
+
+pub(crate) fn compile_rule_program(
+    rules: &cheeze_rules::RuleSection,
+    definitions: &cheeze_rules::RuleSetOptions,
+    kind: cheeze_rules::RuleKind,
+    sources: &[LoadedRuleSet],
+) -> Result<cheeze_rules::RuleProgram, cheeze_rules::CompileError> {
+    let sources: Vec<_> = sources
+        .iter()
+        .map(|source| match source {
+            LoadedRuleSet::Source(tag, text) => {
+                (tag.as_str(), cheeze_rules::RuleSetSource::Json(text))
+            }
+            LoadedRuleSet::Binary(tag, data) => {
+                (tag.as_str(), cheeze_rules::RuleSetSource::Srs(data))
+            }
+        })
+        .collect();
+    cheeze_rules::RuleProgram::from_rules(rules, definitions, kind, &sources)
+}
+
+#[derive(Clone, PartialEq)]
+pub(crate) enum LoadedRuleSet {
+    Source(String, String),
+    Binary(String, Vec<u8>),
+}
+
+fn build_cache_file(
+    input: Option<dns::ExperimentalInput>,
+    document: &Map<String, Value>,
+) -> Result<Option<dns::CacheFile>, ServiceConfigError> {
+    input
+        .and_then(|experimental| experimental.cache_file)
+        .filter(|file| file.enabled == Some(true))
+        .map(|file| {
+            let id = file.cache_id.unwrap_or_default();
+            Ok(dns::CacheFile {
+                namespace: cache_namespace(document, &id)?,
+                id: id.clone(),
+                path: file.path.filter(|path| !path.as_os_str().is_empty()),
+                store_dns: file.store_dns == Some(true),
+                rdrc_timeout: if file.store_rdrc == Some(true) {
+                    Some(
+                        dns::duration(
+                            file.rdrc_timeout.as_deref(),
+                            "experimental.cache_file.rdrc_timeout",
+                        )?
+                        .unwrap_or(std::time::Duration::from_secs(7 * 86_400)),
+                    )
+                } else {
+                    None
+                },
+                fakeip_namespace: (file.store_fakeip == Some(true)).then_some(id),
+            })
+        })
+        .transpose()
 }
 
 fn cache_namespace(document: &Map<String, Value>, id: &str) -> Result<Vec<u8>, ServiceConfigError> {

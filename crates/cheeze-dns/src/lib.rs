@@ -1,11 +1,13 @@
 //! DNS exchanges and hostname resolution through a configured upstream.
 
 mod cache;
+mod options;
 mod policy;
 mod wire;
 
-pub use cache::ResponseCache;
-pub use policy::{Policy, parse_strategy};
+pub use cache::{CachePolicy, RejectedCache, ResponseCache};
+pub use options::{ExchangeOptions, Subnet};
+pub use policy::{Policy, action_options, parse_strategy};
 
 use std::{
     future::Future,
@@ -16,14 +18,15 @@ use std::{
     time::Duration,
 };
 
-pub use hickory_proto::op::Message;
+pub use hickory_proto::op::{Message, MessageType, ResponseCode};
 pub use hickory_proto::rr::{RData, Record, RecordType};
 use hickory_proto::{
-    op::{MessageType, OpCode, Query, ResponseCode},
+    op::{OpCode, Query},
     rr::{DNSClass, Name},
 };
-use tokio::time::timeout;
-pub use wire::{Datagram, exchange_over_tcp, exchange_over_udp};
+pub use policy::QueryDropped;
+use tokio::time::{Instant, timeout_at};
+pub use wire::{Datagram, exchange_over_tcp, exchange_over_udp, udp_response, validate_response};
 
 /// Maximum duration of one uncached upstream exchange, including TCP fallback.
 pub const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -33,6 +36,16 @@ pub fn is_query(message: &Message) -> bool {
     message.metadata.message_type == MessageType::Query
         && message.metadata.op_code == OpCode::Query
         && message.queries.len() == 1
+}
+
+/// Constructs a standard DNS query for the supplied name and record type.
+pub fn named_query(name: &str, kind: RecordType) -> io::Result<Message> {
+    let mut name = Name::from_utf8(name).map_err(io::Error::other)?;
+    name.set_fqdn(true);
+    let mut query = Message::query();
+    query.metadata.recursion_desired = true;
+    query.add_query(Query::query(name, kind));
+    Ok(query)
 }
 
 /// Checks that all bytes belong to one syntactically valid DNS message.
@@ -57,21 +70,13 @@ pub enum Strategy {
     Ipv6Only,
 }
 
-/// Cache and TTL options for an exchange.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct ExchangeOptions {
-    /// Bypasses cached responses and request coalescing.
-    pub disable_cache: bool,
-    /// Overrides record TTLs in the response, in seconds.
-    pub rewrite_ttl: Option<u32>,
-}
-
 /// A DNS upstream. Its transport may use the system sockets or a caller's dialer.
 #[derive(Clone)]
 pub struct Resolver {
-    exchange: Arc<dyn Fn(Message) -> ExchangeFuture<'static> + Send + Sync>,
+    exchange: Arc<dyn Fn(Message, Instant) -> ExchangeFuture<'static> + Send + Sync>,
     cache: Option<CachedUpstream>,
     options: ExchangeOptions,
+    zero_id: bool,
 }
 
 #[derive(Clone)]
@@ -97,10 +102,19 @@ impl Resolver {
     pub fn with_exchange(
         exchange: impl Fn(Message) -> ExchangeFuture<'static> + Send + Sync + 'static,
     ) -> Self {
+        Self::with_exchange_deadline(move |message, _| exchange(message))
+    }
+
+    /// Creates an upstream whose exchange function also receives the effective
+    /// deadline, permitting the transport to share it across multiple attempts.
+    pub fn with_exchange_deadline(
+        exchange: impl Fn(Message, Instant) -> ExchangeFuture<'static> + Send + Sync + 'static,
+    ) -> Self {
         Self {
             exchange: Arc::new(exchange),
             cache: None,
             options: ExchangeOptions::default(),
+            zero_id: false,
         }
     }
 
@@ -115,9 +129,15 @@ impl Resolver {
         self
     }
 
-    /// Sets this resolver's default exchange options.
+    /// Applies query options over the resolver's existing defaults.
     pub fn with_options(mut self, options: ExchangeOptions) -> Self {
-        self.options = options;
+        self.options = self.options.overlay(options);
+        self
+    }
+
+    /// Uses a zero wire transaction ID for stream-correlated DNS transports.
+    pub fn with_zero_id(mut self) -> Self {
+        self.zero_id = true;
         self
     }
 
@@ -138,23 +158,31 @@ impl Resolver {
                 "expected one DNS question",
             ));
         }
-        let options = ExchangeOptions {
-            disable_cache: options.disable_cache || self.options.disable_cache,
-            rewrite_ttl: options.rewrite_ttl.or(self.options.rewrite_ttl),
-        };
+        let options = self.options.overlay(options);
+        let kind = query.queries[0].query_type();
+        if matches!(
+            (kind, options.strategy),
+            (RecordType::A, Some(Strategy::Ipv6Only))
+                | (RecordType::AAAA, Some(Strategy::Ipv4Only))
+        ) {
+            let mut response = Message::response(query.metadata.id, query.metadata.op_code);
+            response.queries.clone_from(&query.queries);
+            return Ok(response);
+        }
+        let packet = options.prepare(query);
+        let effective = packet.clone();
+        let resolver = self.clone();
+        let timeout = options.timeout.unwrap_or(QUERY_TIMEOUT);
+        let send = async move { resolver.exchange_uncached(&packet, timeout).await };
         if let Some(upstream) = &self.cache
             && !options.disable_cache
         {
-            return upstream
+            let mut response = upstream
                 .cache
-                .exchange(
-                    &upstream.tag,
-                    query,
-                    options,
-                    upstream.coalesce,
-                    self.exchange_uncached(query),
-                )
-                .await;
+                .exchange(&upstream.tag, &effective, options, upstream.coalesce, send)
+                .await?;
+            filter_https_hints(&mut response, kind, options.strategy);
+            return Ok(response);
         }
         tracing::trace!(
             upstream = self.cache.as_ref().map(|upstream| upstream.tag.as_ref()),
@@ -165,18 +193,27 @@ impl Resolver {
             },
             "DNS cache bypassed"
         );
-        let mut response = self.exchange_uncached(query).await?;
+        let mut response = send.await?;
         if let Some(ttl) = options.rewrite_ttl {
             cache::rewrite_ttl(&mut response, ttl);
         }
+        filter_https_hints(&mut response, kind, options.strategy);
         Ok(response)
     }
 
-    async fn exchange_uncached(&self, query: &Message) -> io::Result<Message> {
+    async fn exchange_uncached(&self, query: &Message, timeout: Duration) -> io::Result<Message> {
         let mut upstream_query = query.clone();
-        upstream_query.metadata.id = Message::query().metadata.id;
+        upstream_query.metadata.id = if self.zero_id {
+            0
+        } else {
+            Message::query().metadata.id
+        };
         let id = upstream_query.metadata.id;
-        let mut response = timeout(QUERY_TIMEOUT, (self.exchange)(upstream_query)).await??;
+        let deadline = Instant::now().checked_add(timeout).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "DNS timeout is too large")
+        })?;
+        let mut response =
+            timeout_at(deadline, (self.exchange)(upstream_query, deadline)).await??;
         if response.metadata.id != id {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -191,9 +228,32 @@ impl Resolver {
     /// Returns [`io::ErrorKind::NotFound`] if no addresses are available.
     pub async fn lookup_host(&self, host: &str, strategy: Strategy) -> io::Result<Vec<IpAddr>> {
         lookup_host_with(host, strategy, |query| {
-            Box::pin(async move { self.exchange(&query).await })
+            Box::pin(async move {
+                self.exchange_with_options(
+                    &query,
+                    ExchangeOptions {
+                        strategy: Some(strategy),
+                        ..Default::default()
+                    },
+                )
+                .await
+            })
         })
         .await
+    }
+}
+
+fn filter_https_hints(response: &mut Message, kind: RecordType, strategy: Option<Strategy>) {
+    use hickory_proto::rr::rdata::svcb::SvcParamKey;
+    let excluded = match (kind, strategy) {
+        (RecordType::HTTPS, Some(Strategy::Ipv4Only)) => SvcParamKey::Ipv6Hint,
+        (RecordType::HTTPS, Some(Strategy::Ipv6Only)) => SvcParamKey::Ipv4Hint,
+        _ => return,
+    };
+    for record in &mut response.answers {
+        if let RData::HTTPS(data) = &mut record.data {
+            data.0.svc_params.retain(|(key, _)| *key != excluded);
+        }
     }
 }
 

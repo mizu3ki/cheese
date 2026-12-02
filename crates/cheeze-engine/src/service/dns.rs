@@ -1,5 +1,7 @@
 mod cache_config;
 mod mapping;
+mod platform;
+pub(super) use platform::serve_resolved;
 mod server;
 
 use std::{io, net::IpAddr};
@@ -10,14 +12,14 @@ use super::{invalid, outbound::Outbounds};
 use mapping::{FakeIp, Reverse};
 use server::Server;
 pub(super) use server::local_resolver;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use crate::config::DomainResolverConfig;
 
 tokio::task_local! { static DNS_PATH: Vec<String>; }
 
 pub(super) struct DnsRuntime {
-    policy: cheeze_dns::Policy,
+    policy: RwLock<Arc<cheeze_dns::Policy>>,
     servers: Vec<(String, Server)>,
     strategy: Strategy,
     final_server: Option<String>,
@@ -25,15 +27,36 @@ pub(super) struct DnsRuntime {
     fake_ip: Option<Arc<FakeIp>>,
     reverse: Option<Reverse>,
     cache: Option<ResponseCache>,
+    rejected: Option<cheeze_dns::RejectedCache>,
+    exchange: ExchangeOptions,
+    platform: platform::Registry,
+    neighbors: Arc<platform::Neighbors>,
 }
 
 impl DnsRuntime {
-    pub fn new(config: &crate::config::Config) -> io::Result<Self> {
+    pub fn new(
+        config: &crate::config::Config,
+        clock: Option<Arc<dyn cheeze_tls::TimeProvider>>,
+        bootstrap: bool,
+    ) -> io::Result<Self> {
+        let platform = platform::Registry::new(config)?;
         let options = config.dns();
+        let neighbors = Arc::new(platform::Neighbors::new(config.dhcp_lease_files()));
         let servers = options
             .servers
             .iter()
-            .map(|(tag, server)| Ok((tag.clone(), Server::from_config(server)?)))
+            .map(|(tag, server)| {
+                Ok((
+                    tag.clone(),
+                    Server::from_config(
+                        server,
+                        clock.clone(),
+                        &platform,
+                        config.cache_file(),
+                        &neighbors,
+                    )?,
+                ))
+            })
             .collect::<io::Result<Vec<_>>>()?;
         let mut fake_ips = servers.iter().filter_map(|(_, server)| match server {
             Server::FakeIp(store) => Some(store.clone()),
@@ -43,11 +66,18 @@ impl DnsRuntime {
         if fake_ips.next().is_some() {
             return Err(invalid("only one FakeIP DNS server is supported"));
         }
-        let rules = config
-            .compile_rules(cheeze_rules::RuleKind::Dns)
-            .map_err(invalid)?;
+        use cheeze_rules::{RuleKind, RuleProgram};
+        let rules = if bootstrap {
+            RuleProgram::from_rules(&Default::default(), &Default::default(), RuleKind::Dns, &[])
+        } else {
+            config.compile_rules(RuleKind::Dns)
+        }
+        .map_err(invalid)?;
+        let rejected = cache_config::open_rejected(config)?;
         let runtime = Self {
-            policy: cheeze_dns::Policy::new(rules),
+            policy: RwLock::new(Arc::new(
+                cheeze_dns::Policy::new(rules).with_rejected_cache(rejected.clone()),
+            )),
             servers,
             strategy: options.strategy,
             final_server: options.rules.final_tag().map(str::to_owned),
@@ -55,6 +85,10 @@ impl DnsRuntime {
             fake_ip,
             reverse: options.reverse_mapping.then(Reverse::default),
             cache: cache_config::open(config)?,
+            rejected,
+            exchange: options.exchange,
+            platform,
+            neighbors,
         };
         if let Some(resolver) = &runtime.default_resolver {
             runtime.validate_tag(&resolver.server)?;
@@ -66,6 +100,45 @@ impl DnsRuntime {
             runtime.validate_tag(tag)?;
         }
         Ok(runtime)
+    }
+
+    pub(super) fn replace_rules(&self, rules: cheeze_rules::RuleProgram) {
+        *self.policy.write().unwrap() =
+            Arc::new(cheeze_dns::Policy::new(rules).with_rejected_cache(self.rejected.clone()));
+    }
+
+    pub(super) async fn shutdown(&self) {
+        if let Some(cache) = &self.cache {
+            cache.shutdown().await;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) async fn clear_cache(&self) {
+        if let Some(cache) = &self.cache {
+            cache.clear().await;
+        }
+        if let Some(rejected) = &self.rejected {
+            rejected.clear().await;
+        }
+    }
+
+    pub(super) fn start_platform(
+        &self,
+        tasks: &mut tokio::task::JoinSet<io::Result<()>>,
+        shutdown: &tokio::sync::watch::Receiver<()>,
+    ) {
+        for (_, server) in &self.servers {
+            if let Server::Platform(server) = server {
+                server.start(tasks, shutdown.clone());
+            }
+        }
+    }
+
+    pub(super) fn resolved_service(
+        &self,
+    ) -> Option<(crate::config::ResolvedConfig, platform::ResolvedState)> {
+        self.platform.service()
     }
 
     fn server(&self, outbounds: &Outbounds, tag: Option<&str>) -> io::Result<Resolver> {
@@ -86,8 +159,15 @@ impl DnsRuntime {
                 transport = "local",
                 "DNS upstream selected"
             );
+            let local = Arc::new(platform::Local::new(
+                false,
+                Vec::new(),
+                self.neighbors.clone(),
+                None,
+                self.platform.service().map(|(config, _)| config.address),
+            ));
             return Ok(self.cached(
-                local_resolver(),
+                local.resolver(),
                 "local",
                 DNS_PATH.try_with(Vec::is_empty).unwrap_or(true),
             ));
@@ -107,26 +187,42 @@ impl DnsRuntime {
         }
         path.push(selected_tag.clone());
         let cacheable = !matches!(transport, Server::FakeIp(_));
+        let cache_tag = match transport {
+            Server::Platform(transport) => transport
+                .cache_environment()
+                .map(|environment| format!("{selected_tag}\0{environment:016x}")),
+            _ => None,
+        };
+        let zero_id = transport.zero_id();
         let transport = transport.clone();
         let coalesce = path.len() == 1;
         let outbounds = outbounds.clone();
-        let resolver = Resolver::with_exchange(move |query| {
+        let resolver = Resolver::with_exchange_deadline(move |query, deadline| {
             let outbounds = outbounds.clone();
             let transport = transport.clone();
             let path = path.clone();
-            Box::pin(DNS_PATH.scope(
-                path,
-                async move { transport.exchange(&outbounds, &query).await },
-            ))
+            Box::pin(DNS_PATH.scope(path, async move {
+                transport.exchange(&outbounds, &query, deadline).await
+            }))
         });
-        Ok(if cacheable {
-            self.cached(resolver, selected_tag, coalesce)
+        let resolver = if zero_id {
+            resolver.with_zero_id()
         } else {
             resolver
+        };
+        Ok(if cacheable {
+            self.cached(
+                resolver,
+                cache_tag.as_deref().unwrap_or(selected_tag),
+                coalesce,
+            )
+        } else {
+            resolver.with_options(self.exchange)
         })
     }
 
     fn cached(&self, resolver: Resolver, tag: &str, coalesce: bool) -> Resolver {
+        let resolver = resolver.with_options(self.exchange);
         match &self.cache {
             Some(cache) => resolver.with_cache(cache.clone(), tag, coalesce),
             None => resolver,
@@ -174,6 +270,11 @@ impl DnsRuntime {
             }
         }
         for (name, server) in &mut self.servers {
+            match server {
+                Server::Platform(server) => server.bind_detour(name, tags)?,
+                Server::Local(server) => server.bind_detour(name, tags)?,
+                _ => {}
+            }
             if let Server::Remote(remote) = server {
                 remote.outbound = remote
                     .detour
@@ -191,17 +292,28 @@ impl DnsRuntime {
 
     pub(super) fn validate_networks(&self, outbounds: &Outbounds) -> io::Result<()> {
         for (tag, server) in &self.servers {
+            match server {
+                Server::Platform(server) => server.validate_networks(outbounds)?,
+                Server::Local(server) => server.validate_networks(outbounds)?,
+                _ => {}
+            }
             if let Server::Remote(server) = server
                 && let Some(index) = server.outbound
             {
-                let network = if server.tcp {
-                    cheeze_rules::Network::Tcp
-                } else {
-                    cheeze_rules::Network::Udp
+                use cheeze_rules::Network;
+                let check = |network| {
+                    outbounds
+                        .require_network(index, network)
+                        .map_err(|e| invalid(format!("DNS server {tag:?}.detour: {e}")))
                 };
-                outbounds
-                    .require_network(index, network)
-                    .map_err(|e| invalid(format!("DNS server {tag:?}.detour: {e}")))?;
+                check(if server.protocol.datagram() {
+                    Network::Udp
+                } else {
+                    Network::Tcp
+                })?;
+                if server.protocol == cheeze_transport::dns::Protocol::Udp {
+                    check(Network::Tcp)?;
+                }
             }
         }
         Ok(())
@@ -215,6 +327,17 @@ impl DnsRuntime {
         } else {
             Err(invalid(format!("DNS server not found: {tag:?}")))
         }
+    }
+
+    async fn preferred<'a>(&'a self, host: &str, existing: &[&'a str]) -> Vec<&'a str> {
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        let mut tags = existing.to_vec();
+        for (tag, server) in &self.servers {
+            if server.prefers(&host).await && !tags.contains(&tag.as_str()) {
+                tags.push(tag);
+            }
+        }
+        tags
     }
 
     pub async fn lookup_dial(
@@ -272,11 +395,17 @@ impl DnsRuntime {
                 .lookup_host(host, strategy)
                 .await
         } else {
-            self.policy
+            let policy = self.policy.read().unwrap().clone();
+            let preferred = self.preferred(host, context.preferred_by).await;
+            let context = cheeze_rules::MatchContext {
+                preferred_by: &preferred,
+                ..context.clone()
+            };
+            policy
                 .lookup_host_filtered(
                     host,
                     strategy,
-                    context,
+                    &context,
                     |tag| {
                         self.server(outbounds, tag)
                             .map(|resolver| resolver.with_options(options))
@@ -298,9 +427,21 @@ impl DnsRuntime {
         query: &Message,
         context: &cheeze_rules::MatchContext<'_>,
     ) -> io::Result<Message> {
-        let response = self
-            .policy
-            .exchange(query, context, &|tag| self.server(outbounds, tag))
+        let policy = self.policy.read().unwrap().clone();
+        let name = platform::name(query);
+        let preferred = self.preferred(&name, context.preferred_by).await;
+        let peer = match context.source_ip {
+            Some(ip) => self.neighbors.peer(ip).await,
+            None => Default::default(),
+        };
+        let context = cheeze_rules::MatchContext {
+            preferred_by: &preferred,
+            source_hostname: context.source_hostname.or(peer.name.as_deref()),
+            source_mac_address: context.source_mac_address.or(peer.mac.as_deref()),
+            ..context.clone()
+        };
+        let response = policy
+            .exchange(query, &context, &|tag| self.server(outbounds, tag))
             .await?;
         if let Some(reverse) = &self.reverse {
             let contains_fake_ip = response

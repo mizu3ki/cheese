@@ -17,6 +17,10 @@ use crate::config::{InboundConfig, InboundKind, TrojanInbound};
 
 pub(super) enum Inbound {
     Tcp(TcpInbound),
+    Dns {
+        listener: cheeze_transport::dns::Listener,
+        tag: Arc<str>,
+    },
     Hysteria2 {
         server: hysteria2::Server,
         tag: Arc<str>,
@@ -163,6 +167,20 @@ impl Inbound {
                     tls,
                 }
             }
+            InboundKind::Dns(dns) => {
+                let tls = dns.tls_config(clock)?;
+                let listener = cheeze_transport::dns::Listener::bind(
+                    options.listen,
+                    &dns.protocols,
+                    tls,
+                    dns.path,
+                )
+                .await?;
+                return Ok(Self::Dns {
+                    listener,
+                    tag: options.tag.into(),
+                });
+            }
             InboundKind::Hysteria2(hysteria2) => {
                 let tls = cheeze_tls::server_config_with_pem(
                     hysteria2.tls.certificate.as_pem(),
@@ -190,6 +208,7 @@ impl Inbound {
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         match self {
             Self::Tcp(inbound) => inbound.listener.local_addr(),
+            Self::Dns { listener, .. } => Ok(listener.local_addr()),
             Self::Hysteria2 { server, .. } => server.local_addr(),
         }
     }
@@ -197,6 +216,42 @@ impl Inbound {
     pub async fn run(self, state: Arc<State>, mut shutdown: watch::Receiver<()>) -> io::Result<()> {
         match self {
             Self::Tcp(inbound) => inbound.run(state, shutdown).await,
+            Self::Dns { listener, tag } => {
+                tracing::info!(inbound = "dns", %tag, listen = %listener.local_addr(), "proxy listener started");
+                listener
+                    .serve(
+                        move |peer, protocol, packet| {
+                            let outbounds = state.router.outbounds.clone();
+                            let tag = tag.clone();
+                            async move {
+                                let context = cheeze_rules::MatchContext {
+                                    inbound: Some(&tag),
+                                    source_ip: Some(peer.ip()),
+                                    source_port: peer.port(),
+                                    network: Some(if protocol.datagram() {
+                                        cheeze_rules::Network::Udp
+                                    } else {
+                                        cheeze_rules::Network::Tcp
+                                    }),
+                                    protocol: Some("dns"),
+                                    ..Default::default()
+                                };
+                                outbounds
+                                    .answer_dns(
+                                        &packet,
+                                        &context,
+                                        protocol == cheeze_transport::dns::Protocol::Udp,
+                                    )
+                                    .await
+                            }
+                        },
+                        async {
+                            let _ = shutdown.changed().await;
+                        },
+                    )
+                    .await
+            }
+
             Self::Hysteria2 { server, tag } => {
                 tracing::info!(inbound = "hysteria2", %tag, listen = %server.local_addr()?, "proxy listener started");
                 let direct = state.router.outbounds.direct();

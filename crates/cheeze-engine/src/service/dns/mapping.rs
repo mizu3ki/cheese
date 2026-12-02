@@ -2,7 +2,7 @@ use std::{
     collections::HashMap,
     io,
     net::IpAddr,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -10,10 +10,11 @@ use cheeze_dns::{Message, RData, Record, RecordType};
 use ipnet::IpNet;
 
 use super::invalid;
+mod store;
 
 pub(super) struct FakeIp {
-    v4: Option<Mutex<Pool>>,
-    v6: Option<Mutex<Pool>>,
+    v4: Option<Arc<Mutex<Pool>>>,
+    v6: Option<Arc<Mutex<Pool>>>,
 }
 
 struct Pool {
@@ -22,22 +23,39 @@ struct Pool {
     next: IpAddr,
     by_address: HashMap<IpAddr, String>,
     by_name: HashMap<String, IpAddr>,
+    disk: Option<store::Store>,
+    loaded: bool,
 }
 
 impl Pool {
-    fn allocate(&mut self, host: &str) -> IpAddr {
+    fn load(&mut self) -> io::Result<()> {
+        if !self.loaded {
+            if let Some(disk) = self.disk.clone() {
+                disk.load(self)?;
+            }
+            self.loaded = true;
+        }
+        Ok(())
+    }
+
+    fn allocate(&mut self, host: &str) -> io::Result<IpAddr> {
+        self.load()?;
         if let Some(ip) = self.by_name.get(host) {
-            return *ip;
+            return Ok(*ip);
         }
         let ip = self.next;
-        self.next = advance(ip)
+        let next = advance(ip)
             .filter(|next| *next != self.range.broadcast() && self.range.contains(next))
             .unwrap_or(self.first);
+        if let Some(disk) = &self.disk {
+            disk.save(self.range, ip, host, next)?;
+        }
+        self.next = next;
         if let Some(previous) = self.by_address.insert(ip, host.to_owned()) {
             self.by_name.remove(&previous);
         }
         self.by_name.insert(host.to_owned(), ip);
-        ip
+        Ok(ip)
     }
 }
 
@@ -51,16 +69,35 @@ fn advance(ip: IpAddr) -> Option<IpAddr> {
 }
 
 impl FakeIp {
-    pub fn new(v4: Option<IpNet>, v6: Option<IpNet>) -> io::Result<Self> {
-        let v4 = v4.map(|range| pool(range, "inet4_range")).transpose()?;
-        let v6 = v6.map(|range| pool(range, "inet6_range")).transpose()?;
+    pub fn new(
+        v4: Option<IpNet>,
+        v6: Option<IpNet>,
+        cache: Option<&crate::config::DnsCacheFile>,
+    ) -> io::Result<Self> {
+        let disk = cache.and_then(|cache| {
+            cache.fakeip_namespace.as_ref().map(|id| {
+                let path = cache
+                    .path
+                    .clone()
+                    .unwrap_or_else(|| super::cache_config::DEFAULT_CACHE_FILE.into());
+                let mut path = path.into_os_string();
+                path.push(".fakeip");
+                store::Store::new(path.into(), id.clone())
+            })
+        });
+        let v4 = v4
+            .map(|range| pool(range, "inet4_range", disk.clone()))
+            .transpose()?;
+        let v6 = v6
+            .map(|range| pool(range, "inet6_range", disk))
+            .transpose()?;
         if v4.is_none() && v6.is_none() {
             return Err(invalid("FakeIP requires inet4_range or inet6_range"));
         }
         Ok(Self { v4, v6 })
     }
 
-    pub fn exchange(&self, query: &Message) -> io::Result<Message> {
+    pub async fn exchange(&self, query: &Message) -> io::Result<Message> {
         let question = &query.queries[0];
         let pool = match question.query_type() {
             RecordType::A => &self.v4,
@@ -76,7 +113,16 @@ impl FakeIp {
                 .to_ascii()
                 .trim_end_matches('.')
                 .to_ascii_lowercase();
-            let ip = pool.lock().unwrap().allocate(&host);
+            let disk = pool.lock().unwrap().disk.is_some();
+            let ip = if disk {
+                let pool = pool.clone();
+                let host = host.clone();
+                tokio::task::spawn_blocking(move || pool.lock().unwrap().allocate(&host))
+                    .await
+                    .map_err(io::Error::other)??
+            } else {
+                pool.lock().unwrap().allocate(&host)?
+            };
             tracing::debug!(domain = host, %ip, "FakeIP answer mapped");
             answer.answers.push(Record::from_rdata(
                 question.name().clone(),
@@ -94,10 +140,11 @@ impl FakeIp {
             &self.v6
         };
         let Some(pool) = pool else { return Ok(None) };
-        let pool = pool.lock().unwrap();
+        let mut pool = pool.lock().unwrap();
         if !pool.range.contains(&address) {
             return Ok(None);
         }
+        pool.load()?;
         pool.by_address
             .get(&address)
             .cloned()
@@ -106,18 +153,20 @@ impl FakeIp {
     }
 }
 
-fn pool(range: IpNet, name: &str) -> io::Result<Mutex<Pool>> {
+fn pool(range: IpNet, name: &str, disk: Option<store::Store>) -> io::Result<Arc<Mutex<Pool>>> {
     let first = advance(range.network())
         .and_then(advance)
         .filter(|ip| *ip != range.broadcast() && range.contains(ip))
         .ok_or_else(|| invalid(format!("FakeIP {name}: prefix has no usable addresses")))?;
-    Ok(Mutex::new(Pool {
+    Ok(Arc::new(Mutex::new(Pool {
         range,
         first,
         next: first,
         by_address: HashMap::new(),
         by_name: HashMap::new(),
-    }))
+        disk,
+        loaded: false,
+    })))
 }
 
 #[cfg(test)]
@@ -126,15 +175,15 @@ mod tests {
 
     #[test]
     fn fake_ip_reuses_a_mapping_and_updates_both_directions_when_the_pool_wraps() {
-        let store = FakeIp::new(Some("198.18.0.0/29".parse().unwrap()), None).unwrap();
+        let store = FakeIp::new(Some("198.18.0.0/29".parse().unwrap()), None, None).unwrap();
         let mut pool = store.v4.as_ref().unwrap().lock().unwrap();
-        let first = pool.allocate("first.test");
+        let first = pool.allocate("first.test").unwrap();
         assert_eq!(first, "198.18.0.2".parse::<IpAddr>().unwrap());
-        assert_eq!(pool.allocate("first.test"), first);
+        assert_eq!(pool.allocate("first.test").unwrap(), first);
         for n in 0..4 {
-            pool.allocate(&format!("{n}.test"));
+            pool.allocate(&format!("{n}.test")).unwrap();
         }
-        assert_eq!(pool.allocate("second.test"), first);
+        assert_eq!(pool.allocate("second.test").unwrap(), first);
         assert!(!pool.by_name.contains_key("first.test"));
         drop(pool);
         assert_eq!(store.domain(first).unwrap().as_deref(), Some("second.test"));

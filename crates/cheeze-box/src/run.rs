@@ -2,6 +2,14 @@ use std::io;
 
 use cheeze_engine::{config::Config, logging, service::Service};
 
+pub(super) fn check(config: &Config) -> Result<(), String> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .and_then(|runtime| runtime.block_on(Service::check(config)))
+        .map_err(|error| error.to_string())
+}
+
 pub(super) fn run(config: Config) -> Result<(), String> {
     let log = config.log_config().map_err(|error| error.to_string())?;
     let dispatch =

@@ -17,13 +17,122 @@ pub enum RuleSetSource<'a> {
     Srs(&'a [u8]),
 }
 
+/// Where the host can obtain a referenced rule set.
+pub enum RuleSetLocation<'a> {
+    /// Read a file from the host filesystem.
+    Local(&'a str),
+    /// Fetch a URL using the optional outbound tag.
+    Remote {
+        /// Source URL.
+        url: &'a str,
+        /// Optional outbound selected for this download.
+        detour: Option<&'a str>,
+        /// Optional startup file to use before the first download.
+        initial_path: Option<&'a str>,
+        /// Configured interval between refreshes.
+        update_interval: Option<&'a str>,
+    },
+}
+
+/// A referenced external rule set and its format.
+pub struct ExternalRuleSet<'a> {
+    /// Tag that identifies the declaration.
+    pub tag: &'a str,
+    /// Whether the payload is binary SRS.
+    pub binary: bool,
+    /// Where to obtain the payload.
+    pub location: RuleSetLocation<'a>,
+}
+
+impl RuleSetOptions {
+    /// Lists external resources referenced by the supplied rule sections.
+    pub fn external_sources<'a>(
+        &'a self,
+        sections: &[&'a super::RuleSection],
+    ) -> Result<Vec<ExternalRuleSet<'a>>, CompileError> {
+        use std::collections::HashSet;
+        fn collect<'a>(rules: &'a [RuleInput], tags: &mut HashSet<&'a str>) {
+            for rule in rules {
+                tags.extend(
+                    List::slice(rule.conditions.rule_set.as_ref())
+                        .iter()
+                        .map(String::as_str),
+                );
+                if let Some(rules) = &rule.rules {
+                    collect(rules, tags);
+                }
+            }
+        }
+        let mut references = HashSet::new();
+        for section in sections {
+            collect(section.rules(), &mut references);
+        }
+        let mut result = Vec::new();
+        for (index, definition) in self.definitions().iter().enumerate() {
+            let path = format!("route.rule_set[{index}]");
+            let tags = definition
+                .tags()
+                .map_err(|error| CompileError::new(&path, error))?;
+            for tag in tags.iter().filter(|tag| references.remove(tag.as_str())) {
+                let content = definition
+                    .content()
+                    .map_err(|error| CompileError::new(&path, error))?;
+                let RuleSetContent::External(format) = content else {
+                    continue;
+                };
+                let binary = match format {
+                    RuleSetFormat::Binary => true,
+                    RuleSetFormat::Source => false,
+                    RuleSetFormat::Unsupported(name) => {
+                        return Err(CompileError::new(
+                            &path,
+                            format!("unsupported rule-set format {name:?}"),
+                        ));
+                    }
+                };
+                let location = if definition.kind.as_deref() == Some("remote") {
+                    RuleSetLocation::Remote {
+                        url: definition.url.as_deref().unwrap(),
+                        detour: definition
+                            .download_detour
+                            .as_deref()
+                            .filter(|tag| !tag.is_empty()),
+                        initial_path: definition
+                            .initial_path
+                            .as_deref()
+                            .filter(|path| !path.is_empty()),
+                        update_interval: definition
+                            .update_interval
+                            .as_deref()
+                            .filter(|duration| !duration.is_empty()),
+                    }
+                } else {
+                    RuleSetLocation::Local(definition.path.as_deref().unwrap())
+                };
+                result.push(ExternalRuleSet {
+                    tag,
+                    binary,
+                    location,
+                });
+            }
+        }
+        if let Some(tag) = references.into_iter().min() {
+            return Err(CompileError::new(
+                "rule_set",
+                format!("rule-set {tag:?} not found"),
+            ));
+        }
+        Ok(result)
+    }
+}
+
 #[derive(Default)]
 struct LoadedSet<'a> {
     values: Cow<'a, [RuleInput]>,
     adguard: Vec<Arc<AdGuard>>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub(super) struct RuleSetConfig {
     #[serde(rename = "type")]
     kind: Option<String>,
@@ -31,7 +140,10 @@ pub(super) struct RuleSetConfig {
     rules: Option<Vec<RuleInput>>,
     path: Option<String>,
     url: Option<String>,
+    initial_path: Option<String>,
     format: Option<String>,
+    download_detour: Option<String>,
+    update_interval: Option<String>,
 }
 
 #[derive(Deserialize)]

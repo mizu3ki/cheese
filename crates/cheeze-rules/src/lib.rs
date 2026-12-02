@@ -28,8 +28,8 @@ use matcher::Matcher;
 pub use metadata::{Interface, InterfaceKind, NetworkMetadata, ProcessMetadata};
 use options::RuleInput;
 pub use options::{RuleSection, RuleSetOptions};
-pub use rule_set::RuleSetSource;
 use rule_set::RuleSets;
+pub use rule_set::{ExternalRuleSet, RuleSetLocation, RuleSetSource};
 
 /// Selects the configuration section and rule semantics to compile.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -316,6 +316,11 @@ impl<'a> RuleCursor<'a> {
         }
         self.done = true;
         Some(Step::Final(self.program.final_tag.as_deref()))
+    }
+
+    /// Skips the current legacy address filter after a cached rejection.
+    pub fn skip_legacy_response(&mut self) {
+        self.pending_legacy = None;
     }
 
     /// Finishes a legacy address-filter query. A rejected response lets the

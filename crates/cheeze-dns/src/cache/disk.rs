@@ -12,7 +12,7 @@ use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use sha2::{Digest, Sha256};
 use tokio::{sync::OnceCell, task::spawn_blocking};
 
-use super::{Answer, Expiration, Key, Message, unix_millis};
+use super::{Answer, CachePolicy, Expiration, Key, Message, unix_millis};
 
 const RESPONSES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("cheeze_dns_response_v1");
 const CLEANUP_INTERVAL_MS: u64 = 60_000;
@@ -21,19 +21,22 @@ pub(super) struct Backend {
     path: PathBuf,
     namespace: [u8; 32],
     database: OnceCell<Option<Arc<Store>>>,
+    policy: CachePolicy,
 }
 
 struct Store {
     database: Database,
     next_cleanup: AtomicU64,
+    policy: CachePolicy,
 }
 
 impl Backend {
-    pub fn new(path: PathBuf, namespace: &[u8]) -> Self {
+    pub fn new(path: PathBuf, namespace: &[u8], policy: CachePolicy) -> Self {
         Self {
             path,
             namespace: Sha256::digest(namespace).into(),
             database: OnceCell::new(),
+            policy,
         }
     }
 
@@ -41,7 +44,8 @@ impl Backend {
         self.database
             .get_or_init(async || {
                 let path = self.path.clone();
-                match spawn_blocking(move || Store::open(&path)).await.map_err(io::Error::other).and_then(|result| result) {
+                let policy = self.policy;
+                match spawn_blocking(move || Store::open(&path, policy)).await.map_err(io::Error::other).and_then(|result| result) {
                     Ok(store) => Some(Arc::new(store)),
                     Err(error) => {
                         tracing::warn!(path = %self.path.display(), %error, "DNS disk cache unavailable");
@@ -76,12 +80,27 @@ impl Backend {
         }
     }
 
+    pub async fn clear(&self) {
+        let Some(store) = self.store().await.cloned() else {
+            return;
+        };
+        let namespace = self.namespace;
+        let result = spawn_blocking(move || store.clear(&namespace))
+            .await
+            .map_err(io::Error::other)
+            .flatten();
+        if let Err(error) = result {
+            tracing::warn!(path = %self.path.display(), %error, "DNS disk cache flush failed");
+        }
+    }
+
     pub async fn insert(&self, key: &Key, answer: Arc<Answer>) {
         let Some(store) = self.store().await.cloned() else {
             return;
         };
         let key = self.key(key);
-        let result = spawn_blocking(move || store.insert(&key, &answer))
+        let namespace = self.namespace;
+        let result = spawn_blocking(move || store.insert(&key, &answer, &namespace))
             .await
             .map_err(io::Error::other)
             .and_then(|result| result);
@@ -92,7 +111,7 @@ impl Backend {
 }
 
 impl Store {
-    fn open(path: &Path) -> io::Result<Self> {
+    fn open(path: &Path, policy: CachePolicy) -> io::Result<Self> {
         let database = Database::create(path).map_err(io::Error::other)?;
         let transaction = database.begin_write().map_err(io::Error::other)?;
         transaction
@@ -102,6 +121,7 @@ impl Store {
         Ok(Self {
             database,
             next_cleanup: AtomicU64::new(0),
+            policy,
         })
     }
 
@@ -118,12 +138,19 @@ impl Store {
             return Ok(None);
         };
         let expires_at = u64::from_be_bytes(*expiration);
-        let remaining = expires_at.saturating_sub(unix_millis());
-        if remaining == 0 {
+        let now = unix_millis();
+        if !retained(self.policy, expires_at, now) {
             return Ok(None);
         }
-        let Some(deadline) = Instant::now().checked_add(Duration::from_millis(remaining)) else {
-            return Ok(None);
+        let clock = Instant::now();
+        let deadline = if expires_at > now {
+            clock
+                .checked_add(Duration::from_millis(expires_at - now))
+                .unwrap_or(clock)
+        } else {
+            clock
+                .checked_sub(Duration::from_millis(now - expires_at))
+                .unwrap_or(clock)
         };
         let response = Message::from_vec(message).map_err(io::Error::other)?;
         Ok(Some(Answer {
@@ -135,7 +162,17 @@ impl Store {
         }))
     }
 
-    fn insert(&self, key: &[u8], answer: &Answer) -> io::Result<()> {
+    fn clear(&self, namespace: &[u8]) -> io::Result<()> {
+        let transaction = self.database.begin_write().map_err(io::Error::other)?;
+        transaction
+            .open_table(RESPONSES)
+            .map_err(io::Error::other)?
+            .retain(|key, _| !key.starts_with(namespace))
+            .map_err(io::Error::other)?;
+        transaction.commit().map_err(io::Error::other)
+    }
+
+    fn insert(&self, key: &[u8], answer: &Answer, namespace: &[u8]) -> io::Result<()> {
         let Some(expiration) = &answer.expiration else {
             return Ok(());
         };
@@ -153,10 +190,11 @@ impl Store {
                 .map_err(io::Error::other)?;
             if cleanup {
                 table
-                    .retain(|_, entry| {
-                        entry
-                            .first_chunk::<8>()
-                            .is_some_and(|time| u64::from_be_bytes(*time) > now)
+                    .retain(|stored_key, entry| {
+                        !stored_key.starts_with(namespace)
+                            || entry.first_chunk::<8>().is_some_and(|time| {
+                                retained(self.policy, u64::from_be_bytes(*time), now)
+                            })
                     })
                     .map_err(io::Error::other)?;
             }
@@ -171,6 +209,12 @@ impl Store {
         }
         Ok(())
     }
+}
+
+fn retained(policy: CachePolicy, expires: u64, now: u64) -> bool {
+    policy.disable_expire
+        || expires.saturating_add(u64::try_from(policy.stale_for.as_millis()).unwrap_or(u64::MAX))
+            > now
 }
 
 #[cfg(test)]
@@ -211,8 +255,8 @@ mod tests {
             RData::from(Ipv4Addr::LOCALHOST),
         ));
         let answer = Answer::from_upstream(reply, ExchangeOptions::default());
-        let store = Store::open(&cleanup.0).unwrap();
-        store.insert(b"live", &answer).unwrap();
+        let store = Store::open(&cleanup.0, CachePolicy::default()).unwrap();
+        store.insert(b"live", &answer, b"").unwrap();
         let write = store.database.begin_write().unwrap();
         {
             let mut table = write.open_table(RESPONSES).unwrap();
@@ -225,7 +269,7 @@ mod tests {
         write.commit().unwrap();
         drop(store);
 
-        let reopened = Store::open(&cleanup.0).unwrap();
+        let reopened = Store::open(&cleanup.0, CachePolicy::default()).unwrap();
         assert_eq!(
             reopened.get(b"live").unwrap().unwrap().response.answers,
             answer.response.answers

@@ -20,7 +20,7 @@ pub const CHEEZE_BOX: &str = env!("CARGO_BIN_EXE_cheeze-box");
 pub const LOOPBACK: (Ipv4Addr, u16) = (Ipv4Addr::LOCALHOST, 0);
 pub const DEADLINE: Duration = Duration::from_secs(8);
 pub const BODY: &[u8] = b"response from the loopback origin";
-const TLS_FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/tls");
+pub const TLS_FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/tls");
 
 pub struct Server {
     child: Child,
@@ -35,9 +35,19 @@ impl Server {
         name: &str,
         inbounds: &[Value],
     ) -> Self {
+        Self::start_config(binary, work_dir, name, &json!({"inbounds": inbounds})).await
+    }
+
+    pub async fn start_config(
+        binary: impl AsRef<OsStr>,
+        work_dir: &Path,
+        name: &str,
+        input: &Value,
+    ) -> Self {
+        let inbounds = input["inbounds"].as_array().unwrap();
         let config = work_dir.join(format!("{name}.json"));
         let log = work_dir.join(format!("{name}.log"));
-        fs::write(&config, json!({"inbounds": inbounds}).to_string()).unwrap();
+        fs::write(&config, input.to_string()).unwrap();
         let log_file = File::create(&log).unwrap();
         let child = Command::new(binary)
             .current_dir(work_dir)
@@ -138,7 +148,12 @@ fn listener_address(logs: &str, tag: &str) -> Option<SocketAddr> {
                 .split_whitespace()
                 .find_map(|field| field.strip_prefix("listen=")?.parse().ok());
         }
-        let (inbound, address) = line.split_once("tcp server started at ")?;
+        if !logs.contains("sing-box started (") {
+            return None;
+        }
+        let (inbound, address) = line
+            .split_once("tcp server started at ")
+            .or_else(|| line.split_once("udp server started at "))?;
         inbound
             .contains(&format!("[{tag}]"))
             .then(|| address.trim().parse().ok())

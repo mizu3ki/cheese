@@ -5,7 +5,7 @@ use hyper::Version;
 
 use crate::tcp::Session;
 
-pub(super) async fn secure_session(
+pub(crate) async fn secure_session(
     session: Session,
     tls: &Client,
 ) -> io::Result<(Session, Version)> {

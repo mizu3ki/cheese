@@ -26,19 +26,19 @@ impl PemData {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct ServerTlsInput {
-    pub(super) enabled: Option<bool>,
-    pub(super) alpn: Option<OneOrMany<String>>,
+pub(in crate::config) struct ServerTlsInput {
+    pub(in crate::config) enabled: Option<bool>,
+    pub(in crate::config) alpn: Option<OneOrMany<String>>,
     certificate: Option<OneOrMany<String>>,
     certificate_path: Option<PathBuf>,
     key: Option<OneOrMany<String>>,
     key_path: Option<PathBuf>,
-    pub(super) min_version: Option<String>,
-    pub(super) max_version: Option<String>,
+    pub(in crate::config) min_version: Option<String>,
+    pub(in crate::config) max_version: Option<String>,
 }
 
 impl ServerTlsInput {
-    pub(super) fn identity(&mut self, path: &str) -> DecodeResult<(PemData, PemData)> {
+    pub(in crate::config) fn identity(&mut self, path: &str) -> DecodeResult<(PemData, PemData)> {
         let required = |value: Option<OneOrMany<String>>, file: Option<PathBuf>, field| {
             pem(value, file, path, field)?
                 .ok_or_else(|| invalid(format!("{path}.tls.{field}: expected PEM material")))
@@ -54,16 +54,16 @@ impl ServerTlsInput {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct ClientInput {
-    pub(super) enabled: Option<bool>,
-    pub(super) server_name: Option<String>,
-    pub(super) insecure: Option<bool>,
-    pub(super) disable_sni: Option<bool>,
-    pub(super) alpn: Option<OneOrMany<String>>,
-    pub(super) min_version: Option<String>,
-    pub(super) max_version: Option<String>,
+pub(in crate::config) struct ClientInput {
+    pub(in crate::config) enabled: Option<bool>,
+    pub(in crate::config) server_name: Option<String>,
+    pub(in crate::config) insecure: Option<bool>,
+    pub(in crate::config) disable_sni: Option<bool>,
+    pub(in crate::config) alpn: Option<OneOrMany<String>>,
+    pub(in crate::config) min_version: Option<String>,
+    pub(in crate::config) max_version: Option<String>,
     certificate: Option<OneOrMany<String>>,
     certificate_path: Option<PathBuf>,
     certificate_sha256: Option<OneOrMany<String>>,
@@ -71,7 +71,7 @@ pub(super) struct ClientInput {
 }
 
 impl ClientInput {
-    pub(super) fn trust(
+    pub(in crate::config) fn trust(
         &mut self,
         path: &str,
     ) -> DecodeResult<(Option<PemData>, cheeze_tls::CertificatePins)> {
@@ -140,7 +140,7 @@ fn pem(
     }
 }
 
-pub(super) fn versions(
+pub(in crate::config) fn versions(
     minimum: Option<&str>,
     maximum: Option<&str>,
     path: &str,

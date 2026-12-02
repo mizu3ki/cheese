@@ -1,6 +1,6 @@
 use std::{io, net::SocketAddr, sync::Arc};
 
-use quinn::AsyncUdpSocket;
+use quinn::{AsyncUdpSocket, ClientConfig, Connection, Endpoint, TokioRuntime};
 
 use crate::udp::DatagramPath;
 
@@ -41,6 +41,58 @@ pub(crate) async fn race<T, F: Future<Output = io::Result<T>>>(
         }
     }
     Err(last)
+}
+
+pub(crate) async fn connect(
+    path: DatagramPath,
+    config: &ClientConfig,
+    name: &str,
+) -> io::Result<(Endpoint, Connection)> {
+    match ClientPath::from_outbound(path, false)? {
+        ClientPath::Direct(addresses) => {
+            let attempts = addresses
+                .into_iter()
+                .map(crate::tcp::Destination::Ip)
+                .collect();
+            race(attempts, |target| async move {
+                let crate::tcp::Destination::Ip(remote) = target else {
+                    unreachable!()
+                };
+                let local = if remote.is_ipv4() {
+                    "0.0.0.0:0"
+                } else {
+                    "[::]:0"
+                };
+                let endpoint = Endpoint::client(local.parse().expect("valid wildcard address"))?;
+                handshake(endpoint, config, remote, name).await
+            })
+            .await
+        }
+        ClientPath::Proxied { socket, remote } => {
+            let endpoint = Endpoint::new_with_abstract_socket(
+                Default::default(),
+                None,
+                socket,
+                Arc::new(TokioRuntime),
+            )?;
+            handshake(endpoint, config, remote, name).await
+        }
+    }
+}
+
+async fn handshake(
+    endpoint: Endpoint,
+    config: &ClientConfig,
+    remote: SocketAddr,
+    name: &str,
+) -> io::Result<(Endpoint, Connection)> {
+    let connecting = endpoint
+        .connect_with(config.clone(), remote, name)
+        .map_err(io::Error::other)?;
+    let connection = tokio::time::timeout(std::time::Duration::from_secs(10), connecting)
+        .await?
+        .map_err(|error| io::Error::other(format!("QUIC handshake with {remote}: {error}")))?;
+    Ok((endpoint, connection))
 }
 
 #[cfg(test)]

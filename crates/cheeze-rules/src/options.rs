@@ -6,7 +6,7 @@ pub(super) use super::config_json::OneOrMany as List;
 use super::{ActionParameters, RuleKind};
 
 /// Rules and fallback tag for one policy section.
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 pub struct RuleSection {
     #[serde(rename = "final")]
     final_tag: Option<String>,
@@ -25,7 +25,7 @@ impl RuleSection {
 }
 
 /// Rule-set declarations shared by routing and DNS.
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 pub struct RuleSetOptions {
     rule_set: Option<Vec<super::rule_set::RuleSetConfig>>,
 }

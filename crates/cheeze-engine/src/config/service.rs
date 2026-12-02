@@ -14,7 +14,7 @@ use super::input::{OneOrMany, Unsupported, present, reject_extra};
 
 mod hysteria2;
 mod ntp;
-mod proxy_tls;
+pub(super) mod proxy_tls;
 mod trojan;
 pub use hysteria2::{Hysteria2Inbound, Hysteria2Outbound};
 pub(crate) use ntp::NtpConfig;
@@ -57,6 +57,8 @@ pub enum InboundKind {
     Hysteria2(Box<Hysteria2Inbound>),
     /// Trojan over TCP, with optional TLS on the carrier.
     Trojan(TrojanInbound),
+    /// Standalone DNS listener over plain or encrypted transports.
+    Dns(Box<super::dns::InboundDns>),
 }
 impl InboundKind {
     /// Returns the protocol name used in the configuration.
@@ -66,6 +68,7 @@ impl InboundKind {
             Self::Http { .. } => "http",
             Self::Hysteria2(_) => "hysteria2",
             Self::Trojan(_) => "trojan",
+            Self::Dns(_) => "dns",
         }
     }
 }
@@ -197,6 +200,7 @@ enum InboundProtocol {
     },
     Hysteria2(Box<hysteria2::InboundInput>),
     Trojan(Box<trojan::InboundInput>),
+    Dns(Box<super::dns::InboundDnsInput>),
 }
 
 impl InboundInput {
@@ -214,6 +218,7 @@ impl InboundInput {
                 InboundKind::Hysteria2(Box::new(options.build(&path)?))
             }
             InboundProtocol::Trojan(options) => InboundKind::Trojan(options.build(&path)?),
+            InboundProtocol::Dns(options) => InboundKind::Dns(Box::new(options.build(&path)?)),
         };
         Ok(InboundConfig {
             kind,
@@ -332,9 +337,11 @@ pub(super) struct ResolverOptions {
     server: String,
     strategy: Option<StrategyInput>,
     disable_cache: Option<bool>,
-    #[serde(rename = "disable_optimistic_cache")]
-    _disable_optimistic_cache: Option<bool>,
+    disable_optimistic_cache: Option<bool>,
     rewrite_ttl: Option<u32>,
+    timeout: Option<String>,
+    client_subnet: Option<String>,
+    remove_client_subnet: Option<bool>,
 }
 
 #[derive(Deserialize, Default, Clone, Copy)]
@@ -374,7 +381,18 @@ pub(super) fn resolver(
             options.strategy.and_then(StrategyInput::strategy),
             cheeze_dns::ExchangeOptions {
                 disable_cache: options.disable_cache.unwrap_or_default(),
+                disable_optimistic_cache: options.disable_optimistic_cache.unwrap_or_default(),
                 rewrite_ttl: options.rewrite_ttl,
+                timeout: super::dns::duration(
+                    options.timeout.as_deref(),
+                    &format!("{path}.timeout"),
+                )?,
+                client_subnet: super::dns::subnet(
+                    options.client_subnet.as_deref(),
+                    options.remove_client_subnet.unwrap_or_default(),
+                    path,
+                )?,
+                ..Default::default()
             },
         ),
     };

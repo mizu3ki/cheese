@@ -7,17 +7,27 @@ use cheeze_rules::{
 use hickory_proto::{op::ResponseCode, rr::RecordType};
 use tokio::task::JoinSet;
 
-use crate::{ExchangeOptions, Message, Resolver, Strategy, lookup_host_with};
+use crate::{ExchangeOptions, Message, RejectedCache, Resolver, Strategy, lookup_host_with};
 
 /// Drives the DNS rule program with real queries to caller-selected upstreams.
 pub struct Policy {
     rules: RuleProgram,
+    rejected: Option<RejectedCache>,
 }
 
 impl Policy {
     /// Creates a resolver policy from a compiled DNS rule program.
     pub fn new(rules: RuleProgram) -> Self {
-        Self { rules }
+        Self {
+            rules,
+            rejected: None,
+        }
+    }
+
+    /// Attaches persistent legacy address-filter results.
+    pub fn with_rejected_cache(mut self, rejected: Option<RejectedCache>) -> Self {
+        self.rejected = rejected;
+        self
     }
 
     /// Resolves a hostname by evaluating DNS policy for each address-family query.
@@ -82,6 +92,13 @@ impl Policy {
         let context = MatchContext {
             domain: Some(name.trim_end_matches('.')),
             dns_query_type: Some(u16::from(question.query_type()).into()),
+            query_client_subnet: crate::options::client_subnet(query)
+                .or(context.query_client_subnet),
+            query_dnssec: query
+                .edns
+                .as_ref()
+                .is_some_and(|edns| edns.flags().dnssec_ok)
+                || context.query_dnssec,
             ip_version: match question.query_type() {
                 RecordType::A => Some(4),
                 RecordType::AAAA => Some(6),
@@ -117,9 +134,31 @@ impl Policy {
                     return finish(query, Some(action), None, &options, server).await;
                 }
                 Some(Step::LegacyQuery { action, .. }) => {
-                    let response = finish(query, Some(action), None, &options, server).await?;
+                    let exchange = prepare(Some(action), None, &options, server)?;
+                    let cache = self
+                        .rejected
+                        .as_ref()
+                        .filter(|_| !exchange.options.disable_cache);
+                    let upstream = action.parameters().server.as_deref().unwrap_or_default();
+                    if let Some(cache) = cache
+                        && cache.contains(upstream, query).await
+                    {
+                        cursor.skip_legacy_response();
+                        continue;
+                    }
+                    let response = perform(query, exchange).await?;
+                    if !matches!(
+                        response.metadata.response_code,
+                        ResponseCode::NoError | ResponseCode::NXDomain
+                    ) {
+                        cursor.skip_legacy_response();
+                        continue;
+                    }
                     if cursor.finish_legacy_response(context, &view(&response)) == Some(true) {
                         return Ok(response);
+                    }
+                    if let Some(cache) = cache {
+                        cache.insert(upstream, query).await;
                     }
                 }
                 Some(Step::Final(tag)) => return finish(query, None, tag, &options, server).await,
@@ -220,6 +259,18 @@ fn view(response: &Message) -> DnsResponse<'_> {
     }
 }
 
+/// A DNS rule deliberately suppressed a response.
+#[derive(Debug)]
+pub struct QueryDropped;
+
+impl std::fmt::Display for QueryDropped {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("DNS query dropped by rule")
+    }
+}
+
+impl std::error::Error for QueryDropped {}
+
 async fn finish(
     query: &Message,
     action: Option<&Action>,
@@ -229,11 +280,8 @@ async fn finish(
 ) -> io::Result<Message> {
     match action.map(Action::kind) {
         Some(ActionKind::Reject) => {
-            if action.and_then(|rule| rule.parameters().method.as_deref()) == Some("drop") {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "DNS query dropped by rule",
-                ));
+            if action.is_some_and(Action::drops_dns_request) {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, QueryDropped));
             }
             Ok(response(query, ResponseCode::Refused))
         }
@@ -243,6 +291,25 @@ async fn finish(
             response.answers = records.answer;
             response.authorities = records.authority;
             response.additionals = records.additional;
+            response.metadata.authoritative = true;
+            response.metadata.recursion_desired = true;
+            response.metadata.recursion_available = true;
+            let question = query.queries[0].name();
+            let name = question.to_ascii().to_ascii_lowercase();
+            for record in response
+                .answers
+                .iter_mut()
+                .chain(&mut response.authorities)
+                .chain(&mut response.additionals)
+            {
+                let owner = record.name.to_ascii().to_ascii_lowercase();
+                if owner.strip_prefix("*.").is_some_and(|suffix| {
+                    name.strip_suffix(suffix)
+                        .is_some_and(|prefix| prefix.ends_with('.'))
+                }) {
+                    record.name = question.clone();
+                }
+            }
             Ok(response)
         }
         Some(ActionKind::Route) | None => {
@@ -261,7 +328,6 @@ fn response(query: &Message, code: ResponseCode) -> Message {
 struct Exchange {
     server: Resolver,
     options: ExchangeOptions,
-    strategy: Option<Strategy>,
 }
 
 fn prepare(
@@ -276,32 +342,46 @@ fn prepare(
     let mut exchange = Exchange {
         server: server(tag)?,
         options: ExchangeOptions::default(),
-        strategy: None,
     };
     for option in options.iter().copied().chain(action) {
-        let fields = option.parameters();
-        if let Some(key) = fields.keys().find(|key| {
-            !matches!(
-                *key,
-                "tag"
-                    | "server"
-                    | "race"
-                    | "speculative"
-                    | "disable_optimistic_cache"
-                    | "rewrite_ttl"
-                    | "strategy"
-                    | "disable_cache"
-            )
-        }) {
-            return Err(invalid(format!("unsupported DNS action option {key}")));
-        }
-        exchange.options.rewrite_ttl = fields.rewrite_ttl.or(exchange.options.rewrite_ttl);
-        exchange.options.disable_cache |= fields.disable_cache.unwrap_or_default();
-        if let Some(strategy) = fields.strategy.as_deref() {
-            exchange.strategy = parse_strategy(strategy);
-        }
+        exchange.options = exchange.options.overlay(action_options(option)?);
     }
     Ok(exchange)
+}
+
+/// Translates a validated DNS or resolve action to exchange options.
+pub fn action_options(action: &Action) -> io::Result<ExchangeOptions> {
+    let fields = action.parameters();
+    let configured_subnet = fields
+        .client_subnet
+        .as_deref()
+        .filter(|value| !value.is_empty());
+    let remove_subnet = fields.remove_client_subnet.unwrap_or_default();
+    if remove_subnet && configured_subnet.is_some() {
+        return Err(invalid("client_subnet conflicts with remove_client_subnet"));
+    }
+    let timeout = fields
+        .timeout
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .map(|value| {
+            cheeze_rules::config_json::parse_duration(value)
+                .ok_or_else(|| invalid("invalid DNS timeout"))
+        })
+        .transpose()?
+        .filter(|timeout| !timeout.is_zero());
+    Ok(ExchangeOptions {
+        strategy: fields.strategy.as_deref().and_then(parse_strategy),
+        disable_cache: fields.disable_cache.unwrap_or_default(),
+        disable_optimistic_cache: fields.disable_optimistic_cache.unwrap_or_default(),
+        rewrite_ttl: fields.rewrite_ttl,
+        timeout,
+        client_subnet: if remove_subnet {
+            Some(crate::Subnet::Remove)
+        } else {
+            configured_subnet.map(crate::Subnet::parse).transpose()?
+        },
+    })
 }
 
 /// Parses a case-sensitive address strategy name used in configuration.
@@ -317,13 +397,6 @@ pub fn parse_strategy(value: &str) -> Option<Strategy> {
 }
 
 async fn perform(query: &Message, exchange: Exchange) -> io::Result<Message> {
-    let record_type = query.queries[0].query_type();
-    if matches!(
-        (record_type, exchange.strategy),
-        (RecordType::A, Some(Strategy::Ipv6Only)) | (RecordType::AAAA, Some(Strategy::Ipv4Only))
-    ) {
-        return Ok(response(query, ResponseCode::NoError));
-    }
     exchange
         .server
         .exchange_with_options(query, exchange.options)
@@ -339,6 +412,106 @@ mod tests {
     use cheeze_rules::{RuleKind, config_json};
 
     use super::*;
+
+    #[tokio::test]
+    async fn reject_drops_floods_unless_configured_to_always_reply() {
+        let config = config_json::parse(
+            r#"{"dns":{"rules":[
+            {"domain":"limited.example","action":"reject"},
+            {"domain":"always.example","action":"reject","no_drop":true}
+        ]}}"#,
+        )
+        .unwrap();
+        let program = RuleProgram::from_config(&config, RuleKind::Dns).unwrap();
+        let policy = Policy::new(program);
+        let context = MatchContext::default();
+        let limited = crate::named_query("limited.example", RecordType::A).unwrap();
+        let always = crate::named_query("always.example", RecordType::A).unwrap();
+        fn server(_: Option<&str>) -> io::Result<Resolver> {
+            panic!("reject opened an upstream");
+        }
+        for _ in 0..50 {
+            assert_eq!(
+                policy
+                    .exchange(&limited, &context, &server)
+                    .await
+                    .unwrap()
+                    .metadata
+                    .response_code,
+                ResponseCode::Refused
+            );
+            assert_eq!(
+                policy
+                    .exchange(&always, &context, &server)
+                    .await
+                    .unwrap()
+                    .metadata
+                    .response_code,
+                ResponseCode::Refused
+            );
+        }
+        let error = policy
+            .exchange(&limited, &context, &server)
+            .await
+            .unwrap_err();
+        assert!(error.get_ref().unwrap().is::<QueryDropped>());
+        assert_eq!(
+            policy
+                .exchange(&always, &context, &server)
+                .await
+                .unwrap()
+                .metadata
+                .response_code,
+            ResponseCode::Refused
+        );
+    }
+
+    #[tokio::test]
+    async fn skips_persistently_rejected_legacy_answers_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rdrc.db");
+        let config = config_json::parse(
+            r#"{"dns":{"rules":[
+            {"ip_cidr":"192.0.2.0/24","server":"filtered"},
+            {"action":"predefined","answer":["legacy.example. 60 IN A 192.0.2.7"]}
+        ]}}"#,
+        )
+        .unwrap();
+        let query = crate::named_query("legacy.example", RecordType::A).unwrap();
+        let forwarded = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        for _ in 0..2 {
+            let rejected = RejectedCache::persistent(
+                path.clone(),
+                b"legacy",
+                std::time::Duration::from_secs(60),
+            );
+            let policy = Policy::new(RuleProgram::from_config(&config, RuleKind::Dns).unwrap())
+                .with_rejected_cache(Some(rejected));
+            let response = policy
+                .exchange(&query, &MatchContext::default(), &|tag| {
+                    use std::sync::atomic::Ordering;
+                    assert_eq!(tag, Some("filtered"));
+                    let forwarded = forwarded.clone();
+                    Ok(Resolver::with_exchange(move |query| {
+                        let forwarded = forwarded.clone();
+                        Box::pin(async move {
+                            forwarded.fetch_add(1, Ordering::Relaxed);
+                            let mut answer = response(&query, ResponseCode::NoError);
+                            answer.answers.push(crate::Record::from_rdata(
+                                query.queries[0].name().clone(),
+                                60,
+                                crate::RData::from(std::net::Ipv4Addr::new(203, 0, 113, 3)),
+                            ));
+                            Ok(answer)
+                        })
+                    }))
+                })
+                .await
+                .unwrap();
+            assert_eq!(response.answers[0].data.to_string(), "192.0.2.7");
+        }
+        assert_eq!(forwarded.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
 
     #[tokio::test]
     async fn predefined_and_rejected_queries_do_not_open_an_upstream() {

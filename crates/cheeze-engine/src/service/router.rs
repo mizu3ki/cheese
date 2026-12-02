@@ -1,4 +1,8 @@
-use std::{io, net::SocketAddr, sync::Arc};
+use std::{
+    io,
+    net::SocketAddr,
+    sync::{Arc, RwLock},
+};
 
 use cheeze_rules::{Action, ActionKind, MatchContext, Network, RuleProgram, Step};
 use cheeze_transport::tcp::Destination;
@@ -10,7 +14,7 @@ use super::{
 };
 
 pub(super) struct Router {
-    pub rules: RuleProgram,
+    pub rules: RwLock<Arc<RuleProgram>>,
     pub outbounds: Arc<Outbounds>,
 }
 
@@ -57,7 +61,8 @@ impl Router {
         );
         let mut resolved = Vec::new();
         let mut sniffed = None;
-        let mut cursor = self.rules.cursor();
+        let rules = self.rules.read().unwrap().clone();
+        let mut cursor = rules.cursor();
         let (tag, rule) = loop {
             let probe = MatchContext {
                 resolved_ips: &resolved,
@@ -177,28 +182,13 @@ impl Router {
                     .ok_or_else(|| invalid("invalid route resolve strategy"))
             })
             .transpose()?;
-        if let Some(key) = fields.keys().find(|key| {
-            !matches!(
-                *key,
-                "server"
-                    | "strategy"
-                    | "disable_cache"
-                    | "disable_optimistic_cache"
-                    | "rewrite_ttl"
-            )
-        }) {
-            return Err(invalid(format!("unsupported route resolve option {key}")));
-        }
         self.outbounds
             .resolve(
                 host,
                 server,
                 strategy,
                 context,
-                cheeze_dns::ExchangeOptions {
-                    disable_cache: fields.disable_cache.unwrap_or_default(),
-                    rewrite_ttl: fields.rewrite_ttl,
-                },
+                cheeze_dns::action_options(action)?,
             )
             .await
     }
@@ -377,7 +367,9 @@ mod tests {
             {"ip_cidr":"127.0.0.0/8","port":4321,"outbound":"matched"}
         ]}}"#).unwrap();
         let router = Router {
-            rules: RuleProgram::from_config(&config, RuleKind::Route).unwrap(),
+            rules: RwLock::new(Arc::new(
+                RuleProgram::from_config(&config, RuleKind::Route).unwrap(),
+            )),
             outbounds: Arc::new(
                 Outbounds::new(
                     ["default", "matched"]

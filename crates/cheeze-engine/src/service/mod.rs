@@ -6,6 +6,7 @@ mod inbound;
 mod ntp;
 mod outbound;
 mod router;
+mod rule_sources;
 mod session;
 mod sniff;
 mod udp_forward;
@@ -57,14 +58,22 @@ pub struct Service {
     inbounds: Vec<Inbound>,
     state: Arc<State>,
     ntp: Option<ntp::Service>,
+    rule_refresh: Option<rule_sources::Refresh>,
 }
 
 struct State {
     router: Router,
-    sniff_tcp: bool,
 }
 
 impl Service {
+    /// Validates settings, policy, and outbound capabilities without binding listeners.
+    pub async fn check(config: &Config) -> io::Result<()> {
+        rule_sources::prepare(config).await?;
+        config.compile_rules(RuleKind::Route).map_err(invalid)?;
+        Outbounds::new(config.outbounds().to_vec(), Some(config))?;
+        Ok(())
+    }
+
     /// Builds the Route program and binds all listeners with the system dialer.
     pub async fn bind(config: &Config) -> io::Result<Self> {
         Self::bind_with_dialer(config, SystemDialer).await
@@ -76,6 +85,7 @@ impl Service {
         dialer: D,
     ) -> io::Result<Self> {
         let options = config.service_config().map_err(invalid)?;
+        rule_sources::prepare(config).await?;
         let mut ntp = config.ntp().cloned().map(ntp::Service::new);
         let clock = ntp.as_ref().map(ntp::Service::time_provider);
         let dialer = Arc::new(dialer);
@@ -85,7 +95,6 @@ impl Service {
             ntp.bind(&outbounds)?;
         }
         let rules = config.compile_rules(RuleKind::Route).map_err(invalid)?;
-        let sniff_tcp = rules.has_action(ActionKind::Sniff);
         let mut inbounds = Vec::with_capacity(options.inbounds.len());
         for inbound in options.inbounds {
             inbounds.push(Inbound::bind(inbound, clock.clone()).await?);
@@ -93,19 +102,22 @@ impl Service {
         Ok(Self {
             inbounds,
             ntp,
+            rule_refresh: rule_sources::Refresh::new(config)?,
             state: Arc::new(State {
                 router: Router {
-                    rules,
+                    rules: std::sync::RwLock::new(Arc::new(rules)),
                     outbounds: Arc::new(outbounds),
                 },
-                sniff_tcp,
             }),
         })
     }
 
     /// Returns the address of the first configured inbound.
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.inbounds[0].local_addr()
+        self.inbounds
+            .first()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no proxy inbound"))?
+            .local_addr()
     }
 
     /// Returns the bound addresses in configuration order.
@@ -135,6 +147,13 @@ impl Service {
         for inbound in self.inbounds {
             listeners.spawn(inbound.run(Arc::clone(&self.state), signal.clone()));
         }
+        outbounds.spawn_dns_services(&mut listeners, signal.clone());
+        let refresh_rules = async {
+            if let Some(refresh) = self.rule_refresh {
+                return refresh.run(self.state.clone()).await;
+            }
+            std::future::pending::<io::Result<()>>().await
+        };
         let synchronize = async {
             if let Some(ntp) = &self.ntp {
                 ntp.run(outbounds).await;
@@ -145,6 +164,7 @@ impl Service {
             result = &mut shutdown => result,
             Some(result) = listeners.join_next() => result.map_err(io::Error::other).flatten(),
             result = synchronize => result,
+            result = refresh_rules => result,
         };
         tracing::info!("proxy service stopping");
         // Dropping the sender wakes all listener tasks so each can close its clients.
@@ -152,6 +172,7 @@ impl Service {
         while let Some(listener) = listeners.join_next().await {
             result = result.and(listener.map_err(io::Error::other).flatten());
         }
+        outbounds.shutdown_dns().await;
         result
     }
 }
@@ -163,7 +184,13 @@ impl State {
         peer: SocketAddr,
         request: ConnectRequest,
     ) -> Result<Session, ConnectError> {
-        if !self.sniff_tcp {
+        if !self
+            .router
+            .rules
+            .read()
+            .unwrap()
+            .has_action(ActionKind::Sniff)
+        {
             let decision = self
                 .tcp_route(inbound_tag, peer, &request, &mut None)
                 .await?;

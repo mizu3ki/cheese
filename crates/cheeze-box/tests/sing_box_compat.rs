@@ -241,3 +241,62 @@ async fn dns_upstream_selection_matches_sing_box() {
         );
     }
 }
+
+#[tokio::test]
+async fn sing_box_dns_upstreams_query_our_listeners() {
+    let binary = sing_box();
+    let work = tempfile::tempdir().unwrap();
+    let protocols = ["udp", "tcp", "tls", "https", "h3", "quic"];
+    let listeners: Vec<_> = protocols.iter().map(|protocol| {
+        let mut inbound = json!({
+            "type":"dns", "tag":protocol, "transport":protocol, "listen":"127.0.0.1", "listen_port":0
+        });
+        if !matches!(*protocol, "udp" | "tcp") {
+            inbound["tls"] = trojan_inbound("hop-a")["tls"].clone();
+        }
+        inbound
+    }).collect();
+    let server = Server::start_config(CHEEZE_BOX, work.path(), "dns-origin", &json!({
+        "inbounds":listeners, "dns":{"rules":[{
+            "domain":"actual.example","action":"predefined","answer":["actual.example. 60 IN A 192.0.2.25"]
+        }]}
+    })).await;
+
+    for protocol in protocols {
+        let peer = server.address(protocol);
+        let mut upstream = json!({
+            "type":protocol,"tag":"remote","server":peer.ip(),"server_port":peer.port()
+        });
+        if !matches!(protocol, "udp" | "tcp") {
+            upstream["tls"] = trojan_outbound("hop-a", peer)["tls"].clone();
+        }
+        let config = json!({
+            "inbounds":[{"type":"direct","tag":"dns","listen":"127.0.0.1","listen_port":0,"network":"udp"}],
+            "dns":{"servers":[upstream]},
+            "route":{"rules":[{"inbound":"dns","action":"hijack-dns"}]}
+        });
+        let reference = Server::start_config(&binary, work.path(), protocol, &config).await;
+        let query = cheeze_dns::named_query("actual.example", cheeze_dns::RecordType::A).unwrap();
+        let reply = tokio::time::timeout(
+            support::DEADLINE,
+            cheeze_dns::Resolver::new(reference.address("dns")).exchange(&query),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{protocol} query timed out"))
+        .unwrap();
+        assert_eq!(reply.metadata.id, query.metadata.id, "{protocol}");
+        assert_eq!(
+            reply.metadata.response_code,
+            cheeze_dns::ResponseCode::NoError,
+            "{protocol}"
+        );
+        assert_eq!(reply.answers.len(), 1, "{protocol}");
+        assert_eq!(
+            reply.answers[0].data.to_string(),
+            "192.0.2.25",
+            "{protocol}"
+        );
+        reference.stop().await;
+    }
+    server.stop().await;
+}

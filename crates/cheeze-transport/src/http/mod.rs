@@ -4,7 +4,7 @@ mod basic;
 mod client;
 mod fetch;
 pub(crate) mod request;
-mod tls;
+pub(crate) mod tls;
 
 use std::{future::Future, io, pin::Pin, time::Duration};
 
