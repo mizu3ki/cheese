@@ -393,7 +393,6 @@ mod tests {
                             tag: tag.into(),
                             kind: OutboundKind::Direct,
                             detour: None,
-                            tls: None,
                             domain_resolver: None,
                         })
                         .into(),

@@ -25,7 +25,7 @@ use hickory_proto::{
 use tokio::time::timeout;
 pub use wire::{Datagram, exchange_over_tcp, exchange_over_udp};
 
-const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+pub const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub fn is_query(message: &Message) -> bool {
     message.metadata.message_type == MessageType::Query

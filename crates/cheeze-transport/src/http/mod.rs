@@ -8,7 +8,6 @@ mod tls;
 
 use std::{future::Future, io, pin::Pin, time::Duration};
 
-use cheeze_tls::Server;
 use http_body_util::{BodyExt, Empty, combinators::UnsyncBoxBody};
 use hyper::{
     Method, Request, Response, StatusCode,
@@ -23,32 +22,19 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     sync::mpsc,
-    time::timeout,
 };
 
 use crate::{
     auth::Credentials,
-    tcp::{self, ConnectError, ConnectRequest, Destination, Session, TcpStream},
+    tcp::{self, ConnectError, ConnectRequest, Session},
 };
-pub use client::{connect_over, connect_over_tls, connect_over_with_auth};
+pub use client::Connect;
 pub use fetch::{FetchClient, FetchProtocol, fetch_routed, is_http3};
 use request::{prepare_forward, target};
-pub use tls::{client_tls, client_tls_with_time, server_tls, server_tls_with_time};
+pub use tls::{client_tls_with_time, server_tls_with_time};
 
 type Body = UnsyncBoxBody<Bytes, hyper::Error>;
 type Work = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
-
-/// Serves one HTTP/1 exchange or tunnel on the client connection.
-/// Upstream I/O stays owned by this future so cancellation closes both sides.
-pub async fn serve<F>(
-    client: TcpStream,
-    connect: impl Fn(Destination) -> F + Clone,
-) -> io::Result<()>
-where
-    F: Future<Output = Result<Session, ConnectError>>,
-{
-    serve_with_auth(client, &[], move |request| connect(request.destination)).await
-}
 
 /// Serves one HTTP/1 proxy exchange, requiring Basic credentials when users are configured.
 pub async fn serve_with_auth<F>(
@@ -81,20 +67,6 @@ where
         }
     )?;
     Ok(())
-}
-
-/// Accepts TLS before processing the HTTP proxy request.
-pub async fn serve_with_tls<F>(
-    client: TcpStream,
-    users: &[Credentials],
-    connect: impl Fn(ConnectRequest) -> F + Clone,
-    tls: &Server,
-) -> io::Result<()>
-where
-    F: Future<Output = Result<Session, ConnectError>>,
-{
-    let stream = timeout(Duration::from_secs(10), tls.accept(client)).await??;
-    serve_with_auth(stream, users, connect).await
 }
 
 async fn handle<F>(
@@ -208,7 +180,7 @@ fn empty(status: StatusCode) -> Response<Body> {
 }
 
 pub(crate) async fn connect_tls_session(session: Session, host: &str) -> io::Result<Session> {
-    let config = tls::client_tls(host, None)?;
+    let config = tls::client_tls_with_time(host, None, None)?;
     tls::secure_session(session, &config)
         .await
         .map(|(session, _)| session)

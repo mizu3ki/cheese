@@ -53,7 +53,7 @@ impl Client {
         url: &Url,
         referer: Option<&str>,
         output: &mut (impl AsyncWrite + Unpin),
-        dialer: &impl udp::Dialer,
+        dialer: &impl udp::DatagramDialer,
     ) -> io::Result<Option<Url>> {
         let target = destination(url)?;
         let request = request(url, referer, ())?;
@@ -99,7 +99,7 @@ impl Client {
         authority: Authority,
         target: Destination,
         server_name: &str,
-        dialer: &impl udp::Dialer,
+        dialer: &impl udp::DatagramDialer,
     ) -> io::Result<Sender> {
         {
             let mut sessions = self.sessions.lock().await;
@@ -110,28 +110,34 @@ impl Client {
             }
         }
 
-        let path = dialer.open_udp(&target).await?;
-        let config = self
-            .config
-            .get_or_try_init(async || {
-                let mut tls = cheeze_tls::client_config(None)?;
-                tls.alpn_protocols.push(b"h3".to_vec());
-                let crypto = QuicClientConfig::try_from(tls).map_err(io::Error::other)?;
-                Ok::<_, io::Error>(ClientConfig::new(Arc::new(crypto)))
-            })
-            .await?;
-        let (endpoint, connection) = match ClientPath::from_outbound(path, false)? {
-            ClientPath::Direct(addresses) => connect(config, addresses, server_name).await?,
-            ClientPath::Proxied { socket, remote } => {
-                let endpoint = Endpoint::new_with_abstract_socket(
-                    Default::default(),
-                    None,
-                    socket,
-                    Arc::new(TokioRuntime),
-                )?;
-                connect_endpoint(config.clone(), endpoint, remote, server_name).await?
+        let candidates = dialer.targets(&target).await?;
+        let (endpoint, connection) = crate::quic::race(candidates, |target| async move {
+            let path = dialer
+                .open_datagram(&target, crate::stream::DialOptions::FETCH)
+                .await?;
+            let config = self
+                .config
+                .get_or_try_init(async || {
+                    let mut tls = cheeze_tls::client_config(None)?;
+                    tls.alpn_protocols.push(b"h3".to_vec());
+                    let crypto = QuicClientConfig::try_from(tls).map_err(io::Error::other)?;
+                    Ok::<_, io::Error>(ClientConfig::new(Arc::new(crypto)))
+                })
+                .await?;
+            match ClientPath::from_outbound(path, false)? {
+                ClientPath::Direct(addresses) => connect(config, addresses, server_name).await,
+                ClientPath::Proxied { socket, remote } => {
+                    let endpoint = Endpoint::new_with_abstract_socket(
+                        Default::default(),
+                        None,
+                        socket,
+                        Arc::new(TokioRuntime),
+                    )?;
+                    connect_endpoint(config.clone(), endpoint, remote, server_name).await
+                }
             }
-        };
+        })
+        .await?;
         let (mut driver, sender) = h3::client::new(h3_quinn::Connection::new(connection.clone()))
             .await
             .map_err(io::Error::other)?;

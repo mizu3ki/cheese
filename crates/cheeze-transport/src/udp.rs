@@ -1,56 +1,76 @@
-//! UDP outbound setup for consumers that preserve datagram boundaries.
-
-use std::{future::Future, io, net::SocketAddr};
-
+//! Direct and proxied datagram paths for ordinary UDP and QUIC clients.
+use crate::{
+    socks5::UdpAssociation,
+    stream::{DialOptions, Open},
+    tcp::Destination,
+};
+use std::{io, net::SocketAddr, sync::Arc};
 use tokio::net::UdpSocket;
 
-use crate::{hysteria2::UdpSession, socks5::UdpAssociation, tcp::Destination, trojan};
+pub trait DatagramDialer: Send + Sync {
+    /// Candidate destinations for consumers that can verify remote reachability.
+    fn targets<'a>(&'a self, target: &'a Destination) -> Open<'a, Vec<Destination>> {
+        Box::pin(async move { Ok(vec![target.clone()]) })
+    }
 
-/// The UDP path chosen by the outbound configuration.
-pub enum Outbound {
+    fn open_datagram<'a>(
+        &'a self,
+        target: &'a Destination,
+        opts: DialOptions,
+    ) -> Open<'a, DatagramPath>;
+}
+
+pub trait Association: Send + Sync + 'static {
+    fn send_to<'a>(&'a self, target: &'a Destination, data: &'a [u8]) -> Open<'a, ()>;
+    fn recv_packet(&self) -> Open<'_, (Destination, bytes::Bytes)>;
+    fn quic_socket(
+        self: Box<Self>,
+        target: Destination,
+        hopping: bool,
+    ) -> io::Result<(Arc<dyn quinn::AsyncUdpSocket>, SocketAddr)> {
+        Ok(crate::quic::tunnel::socket(self, target, hopping))
+    }
+}
+
+pub enum DatagramPath {
     Direct(Vec<SocketAddr>),
-    Socks5(UdpAssociation, Destination),
-    Hysteria2(UdpSession),
-    Trojan(trojan::UdpSession),
+    Proxy(Box<dyn Association>, Destination),
+}
+impl Association for UdpAssociation {
+    fn send_to<'a>(&'a self, target: &'a Destination, data: &'a [u8]) -> Open<'a, ()> {
+        Box::pin(self.send_to(data, target))
+    }
+    fn recv_packet(&self) -> Open<'_, (Destination, bytes::Bytes)> {
+        Box::pin(std::future::poll_fn(|cx| {
+            self.poll_packet(cx, |source, data| {
+                Ok((source, bytes::Bytes::copy_from_slice(data)))
+            })
+        }))
+    }
+    fn quic_socket(
+        self: Box<Self>,
+        target: Destination,
+        hopping: bool,
+    ) -> io::Result<(Arc<dyn quinn::AsyncUdpSocket>, SocketAddr)> {
+        crate::quic::socks::socket(*self, target, hopping)
+    }
 }
 
-pub trait Dialer: Send + Sync {
-    fn open_udp(&self, target: &Destination) -> impl Future<Output = io::Result<Outbound>> + Send;
-}
-
-/// A UDP path opened for a single remote destination.
-pub struct Session {
-    path: Path,
-}
-
+pub struct Session(Path);
 enum Path {
     Direct(UdpSocket),
-    Socks5(UdpAssociation, Destination),
-    Hysteria2(UdpSession),
-    Trojan(trojan::UdpSession),
+    Proxy(Box<dyn Association>, Destination),
 }
 
-impl Outbound {
+impl DatagramPath {
     pub async fn connect(self) -> io::Result<Session> {
         match self {
-            Self::Trojan(session) => Ok(Session {
-                path: Path::Trojan(session),
-            }),
-            Self::Hysteria2(session) => Ok(Session {
-                path: Path::Hysteria2(session),
-            }),
-            Self::Socks5(relay, target) => Ok(Session {
-                path: Path::Socks5(relay, target),
-            }),
+            Self::Proxy(relay, target) => Ok(Session(Path::Proxy(relay, target))),
             Self::Direct(addresses) => {
                 let mut error = io::Error::new(io::ErrorKind::NotFound, "no UDP destination");
                 for address in addresses {
                     match connect_direct(address).await {
-                        Ok(socket) => {
-                            return Ok(Session {
-                                path: Path::Direct(socket),
-                            });
-                        }
+                        Ok(socket) => return Ok(Session(Path::Direct(socket))),
                         Err(failure) => error = failure,
                     }
                 }
@@ -59,31 +79,32 @@ impl Outbound {
         }
     }
 }
-
 impl Session {
     pub async fn send(&self, packet: &[u8]) -> io::Result<()> {
-        match &self.path {
-            Path::Hysteria2(session) => session.send(packet).await,
-            Path::Trojan(session) => session.send(packet).await,
+        match &self.0 {
             Path::Direct(socket) => socket.send(packet).await.map(|_| ()),
-            Path::Socks5(relay, target) => relay.send_to(packet, target).await,
+            Path::Proxy(relay, target) => relay.send_to(target, packet).await,
         }
     }
-
-    /// Receives one datagram from the selected peer.
     pub async fn recv(&self, packet: &mut [u8]) -> io::Result<usize> {
-        match &self.path {
-            Path::Hysteria2(session) => session.recv(packet).await,
-            Path::Trojan(session) => session.recv(packet).await,
+        match &self.0 {
             Path::Direct(socket) => socket.recv(packet).await,
-            Path::Socks5(relay, target) => loop {
-                let (size, source) = relay.recv_from(packet).await?;
+            Path::Proxy(relay, target) => loop {
+                let (source, data) = relay.recv_packet().await?;
                 if matches_source(target, &source) {
-                    return Ok(size);
+                    return copy_packet(&data, packet);
                 }
             },
         }
     }
+}
+
+pub(crate) fn copy_packet(data: &[u8], packet: &mut [u8]) -> io::Result<usize> {
+    packet
+        .get_mut(..data.len())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "UDP receive buffer too small"))?
+        .copy_from_slice(data);
+    Ok(data.len())
 }
 
 async fn connect_direct(address: SocketAddr) -> io::Result<UdpSocket> {

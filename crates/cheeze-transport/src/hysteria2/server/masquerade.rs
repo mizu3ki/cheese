@@ -13,11 +13,13 @@ use tokio::{task::JoinHandle, time::timeout};
 
 use crate::{
     http,
-    tcp::{Destination, Dialer},
+    stream::{DialOptions, StreamDialer},
+    tcp::Destination,
 };
 
 use super::{AUTH, BANDWIDTH, H3Stream, send_response};
 
+const PROXY_TIMEOUT: Duration = Duration::from_secs(20);
 const BODY_LIMIT: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Default)]
@@ -41,7 +43,7 @@ impl Masquerade {
         &self,
         request: Request<()>,
         stream: &mut H3Stream,
-        dialer: &impl Dialer,
+        dialer: &dyn StreamDialer,
     ) -> io::Result<()> {
         let head = request.method() == Method::HEAD;
         let (response, body) = match self {
@@ -63,7 +65,7 @@ impl Masquerade {
             }
             Self::Proxy { url, rewrite_host } => {
                 match timeout(
-                    Duration::from_secs(20),
+                    PROXY_TIMEOUT,
                     prepare_proxy(request, stream, url, *rewrite_host, dialer),
                 )
                 .await
@@ -88,7 +90,7 @@ async fn prepare_proxy(
     stream: &mut H3Stream,
     base: &Uri,
     rewrite_host: bool,
-    dialer: &impl Dialer,
+    dialer: &dyn StreamDialer,
 ) -> io::Result<(Response<hyper::body::Incoming>, Driver)> {
     let (mut parts, ()) = request.into_parts();
     let authority = base
@@ -133,7 +135,15 @@ async fn prepare_proxy(
         |_| Destination::Domain(host.to_owned(), port),
         |ip| Destination::Ip(SocketAddr::new(ip, port)),
     );
-    let connection = dialer.connect(&target).await?;
+    let connection = dialer
+        .open_stream(
+            &target,
+            DialOptions {
+                socket_timeout: PROXY_TIMEOUT,
+                handshake_timeout: PROXY_TIMEOUT,
+            },
+        )
+        .await?;
     let connection = if tls {
         http::connect_tls_session(connection, host).await?
     } else {

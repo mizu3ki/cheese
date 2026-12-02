@@ -1,11 +1,14 @@
 //! SOCKS5 authentication, TCP CONNECT and UDP ASSOCIATE.
 
+mod client;
+pub use client::{Client, RelayResolver};
+use tokio::net::TcpStream;
 mod udp;
 
-pub use udp::{UdpAssociation, udp_associate, udp_associate_with};
+pub(crate) use udp::UdpAssociation;
+use udp::udp_associate_with;
 
 use std::{
-    future::Future,
     io,
     net::{Ipv4Addr, SocketAddr},
     time::Duration,
@@ -20,7 +23,7 @@ use crate::{
     address::{encode_address, encode_ip, read_address},
     auth::{Credentials, authenticate},
     inbound::Handler,
-    tcp::{self, ConnectError, ConnectRequest, Destination, Session, TcpStream},
+    tcp::{self, ConnectError, ConnectRequest, Destination, Session},
 };
 
 const VERSION: u8 = 5;
@@ -31,7 +34,7 @@ const NO_ACCEPTABLE_METHOD: u8 = 0xff;
 
 #[derive(Clone, Copy, Debug)]
 #[repr(u8)]
-pub enum Failure {
+enum Failure {
     General = 1,
     NotAllowed = 2,
     NetworkUnreachable = 3,
@@ -41,81 +44,16 @@ pub enum Failure {
     AddressUnsupported = 8,
 }
 
-/// Serves one SOCKS5 CONNECT request using a caller-supplied connection function.
-pub async fn serve<F>(client: TcpStream, connect: impl FnOnce(Destination) -> F) -> io::Result<()>
-where
-    F: Future<Output = Result<Session, ConnectError>>,
-{
-    serve_with_auth(client, &[], |request| connect(request.destination)).await
-}
-
-/// Serves a CONNECT request, requiring username/password when users are configured.
-pub async fn serve_with_auth<F>(
-    client: TcpStream,
-    users: &[Credentials],
-    connect: impl FnOnce(ConnectRequest) -> F,
-) -> io::Result<()>
-where
-    F: Future<Output = Result<Session, ConnectError>>,
-{
-    serve_session(
-        client,
-        users,
-        connect,
-        None::<fn(udp::InboundAssociation) -> std::future::Ready<io::Result<()>>>,
-    )
-    .await
-}
-
-/// Serves TCP CONNECT and UDP ASSOCIATE using the supplied handlers.
-pub async fn serve_with_udp<F, U>(
-    client: TcpStream,
-    users: &[Credentials],
-    connect: impl FnOnce(ConnectRequest) -> F,
-    exchange: impl Fn(SocketAddr, ConnectRequest, Vec<u8>) -> U,
-) -> io::Result<()>
-where
-    F: Future<Output = Result<Session, ConnectError>>,
-    U: Future<Output = io::Result<Option<Vec<u8>>>> + Send + 'static,
-{
-    serve_session(
-        client,
-        users,
-        connect,
-        Some(|association| udp::serve_exchanges(association, exchange)),
-    )
-    .await
-}
-
 /// Serves TCP tunnels and bidirectional UDP associations through a common routing handler.
 pub async fn serve_with_handler(
-    client: TcpStream,
+    mut client: TcpStream,
     users: &[Credentials],
     handler: &impl Handler,
 ) -> io::Result<()> {
     let peer = client.peer_addr()?;
-    serve_session(
-        client,
-        users,
-        |request| handler.connect_tcp(peer, request),
-        Some(|association| handler.relay_udp(association)),
-    )
-    .await
-}
-
-async fn serve_session<F, U>(
-    mut client: TcpStream,
-    users: &[Credentials],
-    connect: impl FnOnce(ConnectRequest) -> F,
-    udp_handler: Option<impl FnOnce(udp::InboundAssociation) -> U>,
-) -> io::Result<()>
-where
-    F: Future<Output = Result<Session, ConnectError>>,
-    U: Future<Output = io::Result<()>>,
-{
     let (command, request) = timeout(Duration::from_secs(10), async {
         let auth_user = negotiate_inbound(&mut client, users).await?;
-        let (command, destination) = read_request(&mut client, udp_handler.is_some()).await?;
+        let (command, destination) = read_request(&mut client).await?;
         Ok::<_, io::Error>((
             command,
             ConnectRequest {
@@ -126,10 +64,12 @@ where
     })
     .await??;
     if command == 3 {
-        let handler = udp_handler.ok_or_else(|| invalid("UDP ASSOCIATE is unavailable"))?;
-        return udp::serve_association(client, request, handler).await;
+        return udp::serve_association(client, request, |association| {
+            handler.relay_udp(association)
+        })
+        .await;
     }
-    let mut upstream = match connect(request).await {
+    let mut upstream = match handler.connect_tcp(peer, request).await {
         Ok(stream) => stream,
         Err(ConnectError::Rejected) => return reply(&mut client, Err(Failure::NotAllowed)).await,
         Err(ConnectError::Unavailable) => return reply(&mut client, Err(Failure::General)).await,
@@ -154,13 +94,8 @@ fn dial_failure(error: &io::Error) -> Failure {
     }
 }
 
-/// Opens a TCP tunnel over a session connected to a SOCKS5 proxy.
-pub async fn connect_over(stream: Session, target: &Destination) -> io::Result<Session> {
-    connect_over_with_auth(stream, target, None).await
-}
-
 /// Opens a tunnel, using username/password authentication when configured.
-pub async fn connect_over_with_auth(
+async fn connect_over_with_auth(
     mut stream: Session,
     target: &Destination,
     credentials: Option<&Credentials>,
@@ -257,14 +192,6 @@ fn connect_error(code: u8, command: &str) -> io::Error {
     )
 }
 
-/// Reads exactly one CONNECT request, leaving any subsequent payload in the stream.
-pub async fn read_connect(stream: &mut TcpStream) -> io::Result<Destination> {
-    negotiate_inbound(stream, &[]).await?;
-    read_request(stream, false)
-        .await
-        .map(|(_, destination)| destination)
-}
-
 async fn negotiate_inbound<'a>(
     stream: &mut TcpStream,
     users: &'a [Credentials],
@@ -317,12 +244,12 @@ async fn read_counted(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Vec<u
     Ok(bytes)
 }
 
-async fn read_request(stream: &mut TcpStream, allow_udp: bool) -> io::Result<(u8, Destination)> {
+async fn read_request(stream: &mut TcpStream) -> io::Result<(u8, Destination)> {
     let [version, command, reserved, address_type] = read_array(stream).await?;
     if version != VERSION || reserved != 0 {
         return reject(stream, Failure::General, "invalid SOCKS5 request").await;
     }
-    if command != 1 && !(allow_udp && command == 3) {
+    if command != 1 && command != 3 {
         return reject(
             stream,
             Failure::CommandUnsupported,
@@ -339,7 +266,7 @@ async fn read_request(stream: &mut TcpStream, allow_udp: bool) -> io::Result<(u8
     }
 }
 
-pub async fn reply(stream: &mut TcpStream, result: Result<SocketAddr, Failure>) -> io::Result<()> {
+async fn reply(stream: &mut TcpStream, result: Result<SocketAddr, Failure>) -> io::Result<()> {
     let (code, address) = match result {
         Ok(address) => (0, address),
         Err(failure) => (failure as u8, SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))),

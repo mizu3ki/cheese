@@ -29,239 +29,79 @@ use crate::config::{
 use super::{dns::DnsRuntime, invalid};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const FETCH_SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
-const FETCH_PROXY_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Clone)]
-pub(super) struct Outbounds(Arc<[Outbound]>, Option<Arc<DnsRuntime>>);
-
-struct Outbound {
-    tag: String,
-    kind: OutboundKind,
-    detour: Option<usize>,
-    tls: Option<Client>,
-    hysteria2: Option<hysteria2::Client>,
-    resolver: Option<DomainResolverConfig>,
+pub(super) struct Outbounds(Arc<Graph>);
+struct Graph {
+    entries: Vec<Outbound>,
+    dns: Option<DnsRuntime>,
+    direct: Arc<dyn StreamDialer>,
 }
 
-/// Opens a stream to this hop's server using the hop's DNS policy and detour.
-struct HopDialer<'a, D> {
-    outbounds: &'a Outbounds,
-    hop: &'a Outbound,
-    dialer: &'a D,
-}
+mod graph;
+use graph::Outbound;
 
-impl<D: Dialer> HopDialer<'_, D> {
-    async fn open_trojan(
-        &self,
-        server: &Destination,
-        key: &trojan::Key,
-        target: &Destination,
-        opts: DialOptions,
-    ) -> io::Result<Session> {
-        let secure = self
-            .hop
-            .tls
-            .as_ref()
-            .map(|tls| TlsDialer { lower: self, tls });
-        let lower: &dyn StreamDialer = match &secure {
-            Some(tls) => tls,
-            None => self,
-        };
-        let client = trojan::Client { lower, server, key };
-        client.open_stream(target, opts).await
-    }
-}
-
-impl<D: Dialer> StreamDialer for HopDialer<'_, D> {
-    fn open_stream<'a>(&'a self, server: &'a Destination, opts: DialOptions) -> Open<'a> {
-        Box::pin(async move {
-            let resolver = self.hop.resolver.as_ref();
-            match self.hop.detour {
-                Some(index) => {
-                    self.outbounds
-                        .connect_from(self.dialer, index, server, opts, resolver)
-                        .await
-                }
-                None => {
-                    self.hop
-                        .dial(
-                            self.dialer,
-                            server,
-                            opts.socket_timeout,
-                            self.outbounds,
-                            resolver,
-                        )
-                        .await
-                }
-            }
-        })
-    }
-}
-
-impl Outbound {
-    fn prepare(
-        config: OutboundConfig,
-        detour: Option<usize>,
-        dns: Option<&DnsRuntime>,
-        clock: Option<Arc<dyn TimeProvider>>,
-    ) -> io::Result<Self> {
-        if let Some(resolver) = &config.domain_resolver {
-            dns.ok_or_else(|| invalid("domain_resolver requires a dns configuration"))?
-                .validate_tag(&resolver.server)
-                .map_err(|error| hop_error(error, &config.tag, "domain_resolver"))?;
-        }
-        let (tls, hysteria2) =
-            prepare_tls(&config, clock).map_err(|error| hop_error(error, &config.tag, "TLS"))?;
-        Ok(Self {
-            tag: config.tag,
-            kind: config.kind,
-            detour,
-            tls,
-            hysteria2,
-            resolver: config.domain_resolver,
-        })
-    }
-
-    async fn handshake(&self, session: Session, destination: &Destination) -> io::Result<Session> {
-        match &self.kind {
-            OutboundKind::Direct => Ok(session),
-            OutboundKind::Hysteria2 { .. } => unreachable!("QUIC opens its own TCP tunnel"),
-            OutboundKind::Trojan { .. } => {
-                unreachable!("Trojan opens its carrier through StreamDialer")
-            }
-            OutboundKind::Socks5 { credentials, .. } => {
-                socks5::connect_over_with_auth(session, destination, credentials.as_ref()).await
-            }
-            OutboundKind::Http { credentials, .. } => match &self.tls {
-                Some(tls) => {
-                    http::connect_over_tls(session, destination, credentials.as_ref(), tls).await
-                }
-                None => {
-                    http::connect_over_with_auth(session, destination, credentials.as_ref()).await
-                }
-            },
-        }
-    }
-
-    async fn dial(
-        &self,
-        dialer: &impl Dialer,
-        target: &Destination,
-        socket_timeout: Duration,
-        outbounds: &Outbounds,
-        resolver: Option<&DomainResolverConfig>,
-    ) -> io::Result<Session> {
-        let result = async {
-            if matches!(target, Destination::Domain(..)) && outbounds.1.is_some() {
-                let addresses = self
-                    .dial_addresses(
-                        target,
-                        outbounds,
-                        resolver.or(self.resolver.as_ref()),
-                        &MatchContext {
-                            outbound: Some(&self.tag),
-                            network: Some(cheeze_rules::Network::Tcp),
-                            ..Default::default()
-                        },
-                    )
-                    .await?;
-                timeout(socket_timeout, dial_addresses(dialer, addresses)).await?
-            } else {
-                timeout(socket_timeout, dialer.connect(target)).await?
-            }
-        }
-        .await;
-        result.map_err(|error| hop_error(error, &self.tag, "dial"))
-    }
-
-    async fn dial_addresses(
-        &self,
-        target: &Destination,
-        outbounds: &Outbounds,
-        resolver: Option<&DomainResolverConfig>,
-        context: &MatchContext<'_>,
-    ) -> io::Result<Vec<SocketAddr>> {
-        match target {
-            Destination::Ip(address) => Ok(vec![*address]),
-            Destination::Domain(host, port) => {
-                let context = MatchContext {
-                    destination_domain: Some(host),
-                    destination_port: *port,
-                    ..context.clone()
-                };
-                Ok(outbounds
-                    .lookup_dial(host, resolver, &context)
-                    .await?
-                    .into_iter()
-                    .map(|ip| SocketAddr::new(ip, *port))
-                    .collect())
-            }
-        }
-    }
-}
-
-fn prepare_tls(
-    config: &OutboundConfig,
+fn hysteria_client_options(
+    server: &Destination,
+    options: &crate::config::Hysteria2Outbound,
     clock: Option<Arc<dyn TimeProvider>>,
-) -> io::Result<(Option<Client>, Option<hysteria2::Client>)> {
-    if let OutboundKind::Hysteria2 { server, options } = &config.kind {
-        let name = tls_name(options.tls.server_name.as_deref(), server);
-        let mut tls = cheeze_tls::client_config_with_verification(
-            options.tls.certificate.as_ref().map(|pem| pem.as_pem()),
-            clock,
-            options.tls.insecure,
-            options.tls.pins.clone(),
-        )?;
-        tls.enable_sni = !options.tls.disable_sni;
-        let client = hysteria2::Client::new(
-            tls,
-            name.into_owned(),
-            &options.password,
-            options.bandwidth,
-            options.quic.clone(),
-            options.obfs.clone(),
-            options.hopping.clone(),
-        )?;
-        return Ok((None, Some(client)));
-    }
-    if let OutboundKind::Trojan { server, options } = &config.kind {
-        let client = options
-            .tls
-            .as_ref()
-            .map(|tls| {
-                let name = tls_name(tls.server_name.as_deref(), server);
-                let mut config = cheeze_tls::client_config_with_versions(
-                    tls.certificate.as_ref().map(|pem| pem.as_pem()),
-                    clock,
-                    tls.insecure,
-                    tls.pins.clone(),
-                    tls.versions,
-                )?;
-                config.enable_sni = !tls.disable_sni;
-                config.alpn_protocols.clone_from(&tls.alpn);
-                Client::new(config, &name)
-            })
-            .transpose()?;
-        return Ok((client, None));
-    }
-    let Some(tls) = &config.tls else {
-        return Ok((None, None));
-    };
-    let OutboundKind::Http { server, .. } = &config.kind else {
-        return Err(invalid("unsupported outbound TLS"));
-    };
-    let name = tls_name(tls.server_name.as_deref(), server);
-    Ok((
-        Some(http::client_tls_with_time(
-            &name,
+) -> io::Result<hysteria2::ClientOptions> {
+    let name = tls_name(options.tls.server_name.as_deref(), server);
+    let mut tls = cheeze_tls::client_config_with_verification(
+        options.tls.certificate.as_ref().map(|pem| pem.as_pem()),
+        clock,
+        options.tls.insecure,
+        options.tls.pins.clone(),
+    )?;
+    tls.enable_sni = !options.tls.disable_sni;
+    Ok(hysteria2::ClientOptions {
+        tls,
+        server_name: name.into_owned(),
+        password: options.password.clone(),
+        bandwidth: options.bandwidth,
+        quic: options.quic.clone(),
+        obfs: options.obfs.clone(),
+        hopping: options.hopping.clone(),
+    })
+}
+fn http_tls(
+    server: &Destination,
+    tls: Option<crate::config::OutboundTlsConfig>,
+    clock: Option<Arc<dyn TimeProvider>>,
+) -> io::Result<Option<Client>> {
+    tls.map(|tls| {
+        http::client_tls_with_time(
+            &tls_name(tls.server_name.as_deref(), server),
             tls.certificate_path.as_deref(),
             clock,
-        )?),
-        None,
-    ))
+        )
+    })
+    .transpose()
 }
 
+fn trojan_tls(
+    server: &Destination,
+    options: &crate::config::TrojanOutbound,
+    clock: Option<Arc<dyn TimeProvider>>,
+) -> io::Result<Option<Client>> {
+    options
+        .tls
+        .as_ref()
+        .map(|tls| {
+            let name = tls_name(tls.server_name.as_deref(), server);
+            let mut config = cheeze_tls::client_config_with_versions(
+                tls.certificate.as_ref().map(|pem| pem.as_pem()),
+                clock,
+                tls.insecure,
+                tls.pins.clone(),
+                tls.versions,
+            )?;
+            config.enable_sni = !tls.disable_sni;
+            config.alpn_protocols.clone_from(&tls.alpn);
+            Client::new(config, &name)
+        })
+        .transpose()
+}
 fn tls_name<'a>(name: Option<&'a str>, server: &'a Destination) -> Cow<'a, str> {
     match (name, server) {
         (Some(name), _) => Cow::Borrowed(name),
@@ -272,21 +112,26 @@ fn tls_name<'a>(name: Option<&'a str>, server: &'a Destination) -> Cow<'a, str> 
 
 impl Outbounds {
     pub fn new(configs: Vec<OutboundConfig>, config: Option<&Config>) -> io::Result<Self> {
-        Self::with_time(configs, config, None)
+        Self::with_dialer(
+            configs,
+            config,
+            None,
+            Arc::new(cheeze_transport::tcp::SystemDialer),
+        )
     }
 
-    pub fn with_time(
+    pub fn with_dialer<D: Dialer + 'static>(
         mut configs: Vec<OutboundConfig>,
         config: Option<&Config>,
         clock: Option<Arc<dyn TimeProvider>>,
+        dialer: Arc<D>,
     ) -> io::Result<Self> {
-        let dns = config.map(DnsRuntime::new).transpose()?;
+        let mut dns = config.map(DnsRuntime::new).transpose()?;
         if configs.is_empty() {
             configs.push(OutboundConfig {
                 tag: "direct".into(),
                 kind: OutboundKind::Direct,
                 detour: None,
-                tls: None,
                 domain_resolver: None,
             });
         }
@@ -318,245 +163,95 @@ impl Outbounds {
                 })
             })
             .collect::<io::Result<Vec<_>>>()?;
-        validate_detours(&configs, &detours)?;
-        let entries = configs
-            .into_iter()
-            .zip(detours)
-            .map(|(config, detour)| Outbound::prepare(config, detour, dns.as_ref(), clock.clone()))
-            .collect::<io::Result<Vec<_>>>()?;
-        let outbounds = Self(entries.into(), dns.map(Arc::new));
-        if let Some(dns) = &outbounds.1 {
-            dns.validate_detours(&outbounds)?;
+        let order = dependency_order(&configs, &detours)?;
+        if let Some(runtime) = &mut dns {
+            runtime.bind_detours(&tags)?;
         }
-        Ok(outbounds)
+        graph::assemble(configs, &detours, order, dialer, dns, clock)
+    }
+
+    pub(super) fn validate_resolver(&self, resolver: &DomainResolverConfig) -> io::Result<()> {
+        self.0
+            .dns
+            .as_ref()
+            .ok_or_else(|| invalid("domain_resolver requires DNS configuration"))?
+            .validate_tag(&resolver.server)
     }
 
     pub fn index(&self, tag: Option<&str>) -> Option<usize> {
         match tag {
-            Some(tag) => self.0.iter().position(|outbound| outbound.tag == tag),
-            None => (!self.0.is_empty()).then_some(0),
+            Some(tag) => self
+                .0
+                .entries
+                .iter()
+                .position(|outbound| outbound.policy.tag() == tag),
+            None => (!self.0.entries.is_empty()).then_some(0),
         }
     }
 
-    pub(super) async fn connect_direct(
-        &self,
-        dialer: &impl Dialer,
-        target: &Destination,
-    ) -> io::Result<Session> {
-        let Destination::Domain(host, port) = target else {
-            return dialer.connect(target).await;
-        };
-        let addresses = self
-            .lookup_dial(
-                host,
-                None,
-                &MatchContext {
-                    network: Some(cheeze_rules::Network::Tcp),
-                    destination_domain: Some(host),
-                    destination_port: *port,
-                    ..Default::default()
-                },
-            )
-            .await?;
-        dial_addresses(
-            dialer,
-            addresses
-                .into_iter()
-                .map(|ip| SocketAddr::new(ip, *port))
-                .collect(),
-        )
-        .await
+    pub(super) fn direct(&self) -> Arc<dyn StreamDialer> {
+        self.0.direct.clone()
     }
 
     pub(super) fn tag(&self, index: usize) -> &str {
-        &self.0[index].tag
+        self.0.entries[index].policy.tag()
     }
 
-    pub async fn open_udp(
+    pub(super) fn require_network(
         &self,
-        dialer: &impl Dialer,
         index: usize,
-        target: &Destination,
-    ) -> io::Result<udp::Outbound> {
-        let outbound = &self.0[index];
-        if let OutboundKind::Hysteria2 { server, options } = &outbound.kind {
-            if options.network == Socks5Network::Tcp {
-                return Err(unsupported_network(&outbound.tag, "UDP"));
-            }
-            let client = outbound.hysteria2.as_ref().expect("prepared Hysteria 2");
-            let session = client
-                .open_udp(target.clone(), async || {
-                    self.carrier(dialer, outbound, server).await
-                })
-                .await
-                .map_err(|error| hop_error(error, &outbound.tag, "Hysteria 2 UDP"))?;
-            return Ok(udp::Outbound::Hysteria2(session));
+        network: cheeze_rules::Network,
+    ) -> io::Result<()> {
+        let hop = &self.0.entries[index];
+        match network {
+            cheeze_rules::Network::Tcp => hop.stream().map(drop),
+            cheeze_rules::Network::Udp => hop.datagram().map(drop),
+            other => Err(unsupported_network(hop.policy.tag(), other.as_str())),
         }
-        if let OutboundKind::Trojan { server, options } = &outbound.kind {
-            if options.network == Socks5Network::Tcp {
-                return Err(unsupported_network(&outbound.tag, "UDP"));
-            }
-            let carrier = self.trojan_carrier(dialer, outbound, server).await?;
-            let session = timeout(FETCH_PROXY_HANDSHAKE_TIMEOUT, async {
-                let carrier = match &outbound.tls {
-                    Some(tls) => cheeze_transport::stream::connect_tls(carrier, tls).await?,
-                    None => carrier,
-                };
-                Ok(trojan::udp_over(carrier, &options.key, target.clone()))
-            })
-            .await?
-            .map_err(|error| hop_error(error, &outbound.tag, "Trojan UDP"))?;
-            return Ok(udp::Outbound::Trojan(session));
-        }
-        self.open_udp_base(dialer, index, target).await
     }
-
-    async fn trojan_carrier(
-        &self,
-        dialer: &impl Dialer,
-        outbound: &Outbound,
-        server: &Destination,
-    ) -> io::Result<Session> {
-        if let Some(detour) = outbound.detour {
-            let resolved = self
-                .resolve_tunnel_target(outbound, server, outbound.resolver.as_ref())
-                .await?;
-            let server = resolved.as_ref().unwrap_or(server);
-            return Box::pin(self.connect_chain(
-                dialer,
-                detour,
-                server,
-                FETCH_SOCKET_TIMEOUT,
-                FETCH_PROXY_HANDSHAKE_TIMEOUT,
-            ))
-            .await;
-        }
-        outbound
-            .dial(
-                dialer,
-                server,
-                FETCH_SOCKET_TIMEOUT,
-                self,
-                outbound.resolver.as_ref(),
+    pub(super) async fn open_dns_socket(&self, target: &Destination) -> io::Result<Session> {
+        self.0
+            .direct
+            .open_stream(
+                target,
+                DialOptions {
+                    socket_timeout: CONNECT_TIMEOUT,
+                    handshake_timeout: CONNECT_TIMEOUT,
+                },
             )
             .await
     }
 
-    async fn carrier(
+    pub async fn open_udp(
         &self,
-        dialer: &impl Dialer,
-        outbound: &Outbound,
-        server: &Destination,
-    ) -> io::Result<udp::Outbound> {
-        if let Some(detour) = outbound.detour {
-            return Box::pin(self.open_udp(dialer, detour, server)).await;
-        }
-        let addresses = outbound
-            .dial_addresses(
-                server,
-                self,
-                outbound.resolver.as_ref(),
-                &MatchContext {
-                    outbound: Some(&outbound.tag),
-                    network: Some(cheeze_rules::Network::Udp),
-                    ..Default::default()
-                },
-            )
-            .await?;
-        Ok(udp::Outbound::Direct(addresses))
-    }
-
-    async fn open_udp_base(
-        &self,
-        dialer: &impl Dialer,
         index: usize,
         target: &Destination,
-    ) -> io::Result<udp::Outbound> {
-        let outbound = &self.0[index];
-        match &outbound.kind {
-            OutboundKind::Direct => Ok(udp::Outbound::Direct(
-                outbound
-                    .dial_addresses(
-                        target,
-                        self,
-                        outbound.resolver.as_ref(),
-                        &MatchContext {
-                            outbound: Some(&outbound.tag),
-                            network: Some(cheeze_rules::Network::Udp),
-                            ..Default::default()
-                        },
-                    )
-                    .await?,
-            )),
-            OutboundKind::Socks5 {
-                server,
-                credentials,
-                network,
-            } if *network != Socks5Network::Tcp
-                && outbound
-                    .detour
-                    .is_none_or(|index| matches!(self.0[index].kind, OutboundKind::Direct)) =>
-            {
-                tracing::debug!(outbound = outbound.tag, "opening SOCKS5 UDP association");
-                let entry = outbound.detour.map_or(outbound, |index| &self.0[index]);
-                let control = entry
-                    .dial(
-                        dialer,
-                        server,
-                        FETCH_SOCKET_TIMEOUT,
-                        self,
-                        outbound.resolver.as_ref(),
-                    )
-                    .await?;
-                let association = timeout(
-                    FETCH_PROXY_HANDSHAKE_TIMEOUT,
-                    socks5::udp_associate_with(
-                        control,
-                        credentials.as_ref(),
-                        async |host, port| {
-                            let addresses = self
-                                .lookup_dial(
-                                    host,
-                                    outbound.resolver.as_ref(),
-                                    &MatchContext {
-                                        outbound: Some(&outbound.tag),
-                                        network: Some(cheeze_rules::Network::Udp),
-                                        destination_domain: Some(host),
-                                        destination_port: port,
-                                        ..Default::default()
-                                    },
-                                )
-                                .await?;
-                            Ok(addresses
-                                .into_iter()
-                                .map(|ip| SocketAddr::new(ip, port))
-                                .collect())
-                        },
-                    ),
-                )
-                .await?
-                .map_err(|error| hop_error(error, &outbound.tag, "UDP association"))?;
-                Ok(udp::Outbound::Socks5(association, target.clone()))
-            }
-            _ => Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                format!(
-                    "outbound {:?} does not support UDP on this path",
-                    outbound.tag
-                ),
-            )),
-        }
+    ) -> io::Result<udp::DatagramPath> {
+        self.open_datagram(index, target, DialOptions::FETCH).await
+    }
+
+    pub async fn open_datagram(
+        &self,
+        index: usize,
+        target: &Destination,
+        opts: DialOptions,
+    ) -> io::Result<udp::DatagramPath> {
+        let hop = &self.0.entries[index];
+        hop.datagram()?
+            .open_datagram(target, opts)
+            .await
+            .map_err(|e| hop_error(e, hop.policy.tag(), "UDP"))
     }
 
     pub fn fake_domain(&self, address: IpAddr) -> io::Result<Option<String>> {
-        match &self.1 {
+        match &self.0.dns {
             Some(dns) => dns.fake_domain(address),
             None => Ok(None),
         }
     }
 
     pub fn reverse_domain(&self, address: IpAddr) -> Option<String> {
-        self.1.as_ref()?.reverse_domain(address)
+        self.0.dns.as_ref()?.reverse_domain(address)
     }
 
     pub async fn exchange_dns(
@@ -568,7 +263,7 @@ impl Outbounds {
         if !cheeze_dns::is_query(&query) {
             return Err(invalid("expected one DNS question"));
         }
-        let response = if let Some(dns) = &self.1 {
+        let response = if let Some(dns) = &self.0.dns {
             dns.exchange(self, &query, context).await?
         } else {
             super::dns::local_resolver().exchange(&query).await?
@@ -629,7 +324,7 @@ impl Outbounds {
         resolver: Option<&DomainResolverConfig>,
         context: &MatchContext<'_>,
     ) -> io::Result<Vec<IpAddr>> {
-        if let Some(dns) = &self.1 {
+        if let Some(dns) = &self.0.dns {
             return dns.lookup_dial(self, host, resolver, context).await;
         }
         self.resolve(
@@ -650,7 +345,7 @@ impl Outbounds {
         context: &MatchContext<'_>,
         options: ExchangeOptions,
     ) -> io::Result<Vec<IpAddr>> {
-        if let Some(dns) = &self.1 {
+        if let Some(dns) = &self.0.dns {
             return dns
                 .lookup(self, host, tag, strategy, context, options)
                 .await;
@@ -689,210 +384,47 @@ impl Outbounds {
         target: &Destination,
         context: &MatchContext<'_>,
     ) -> io::Result<Vec<IpAddr>> {
-        let outbound = &self.0[index];
-        if !matches!(outbound.kind, OutboundKind::Direct)
-            || (outbound.resolver.is_none() && self.1.is_none())
-        {
+        let outbound = &self.0.entries[index];
+        if !outbound.direct || (outbound.policy.resolver.is_none() && self.0.dns.is_none()) {
             return Ok(Vec::new());
         }
-        let context = MatchContext {
-            outbound: Some(&outbound.tag),
-            ..context.clone()
-        };
         Ok(outbound
-            .dial_addresses(target, self, outbound.resolver.as_ref(), &context)
+            .policy
+            .addresses(target, context)
             .await?
             .into_iter()
             .map(|addr| addr.ip())
             .collect())
     }
 
-    pub async fn connect_tcp(
-        &self,
-        dialer: &impl Dialer,
-        index: usize,
-        target: &Destination,
-    ) -> io::Result<Session> {
+    pub async fn connect_tcp(&self, index: usize, target: &Destination) -> io::Result<Session> {
+        let hop = &self.0.entries[index];
         timeout(
             CONNECT_TIMEOUT,
-            self.connect_chain(dialer, index, target, CONNECT_TIMEOUT, CONNECT_TIMEOUT),
-        )
-        .await?
-    }
-
-    pub async fn connect_tcp_for_fetch(
-        &self,
-        dialer: &impl Dialer,
-        index: usize,
-        target: &Destination,
-    ) -> io::Result<Session> {
-        self.connect_chain(
-            dialer,
-            index,
-            target,
-            FETCH_SOCKET_TIMEOUT,
-            FETCH_PROXY_HANDSHAKE_TIMEOUT,
+            hop.stream()?.open_stream(
+                target,
+                DialOptions {
+                    socket_timeout: CONNECT_TIMEOUT,
+                    handshake_timeout: CONNECT_TIMEOUT,
+                },
+            ),
         )
         .await
+        .map_err(io::Error::from)
+        .and_then(|r| r)
+        .map_err(|e| hop_error(e, hop.policy.tag(), "TCP"))
     }
-
-    async fn connect_chain(
+    pub async fn open_stream(
         &self,
-        dialer: &impl Dialer,
-        index: usize,
-        target: &Destination,
-        socket_timeout: Duration,
-        handshake_timeout: Duration,
-    ) -> io::Result<Session> {
-        self.connect_from(
-            dialer,
-            index,
-            target,
-            DialOptions {
-                socket_timeout,
-                handshake_timeout,
-            },
-            None,
-        )
-        .await
-    }
-
-    async fn connect_from(
-        &self,
-        dialer: &impl Dialer,
         index: usize,
         target: &Destination,
         opts: DialOptions,
-        mut resolver: Option<&DomainResolverConfig>,
     ) -> io::Result<Session> {
-        let DialOptions {
-            socket_timeout,
-            handshake_timeout,
-        } = opts;
-        // Walk from the selected outbound back to the socket dial, then apply
-        // handshakes in wire order on that same connection.
-        let mut hops = Vec::new();
-        let mut outbound = &self.0[index];
-        let mut destination = target;
-        let mut session = loop {
-            if let OutboundKind::Trojan { server, options } = &outbound.kind {
-                if options.network == Socks5Network::Udp {
-                    return Err(unsupported_network(&outbound.tag, "TCP"));
-                }
-                let resolved = self
-                    .resolve_tunnel_target(outbound, destination, resolver)
-                    .await?;
-                let lower = HopDialer {
-                    outbounds: self,
-                    hop: outbound,
-                    dialer,
-                };
-                break lower
-                    .open_trojan(
-                        server,
-                        &options.key,
-                        resolved.as_ref().unwrap_or(destination),
-                        opts,
-                    )
-                    .await
-                    .map_err(|error| hop_error(error, &outbound.tag, "Trojan TCP"))?;
-            }
-            if let OutboundKind::Hysteria2 { server, options } = &outbound.kind {
-                if options.network == Socks5Network::Udp {
-                    return Err(unsupported_network(&outbound.tag, "TCP"));
-                }
-                let client = outbound.hysteria2.as_ref().expect("prepared Hysteria 2");
-                let target = if let Some(resolver) = resolver {
-                    self.resolve_tunnel_target(outbound, destination, Some(resolver))
-                        .await?
-                } else {
-                    None
-                };
-                break client
-                    .connect_tcp(target.as_ref().unwrap_or(destination), async || {
-                        self.carrier(dialer, outbound, server).await
-                    })
-                    .await
-                    .map_err(|error| hop_error(error, &outbound.tag, "Hysteria 2 TCP"))?;
-            }
-            let proxy = match &outbound.kind {
-                OutboundKind::Socks5 {
-                    server, network, ..
-                } if *network != Socks5Network::Udp => Some(server),
-                OutboundKind::Socks5 { .. } => {
-                    return Err(unsupported_network(&outbound.tag, "TCP"));
-                }
-                OutboundKind::Http { server, .. } => Some(server),
-                _ => None,
-            };
-            if let Some(server) = proxy {
-                hops.push((outbound, destination, resolver));
-                destination = server;
-                resolver = outbound.resolver.as_ref();
-            }
-            let Some(detour) = outbound.detour else {
-                tracing::debug!(outbound = outbound.tag, target = ?destination, "dialing outbound socket");
-                break outbound
-                    .dial(dialer, destination, socket_timeout, self, resolver)
-                    .await?;
-            };
-            outbound = &self.0[detour];
-        };
-        for (hop, destination, resolver) in hops.into_iter().rev() {
-            session = self
-                .handshake_hop(hop, session, destination, resolver, handshake_timeout)
-                .await?;
-        }
-        Ok(session)
-    }
-
-    async fn handshake_hop(
-        &self,
-        hop: &Outbound,
-        session: Session,
-        destination: &Destination,
-        resolver: Option<&DomainResolverConfig>,
-        handshake_timeout: Duration,
-    ) -> io::Result<Session> {
-        tracing::debug!(outbound = hop.tag, target = ?destination, "establishing outbound tunnel");
-        let resolved = self
-            .resolve_tunnel_target(hop, destination, resolver)
-            .await?;
-        timeout(
-            handshake_timeout,
-            hop.handshake(session, resolved.as_ref().unwrap_or(destination)),
-        )
-        .await?
-        .map_err(|error| hop_error(error, &hop.tag, "handshake"))
-    }
-
-    async fn resolve_tunnel_target(
-        &self,
-        hop: &Outbound,
-        target: &Destination,
-        resolver: Option<&DomainResolverConfig>,
-    ) -> io::Result<Option<Destination>> {
-        let (Destination::Domain(..), Some(resolver)) = (target, resolver) else {
-            return Ok(None);
-        };
-        let addresses = hop
-            .dial_addresses(
-                target,
-                self,
-                Some(resolver),
-                &MatchContext {
-                    outbound: Some(&hop.tag),
-                    network: Some(cheeze_rules::Network::Tcp),
-                    ..Default::default()
-                },
-            )
-            .await?;
-        addresses
-            .first()
-            .copied()
-            .map(Destination::Ip)
-            .map(Some)
-            .ok_or_else(|| invalid("DNS returned no proxy addresses"))
+        let hop = &self.0.entries[index];
+        hop.stream()?
+            .open_stream(target, opts)
+            .await
+            .map_err(|e| hop_error(e, hop.policy.tag(), "TCP"))
     }
 }
 
@@ -928,7 +460,11 @@ enum Visit {
     Done,
 }
 
-fn validate_detours(configs: &[OutboundConfig], detours: &[Option<usize>]) -> io::Result<()> {
+fn dependency_order(
+    configs: &[OutboundConfig],
+    detours: &[Option<usize>],
+) -> io::Result<Vec<usize>> {
+    let mut order = Vec::with_capacity(configs.len());
     let mut visited = vec![Visit::New; detours.len()];
     let mut path = Vec::new();
     for start in 0..detours.len() {
@@ -956,11 +492,12 @@ fn validate_detours(configs: &[OutboundConfig], detours: &[Option<usize>]) -> io
                 }
             }
         }
-        for index in path.drain(..) {
+        for index in path.drain(..).rev() {
+            order.push(index);
             visited[index] = Visit::Done;
         }
     }
-    Ok(())
+    Ok(order)
 }
 
 #[cfg(test)]
@@ -985,12 +522,38 @@ mod tests {
         OutboundConfig {
             tag: tag.into(),
             kind: OutboundKind::Http {
+                tls: None,
                 server: Destination::Domain("proxy.example".into(), 8080),
                 credentials: None,
             },
             detour: detour.map(str::to_owned),
-            tls: None,
             domain_resolver: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_dns_errors_identify_the_resolving_hop() {
+        let config = Config::parse(r#"{
+            "dns":{"servers":[{"type":"https","tag":"unimplemented"}]},
+            "outbounds":[
+                {"type":"direct","tag":"entry","domain_resolver":"unimplemented"},
+                {"type":"http","tag":"exit","server":"proxy.test","server_port":8080,"detour":"entry"}
+            ]
+        }"#).unwrap();
+        let configs = crate::config::decode_outbounds(config.document()).unwrap();
+        let graph = Outbounds::new(configs, Some(&config)).unwrap();
+        let target = Destination::Domain("peer.test".into(), 443);
+        let tcp = graph
+            .open_stream(1, &target, DialOptions::FETCH)
+            .await
+            .err()
+            .unwrap();
+        let udp = graph.open_udp(0, &target).await.err().unwrap();
+        for error in [tcp, udp] {
+            assert!(
+                error.to_string().contains("outbound \"entry\" DNS resolve"),
+                "{error}"
+            );
         }
     }
 
@@ -1030,15 +593,23 @@ mod tests {
         )
         .unwrap();
         assert_eq!(outbounds.index(None), Some(0));
-        assert_eq!(outbounds.0[0].detour, Some(2));
-        assert_eq!(outbounds.0[1].detour, Some(2));
+        assert_eq!(outbounds.index(Some("entry")), Some(2));
+        // The entry itself and the two CONNECT clients each own a handle.
+        assert_eq!(
+            Arc::strong_count(outbounds.0.entries[2].stream().unwrap()),
+            3
+        );
+        let weak = Arc::downgrade(&outbounds.0);
+        drop(outbounds);
+        assert!(weak.upgrade().is_none());
     }
 
     #[tokio::test]
     async fn dials_the_chain_entry_or_the_direct_target() {
         let entry = SocketAddr::from(([127, 0, 0, 1], 4567));
         let target = SocketAddr::from(([127, 0, 0, 1], 9876));
-        let outbounds = Outbounds::new(
+        let dialer = Arc::new(RecordingDialer::default());
+        let outbounds = Outbounds::with_dialer(
             vec![
                 proxy("exit", Some("middle")),
                 proxy("middle", Some("entry")),
@@ -1050,27 +621,23 @@ mod tests {
                         network: Socks5Network::Both,
                     },
                     detour: None,
-                    tls: None,
                     domain_resolver: None,
                 },
                 OutboundConfig {
                     tag: "direct".into(),
                     kind: OutboundKind::Direct,
                     detour: None,
-                    tls: None,
                     domain_resolver: None,
                 },
             ],
             None,
+            None,
+            dialer.clone(),
         )
         .unwrap();
-        let dialer = RecordingDialer::default();
         for (tag, failed_outbound) in [("exit", "entry"), ("direct", "direct")] {
             let index = outbounds.index(Some(tag)).unwrap();
-            let Err(error) = outbounds
-                .connect_tcp(&dialer, index, &Destination::Ip(target))
-                .await
-            else {
+            let Err(error) = outbounds.connect_tcp(index, &Destination::Ip(target)).await else {
                 panic!("expected the injected dialer error");
             };
             assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);

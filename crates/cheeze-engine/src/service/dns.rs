@@ -186,19 +186,46 @@ impl DnsRuntime {
         Some(domain)
     }
 
-    pub fn validate_detours(&self, outbounds: &Outbounds) -> io::Result<()> {
-        for (name, server) in &self.servers {
-            if let Server::Remote(server) = server {
-                if let Some(tag) = &server.detour
-                    && outbounds.index(Some(tag)).is_none()
-                {
-                    return Err(invalid(format!(
-                        "DNS server {name:?}: outbound {tag:?} not found"
-                    )));
-                }
-                if let Some(bootstrap) = &server.bootstrap {
-                    self.validate_tag(&bootstrap.server)?;
-                }
+    pub fn bind_detours(
+        &mut self,
+        tags: &std::collections::HashMap<&str, usize>,
+    ) -> io::Result<()> {
+        for (_, server) in &self.servers {
+            if let Server::Remote(server) = server
+                && let Some(bootstrap) = &server.bootstrap
+            {
+                self.validate_tag(&bootstrap.server)?;
+            }
+        }
+        for (name, server) in &mut self.servers {
+            if let Server::Remote(remote) = server {
+                remote.outbound = remote
+                    .detour
+                    .as_deref()
+                    .map(|tag| {
+                        tags.get(tag).copied().ok_or_else(|| {
+                            invalid(format!("DNS server {name:?}: outbound {tag:?} not found"))
+                        })
+                    })
+                    .transpose()?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate_networks(&self, outbounds: &Outbounds) -> io::Result<()> {
+        for (tag, server) in &self.servers {
+            if let Server::Remote(server) = server
+                && let Some(index) = server.outbound
+            {
+                let network = if server.tcp {
+                    cheeze_rules::Network::Tcp
+                } else {
+                    cheeze_rules::Network::Udp
+                };
+                outbounds
+                    .require_network(index, network)
+                    .map_err(|e| invalid(format!("DNS server {tag:?}.detour: {e}")))?;
             }
         }
         Ok(())

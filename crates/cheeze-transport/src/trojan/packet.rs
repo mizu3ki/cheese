@@ -13,48 +13,22 @@ use crate::{
     udp,
 };
 
-use super::{CRLF, Key, UDP_ASSOCIATE, invalid, request};
+use super::{CRLF, invalid};
 
-pub struct UdpSession {
-    io: PacketIo,
-    target: Destination,
+pub(super) fn outbound(stream: Session, target: Destination, header: Bytes) -> udp::DatagramPath {
+    udp::DatagramPath::Proxy(Box::new(PacketIo::new(stream, header)), target)
 }
 
-impl UdpSession {
-    pub(super) fn new(stream: Session, target: Destination, key: Key) -> Self {
-        Self {
-            io: PacketIo::new(stream, Some(key)),
-            target,
-        }
+impl udp::Association for PacketIo {
+    fn send_to<'a>(
+        &'a self,
+        target: &'a Destination,
+        data: &'a [u8],
+    ) -> crate::stream::Open<'a, ()> {
+        Box::pin(self.send(target, data))
     }
-
-    pub(crate) fn target(&self) -> &Destination {
-        &self.target
-    }
-
-    pub async fn send(&self, data: &[u8]) -> io::Result<()> {
-        self.send_to(&self.target, data).await
-    }
-
-    pub async fn recv(&self, data: &mut [u8]) -> io::Result<usize> {
-        loop {
-            let (source, payload) = self.recv_from().await?;
-            if udp::matches_source(&self.target, &source) {
-                let length = payload.len();
-                data.get_mut(..length)
-                    .ok_or_else(|| invalid("Trojan UDP receive buffer too small"))?
-                    .copy_from_slice(&payload);
-                return Ok(length);
-            }
-        }
-    }
-
-    pub(crate) async fn send_to(&self, target: &Destination, data: &[u8]) -> io::Result<()> {
-        self.io.send(target, data).await
-    }
-
-    pub(crate) async fn recv_from(&self) -> io::Result<(Destination, Bytes)> {
-        self.io.recv().await
+    fn recv_packet(&self) -> crate::stream::Open<'_, (Destination, Bytes)> {
+        Box::pin(self.recv())
     }
 }
 
@@ -67,7 +41,7 @@ pub(super) struct Association {
 impl Association {
     pub fn new(stream: Session, peer: SocketAddr, user: Option<String>) -> Self {
         Self {
-            io: PacketIo::new(stream, None),
+            io: PacketIo::new(stream, Bytes::new()),
             peer,
             user,
         }
@@ -99,7 +73,7 @@ struct PacketIo {
 }
 
 impl PacketIo {
-    fn new(stream: Session, initial_key: Option<Key>) -> Self {
+    fn new(stream: Session, header: Bytes) -> Self {
         let (reader, writer) = tokio::io::split(stream);
         Self {
             reader: Mutex::new(Reader {
@@ -108,8 +82,7 @@ impl PacketIo {
             }),
             writer: Mutex::new(Writer {
                 stream: writer,
-                pending: Bytes::new(),
-                initial_key,
+                pending: header,
             }),
         }
     }
@@ -170,7 +143,6 @@ fn frame(buf: &[u8]) -> io::Result<Option<(usize, usize)>> {
 struct Writer {
     stream: WriteHalf<Session>,
     pending: Bytes,
-    initial_key: Option<Key>,
 }
 
 impl Writer {
@@ -178,9 +150,6 @@ impl Writer {
         let length = u16::try_from(data.len())
             .map_err(|_| invalid("Trojan UDP payload exceeds 65535 bytes"))?;
         let mut frame = Vec::with_capacity(data.len() + 80);
-        if let Some(key) = &self.initial_key {
-            frame.extend_from_slice(&request(key, UDP_ASSOCIATE, destination)?);
-        }
         encode_address(&mut frame, destination)?;
         frame.extend_from_slice(&length.to_be_bytes());
         frame.extend_from_slice(&CRLF);
@@ -188,7 +157,6 @@ impl Writer {
         if !self.pending.is_empty() {
             self.drain().await?;
         }
-        self.initial_key = None;
         self.pending = frame.into();
         self.drain().await
     }

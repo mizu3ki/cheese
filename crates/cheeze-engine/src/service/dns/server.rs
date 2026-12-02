@@ -8,10 +8,7 @@ use cheeze_dns::{
     Datagram, Message, RData, Record, RecordType, Resolver, exchange_over_tcp, exchange_over_udp,
 };
 use cheeze_rules::{MatchContext, Network};
-use cheeze_transport::{
-    tcp::{Destination, Dialer, SystemDialer},
-    udp,
-};
+use cheeze_transport::{tcp::Destination, udp};
 use serde_json::{Map, Value};
 use tokio::net::{UdpSocket, lookup_host};
 
@@ -28,9 +25,10 @@ pub(super) enum Server {
 
 #[derive(Clone)]
 pub(super) struct Remote {
-    tcp: bool,
+    pub(super) tcp: bool,
     target: Destination,
     pub detour: Option<String>,
+    pub outbound: Option<usize>,
     pub bootstrap: Option<DomainResolverConfig>,
 }
 
@@ -111,23 +109,19 @@ impl Remote {
             tcp,
             target,
             detour,
+            outbound: None,
             bootstrap,
         })
     }
 
     async fn exchange(&self, outbounds: &Outbounds, query: &Message) -> io::Result<Message> {
-        let mut last_error = io::Error::new(io::ErrorKind::NotFound, "DNS server has no addresses");
+        let deadline = tokio::time::Instant::now() + cheeze_dns::QUERY_TIMEOUT;
         let destinations = self.destinations(outbounds).await?;
-        for target in &destinations {
-            match self.exchange_target(outbounds, target, query).await {
-                Ok(reply) => return Ok(reply),
-                Err(error) => {
-                    tracing::debug!(?target, detour = self.detour.as_deref(), %error, "DNS upstream attempt failed");
-                    last_error = error;
-                }
-            }
-        }
-        Err(last_error)
+        try_candidates(&destinations,deadline,|target| async move {
+            self.exchange_target(outbounds,target,query).await.inspect_err(|error|{
+                tracing::debug!(?target,detour=self.detour.as_deref(),%error,"DNS upstream attempt failed");
+            })
+        }).await
     }
 
     async fn destinations(&self, outbounds: &Outbounds) -> io::Result<Vec<Destination>> {
@@ -159,17 +153,9 @@ impl Remote {
         target: &Destination,
         query: &Message,
     ) -> io::Result<Message> {
-        let detour = self
-            .detour
-            .as_deref()
-            .and_then(|tag| outbounds.index(Some(tag)));
         if !self.tcp {
-            let answer = if let Some(index) = detour {
-                exchange_udp_path(
-                    outbounds.open_udp(&SystemDialer, index, target).await?,
-                    query,
-                )
-                .await?
+            let answer = if let Some(index) = self.outbound {
+                exchange_udp_path(outbounds.open_udp(index, target).await?, query).await?
             } else if let Destination::Ip(address) = target {
                 exchange_udp_addresses(&[*address], query).await?
             } else {
@@ -179,29 +165,27 @@ impl Remote {
                 return Ok(answer);
             }
         }
-        let stream = if let Some(index) = detour {
-            outbounds.connect_tcp(&SystemDialer, index, target).await?
+        let stream = if let Some(index) = self.outbound {
+            outbounds.connect_tcp(index, target).await?
         } else {
-            SystemDialer.connect(target).await?
+            outbounds.open_dns_socket(target).await?
         };
         exchange_over_tcp(stream, query).await
     }
 }
 
-async fn exchange_udp_path(path: udp::Outbound, query: &Message) -> io::Result<Message> {
+async fn exchange_udp_path(path: udp::DatagramPath, query: &Message) -> io::Result<Message> {
     match path {
-        udp::Outbound::Direct(addresses) => exchange_udp_addresses(&addresses, query).await,
+        udp::DatagramPath::Direct(addresses) => exchange_udp_addresses(&addresses, query).await,
         path => exchange_over_udp(&ProxyDatagram(path.connect().await?), query).await,
     }
 }
 
 async fn exchange_udp_addresses(addresses: &[SocketAddr], query: &Message) -> io::Result<Message> {
-    let mut last = io::Error::new(
-        io::ErrorKind::NotFound,
-        "DNS server has no usable addresses",
-    );
-    for addr in addresses {
-        let result = async {
+    try_candidates(
+        addresses,
+        tokio::time::Instant::now() + cheeze_dns::QUERY_TIMEOUT,
+        |addr| async move {
             let local: SocketAddr = if addr.is_ipv4() {
                 ([0; 4], 0).into()
             } else {
@@ -210,10 +194,33 @@ async fn exchange_udp_addresses(addresses: &[SocketAddr], query: &Message) -> io
             let socket = UdpSocket::bind(local).await?;
             socket.connect(addr).await?;
             exchange_over_udp(&socket, query).await
-        }
-        .await;
-        match result {
-            Ok(answer) => return Ok(answer),
+        },
+    )
+    .await
+}
+
+// Leave time for later candidates if an earlier server silently drops the query.
+async fn try_candidates<'a, T, F>(
+    candidates: &'a [T],
+    deadline: tokio::time::Instant,
+    exchange: impl Fn(&'a T) -> F,
+) -> io::Result<Message>
+where
+    F: Future<Output = io::Result<Message>> + Send,
+{
+    let mut last = io::Error::new(
+        io::ErrorKind::NotFound,
+        "DNS server has no usable addresses",
+    );
+    for (index, candidate) in candidates.iter().enumerate() {
+        let remaining = u32::try_from(candidates.len() - index).unwrap_or(u32::MAX);
+        let budget = deadline.saturating_duration_since(tokio::time::Instant::now()) / remaining;
+        match tokio::time::timeout(budget, exchange(candidate))
+            .await
+            .map_err(io::Error::from)
+            .and_then(|r| r)
+        {
+            Ok(reply) => return Ok(reply),
             Err(error) => last = error,
         }
     }
@@ -262,4 +269,24 @@ async fn system_exchange(query: &Message) -> io::Result<Message> {
         ));
     }
     Ok(answer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn silent_first_dns_server_leaves_time_for_the_next_address() {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(100);
+        let reply = try_candidates(&[1, 2], deadline, |&index| async move {
+            if index == 1 {
+                return std::future::pending().await;
+            }
+            Message::from_vec(&[0; 12]).map_err(io::Error::other)
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(1), reply)
+            .await
+            .unwrap()
+            .unwrap();
+    }
 }

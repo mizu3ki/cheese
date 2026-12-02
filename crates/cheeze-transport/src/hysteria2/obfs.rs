@@ -115,7 +115,7 @@ impl Codec {
             .collect()
     }
 
-    fn salamander(&self, packet: &[u8]) -> io::Result<Vec<u8>> {
+    pub(super) fn salamander(&self, packet: &[u8]) -> io::Result<Vec<u8>> {
         let mut salt = [0; SALT_LEN];
         getrandom::fill(&mut salt).map_err(io::Error::other)?;
         let mut covered = Vec::with_capacity(SALT_LEN + packet.len());

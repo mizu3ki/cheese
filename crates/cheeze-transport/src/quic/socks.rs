@@ -14,7 +14,7 @@ use quinn::{
 
 use crate::{socks5::UdpAssociation, tcp::Destination};
 
-pub(super) fn socket(
+pub(crate) fn socket(
     association: UdpAssociation,
     target: Destination,
     hopping: bool,

@@ -8,7 +8,7 @@ use std::{
 
 use bytes::{Buf, Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-pub use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum Destination {
@@ -47,7 +47,11 @@ pub struct SystemDialer;
 
 impl Dialer for SystemDialer {
     async fn connect(&self, destination: &Destination) -> io::Result<Session> {
-        connect(destination).await
+        let socket = match destination {
+            Destination::Ip(address) => TcpStream::connect(address).await,
+            Destination::Domain(host, port) => TcpStream::connect((host.as_str(), *port)).await,
+        }?;
+        Session::from_tcp_stream(socket)
     }
 }
 
@@ -179,14 +183,6 @@ impl AsyncWrite for Session {
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.io_mut().poll_shutdown(cx)
     }
-}
-
-pub async fn connect(destination: &Destination) -> io::Result<Session> {
-    let socket = match destination {
-        Destination::Ip(address) => TcpStream::connect(address).await,
-        Destination::Domain(host, port) => TcpStream::connect((host.as_str(), *port)).await,
-    }?;
-    Session::from_tcp_stream(socket)
 }
 
 pub async fn relay(

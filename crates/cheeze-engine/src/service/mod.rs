@@ -30,36 +30,38 @@ use outbound::Outbounds;
 use router::{RouteDecision, RouteError, Router};
 use sniff::{Sniffer, StreamSniffer};
 
-pub struct Service<D = SystemDialer> {
+pub struct Service {
     inbounds: Vec<Inbound>,
-    state: Arc<State<D>>,
+    state: Arc<State>,
     ntp: Option<ntp::Service>,
 }
 
-struct State<D> {
+struct State {
     router: Router,
-    dialer: D,
     sniff_tcp: bool,
 }
 
-impl Service<SystemDialer> {
+impl Service {
     /// Builds the Route program and binds all listeners with the system dialer.
     pub async fn bind(config: &Config) -> io::Result<Self> {
         Self::bind_with_dialer(config, SystemDialer).await
     }
-}
 
-impl<D: Dialer + 'static> Service<D> {
     /// Binds a service that uses the supplied dialer for initial outbound sockets.
-    pub async fn bind_with_dialer(config: &Config, dialer: D) -> io::Result<Self> {
+    pub async fn bind_with_dialer<D: Dialer + 'static>(
+        config: &Config,
+        dialer: D,
+    ) -> io::Result<Self> {
         let options = config.service_config().map_err(invalid)?;
-        let ntp = NtpConfig::decode(config.document())
+        let mut ntp = NtpConfig::decode(config.document())
             .map_err(invalid)?
             .map(ntp::Service::new);
         let clock = ntp.as_ref().map(ntp::Service::time_provider);
-        let outbounds = Outbounds::with_time(options.outbounds, Some(config), clock.clone())?;
-        if let Some(ntp) = &ntp {
-            ntp.validate(&outbounds)?;
+        let dialer = Arc::new(dialer);
+        let outbounds =
+            Outbounds::with_dialer(options.outbounds, Some(config), clock.clone(), dialer)?;
+        if let Some(ntp) = &mut ntp {
+            ntp.bind(&outbounds)?;
         }
         let rules = RuleProgram::from_config(config, RuleKind::Route).map_err(invalid)?;
         let sniff_tcp = rules.has_action(ActionKind::Sniff);
@@ -75,7 +77,6 @@ impl<D: Dialer + 'static> Service<D> {
                     rules,
                     outbounds: Arc::new(outbounds),
                 },
-                dialer,
                 sniff_tcp,
             }),
         })
@@ -93,7 +94,7 @@ impl<D: Dialer + 'static> Service<D> {
 
     /// Routes an independently hosted inbound through this service's rule program.
     /// The host owns the inbound's listener and association lifetimes.
-    pub fn inbound_handler(&self, tag: &str) -> InboundHandler<D> {
+    pub fn inbound_handler(&self, tag: &str) -> InboundHandler {
         InboundHandler::new(self.state.clone(), tag.into())
     }
 
@@ -101,12 +102,11 @@ impl<D: Dialer + 'static> Service<D> {
     pub async fn run_until(self, shutdown: impl Future<Output = io::Result<()>>) -> io::Result<()> {
         tokio::pin!(shutdown);
         let outbounds = &self.state.router.outbounds;
-        let dialer = &self.state.dialer;
         if let Some(ntp) = &self.ntp {
             tokio::select! {
                 biased;
                 result = &mut shutdown => return result,
-                () = ntp.refresh(outbounds, dialer) => {},
+                () = ntp.refresh(outbounds) => {},
             }
         }
         let (stop, signal) = watch::channel(());
@@ -116,7 +116,7 @@ impl<D: Dialer + 'static> Service<D> {
         }
         let synchronize = async {
             if let Some(ntp) = &self.ntp {
-                ntp.run(outbounds, dialer).await;
+                ntp.run(outbounds).await;
             }
             std::future::pending::<io::Result<()>>().await
         };
@@ -135,7 +135,7 @@ impl<D: Dialer + 'static> Service<D> {
     }
 }
 
-impl<D: Dialer + 'static> State<D> {
+impl State {
     async fn connect(
         self: &Arc<Self>,
         inbound_tag: &str,
@@ -229,7 +229,7 @@ impl<D: Dialer + 'static> State<D> {
             match self
                 .router
                 .outbounds
-                .connect_tcp(&self.dialer, selection.outbound, target)
+                .connect_tcp(selection.outbound, target)
                 .await
             {
                 Ok(session) => return Ok(session),

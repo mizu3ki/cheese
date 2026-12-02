@@ -2,6 +2,7 @@ use std::{
     future::Future,
     io::{self, IoSlice},
     pin::Pin,
+    sync::Arc,
     task::{Context, Poll},
 };
 
@@ -25,15 +26,16 @@ use url::Url;
 use super::{destination, invalid, redirect, request, tls_name, write_body};
 use crate::{
     http::tls::{fetch_tls, secure_session},
-    tcp::{Dialer, Session},
+    stream::{DialOptions, StreamDialer},
+    tcp::Session,
 };
 
-pub(super) struct Client<D>(HyperClient<Connector<D>, Empty<Bytes>>);
+pub(super) struct Client(HyperClient<Connector, Empty<Bytes>>);
 
 const REDIRECT_BODY_LIMIT: usize = 2048;
 
-impl<D: Dialer + Clone + 'static> Client<D> {
-    pub(super) fn new(dialer: D) -> Self {
+impl Client {
+    pub(super) fn new(dialer: Arc<dyn StreamDialer>) -> Self {
         Self(
             HyperClient::builder(TokioExecutor::new())
                 .pool_idle_timeout(None)
@@ -88,9 +90,9 @@ async fn discard_redirect_body(mut body: impl futures_util::TryStream<Ok = Bytes
 }
 
 #[derive(Clone)]
-struct Connector<D>(D);
+struct Connector(Arc<dyn StreamDialer>);
 
-impl<D: Dialer + Clone + 'static> Service<Uri> for Connector<D> {
+impl Service<Uri> for Connector {
     type Response = TokioIo<ConnectedSession>;
     type Error = io::Error;
     type Future = Pin<Box<dyn Future<Output = io::Result<Self::Response>> + Send>>;
@@ -104,7 +106,7 @@ impl<D: Dialer + Clone + 'static> Service<Uri> for Connector<D> {
         Box::pin(async move {
             let url = Url::parse(&uri.to_string()).map_err(invalid)?;
             let target = destination(&url)?;
-            let session = dialer.connect(&target).await?;
+            let session = dialer.open_stream(&target, DialOptions::FETCH).await?;
             let (session, version) = if url.scheme() == "https" {
                 let tls = fetch_tls(tls_name(&url))?;
                 secure_session(session, &tls).await?

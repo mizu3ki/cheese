@@ -1,7 +1,7 @@
 use std::{
     collections::VecDeque,
     io::{self, IoSliceMut},
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     pin::Pin,
     sync::{Arc, Mutex},
     task::{Context, Poll, ready},
@@ -114,7 +114,10 @@ pub(super) fn endpoint(
     let socket = if obfs.is_none() && hopping.is_none() {
         socket
     } else {
+        let fragments = matches!(obfs, Some(Obfuscation::Gecko { .. }))
+            .then(|| FragmentSender::new(socket.clone()));
         Arc::new(Carrier {
+            fragments,
             inner: socket,
             codec: obfs.map(Codec::new),
             hopper: hopping.map(|(addr, options)| Hopper::new(addr, options)),
@@ -128,7 +131,63 @@ pub(super) fn endpoint(
     Endpoint::new_with_abstract_socket(Default::default(), server, socket, Arc::new(TokioRuntime))
 }
 
+struct FragmentBatch {
+    destination: SocketAddr,
+    src_ip: Option<IpAddr>,
+    packets: Vec<Vec<u8>>,
+}
+
+struct FragmentSender {
+    tx: tokio::sync::mpsc::Sender<FragmentBatch>,
+    worker: tokio::task::JoinHandle<()>,
+}
+
+impl FragmentSender {
+    fn new(socket: Arc<dyn AsyncUdpSocket>) -> Self {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<FragmentBatch>(16);
+        let worker = tokio::spawn(async move {
+            let mut poller = socket.clone().create_io_poller();
+            'batches: while let Some(batch) = rx.recv().await {
+                for packet in batch.packets {
+                    let transmit = Transmit {
+                        destination: batch.destination,
+                        src_ip: batch.src_ip,
+                        contents: &packet,
+                        segment_size: None,
+                        ecn: None,
+                    };
+                    loop {
+                        match socket.try_send(&transmit) {
+                            Ok(()) => break,
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                                if std::future::poll_fn(|cx| poller.as_mut().poll_writable(cx))
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                            Err(error) => {
+                                tracing::debug!(%error, "Gecko fragment send failed");
+                                continue 'batches;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        Self { tx, worker }
+    }
+}
+
+impl Drop for FragmentSender {
+    fn drop(&mut self) {
+        self.worker.abort();
+    }
+}
+
 struct Carrier {
+    fragments: Option<FragmentSender>,
     inner: Arc<dyn AsyncUdpSocket>,
     codec: Option<Codec>,
     hopper: Option<Hopper>,
@@ -181,7 +240,10 @@ impl Carrier {
 
 impl AsyncUdpSocket for Carrier {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
-        self.inner.clone().create_io_poller()
+        match &self.fragments {
+            Some(sender) => crate::quic::tunnel::queue_poller(sender.tx.clone()),
+            None => self.inner.clone().create_io_poller(),
+        }
     }
 
     fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
@@ -189,6 +251,22 @@ impl AsyncUdpSocket for Carrier {
             .hopper
             .as_ref()
             .map_or(transmit.destination, Hopper::destination);
+        if let (Some(sender), Some(codec)) = (&self.fragments, &self.codec) {
+            let permit = sender.tx.try_reserve().map_err(|err| match err {
+                tokio::sync::mpsc::error::TrySendError::Full(_) => {
+                    io::Error::from(io::ErrorKind::WouldBlock)
+                }
+                tokio::sync::mpsc::error::TrySendError::Closed(_) => {
+                    io::Error::from(io::ErrorKind::BrokenPipe)
+                }
+            })?;
+            permit.send(FragmentBatch {
+                destination,
+                src_ip: transmit.src_ip,
+                packets: codec.encode(transmit.contents)?,
+            });
+            return Ok(());
+        }
         let send = |contents: &[u8]| {
             self.inner.try_send(&Transmit {
                 destination,
@@ -199,10 +277,7 @@ impl AsyncUdpSocket for Carrier {
             })
         };
         if let Some(codec) = &self.codec {
-            for packet in codec.encode(transmit.contents)? {
-                send(&packet)?;
-            }
-            Ok(())
+            send(&codec.salamander(transmit.contents)?)
         } else {
             send(transmit.contents)
         }
@@ -243,5 +318,104 @@ impl AsyncUdpSocket for Carrier {
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
         self.inner.local_addr()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::mpsc;
+
+    #[derive(Debug)]
+    struct OneFragment {
+        writable: AtomicBool,
+        sent: mpsc::UnboundedSender<(SocketAddr, Vec<u8>)>,
+    }
+    #[derive(Debug)]
+    struct NextWrite(Arc<OneFragment>);
+    impl UdpPoller for NextWrite {
+        fn poll_writable(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.0.writable.store(true, Ordering::Relaxed);
+            Poll::Ready(Ok(()))
+        }
+    }
+    impl AsyncUdpSocket for OneFragment {
+        fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+            Box::pin(NextWrite(self))
+        }
+        fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
+            if !self.writable.swap(false, Ordering::Relaxed) {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            self.sent
+                .send((transmit.destination, transmit.contents.to_vec()))
+                .unwrap();
+            Ok(())
+        }
+        fn poll_recv(
+            &self,
+            _: &mut Context<'_>,
+            _: &mut [IoSliceMut<'_>],
+            _: &mut [RecvMeta],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Pending
+        }
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            Ok(([127, 0, 0, 1], 0).into())
+        }
+    }
+
+    #[tokio::test]
+    async fn gecko_reassembles_when_only_one_fragment_fits_per_write_notification() {
+        let (sent, mut wire) = mpsc::unbounded_channel();
+        let inner = Arc::new(OneFragment {
+            writable: AtomicBool::new(true),
+            sent,
+        });
+        let obfs = Obfuscation::Gecko {
+            password: "test".into(),
+            min_packet_size: 512,
+            max_packet_size: 1200,
+        };
+        let decoder = Codec::new(obfs.clone());
+        let carrier = Carrier {
+            fragments: Some(FragmentSender::new(inner.clone())),
+            inner,
+            codec: Some(Codec::new(obfs)),
+            hopper: None,
+            reads: Mutex::new(Reads {
+                buffer: Vec::new(),
+                fragments: Default::default(),
+                ready: Default::default(),
+            }),
+        };
+        let mut fragments = Fragments::default();
+        for port in [443, 8443] {
+            let addr = ([127, 0, 0, 1], port).into();
+            carrier
+                .try_send(&Transmit {
+                    destination: addr,
+                    contents: &vec![0xc0; 1200],
+                    src_ip: None,
+                    segment_size: None,
+                    ecn: None,
+                })
+                .unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(1), async {
+            for port in [443, 8443] {
+                loop {
+                    let (peer, mut data) = wire.recv().await.unwrap();
+                    assert_eq!(peer.port(), port);
+                    if let Some(packet) = decoder.decode(&mut data, peer, &mut fragments) {
+                        assert_eq!(packet, vec![0xc0; 1200]);
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
     }
 }

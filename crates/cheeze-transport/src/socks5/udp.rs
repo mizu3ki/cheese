@@ -1,17 +1,18 @@
 use std::{
     fmt,
-    future::{Future, poll_fn},
+    future::Future,
     io,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     pin::Pin,
     sync::{Mutex, OnceLock},
     task::{Context, Poll, ready},
 };
+use tokio::net::TcpStream;
 
 use tokio::{
     io::{AsyncReadExt, ReadBuf},
-    net::{UdpSocket, lookup_host},
-    task::{JoinHandle, JoinSet},
+    net::UdpSocket,
+    task::JoinHandle,
 };
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
@@ -20,7 +21,7 @@ use crate::{
     address::encode_address,
     auth::Credentials,
     inbound::{Datagram, DatagramSession},
-    tcp::{ConnectRequest, Destination, Session, TcpStream},
+    tcp::{ConnectRequest, Destination, Session},
 };
 
 const MAX_DATAGRAM: usize = u16::MAX as usize;
@@ -129,38 +130,6 @@ impl DatagramSession for InboundAssociation {
     }
 }
 
-// Preserve the one-request/one-reply API for embedders that use it directly.
-pub(super) async fn serve_exchanges<F>(
-    association: InboundAssociation,
-    exchange: impl Fn(SocketAddr, ConnectRequest, Vec<u8>) -> F,
-) -> io::Result<()>
-where
-    F: Future<Output = io::Result<Option<Vec<u8>>>> + Send + 'static,
-{
-    let mut queries = JoinSet::new();
-    loop {
-        tokio::select! {
-            packet = association.recv(), if queries.len() < RECEIVE_BUDGET => {
-                let Datagram { source, destination, payload } = packet?;
-                let query = exchange(
-                    source,
-                    ConnectRequest {
-                        destination: destination.clone(),
-                        auth_user: association.auth_user.clone(),
-                    },
-                    payload,
-                );
-                queries.spawn(async move { (source, destination, query.await) });
-            }
-            result = queries.join_next(), if !queries.is_empty() => {
-                if let Some(Ok((source, destination, Ok(Some(reply))))) = result {
-                    association.send(source, &destination, &reply).await?;
-                }
-            }
-        }
-    }
-}
-
 pub struct UdpAssociation {
     socket: UdpSocket,
     closed: CancellationToken,
@@ -180,17 +149,6 @@ impl fmt::Debug for UdpAssociation {
             .field("socket", &self.socket)
             .finish_non_exhaustive()
     }
-}
-
-/// Establishes a SOCKS5 UDP relay on a direct TCP control connection.
-pub async fn udp_associate(
-    control: Session,
-    credentials: Option<&Credentials>,
-) -> io::Result<UdpAssociation> {
-    udp_associate_with(control, credentials, async |host, port| {
-        Ok(lookup_host((host, port)).await?.collect())
-    })
-    .await
 }
 
 /// Establishes an association using the caller's DNS policy for a named relay.
@@ -266,11 +224,6 @@ impl UdpAssociation {
         }
     }
 
-    /// Receives one datagram and its SOCKS5 source address. Only one reader should wait at a time.
-    pub async fn recv_from(&self, output: &mut [u8]) -> io::Result<(usize, Destination)> {
-        poll_fn(|cx| self.poll_recv_from(cx, output)).await
-    }
-
     pub(crate) async fn writable(&self) -> io::Result<()> {
         tokio::select! {
             biased;
@@ -307,6 +260,16 @@ impl UdpAssociation {
         cx: &mut Context<'_>,
         output: &mut [u8],
     ) -> Poll<io::Result<(usize, Destination)>> {
+        self.poll_packet(cx, |source, payload| {
+            Ok((crate::udp::copy_packet(payload, output)?, source))
+        })
+    }
+
+    pub(crate) fn poll_packet<T>(
+        &self,
+        cx: &mut Context<'_>,
+        copy: impl FnOnce(Destination, &[u8]) -> io::Result<T>,
+    ) -> Poll<io::Result<T>> {
         let mut receive = self
             .receive
             .lock()
@@ -320,11 +283,7 @@ impl UdpAssociation {
             let Some((source, payload)) = decode(packet.filled()) else {
                 continue;
             };
-            if payload.len() > output.len() {
-                return Poll::Ready(Err(invalid("SOCKS5 UDP receive buffer is too small")));
-            }
-            output[..payload.len()].copy_from_slice(payload);
-            return Poll::Ready(Ok((payload.len(), source)));
+            return Poll::Ready(copy(source, payload));
         }
         cx.waker().wake_by_ref();
         Poll::Pending

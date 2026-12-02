@@ -3,7 +3,8 @@ use std::{collections::HashMap, io, sync::Arc};
 use cheeze_rules::{Network, RuleKind, RuleProgram};
 use cheeze_transport::{
     http::{self, FetchProtocol},
-    tcp::{Destination, Dialer, Session, SystemDialer},
+    stream::{DialOptions, Open, StreamDialer},
+    tcp::Destination,
     udp,
 };
 use tokio::{io::AsyncWrite, sync::Mutex};
@@ -32,54 +33,53 @@ struct Routed {
     clients: Mutex<HashMap<Selection, Arc<HttpClient>>>,
 }
 
-#[derive(Clone)]
 struct OutboundDialer {
     outbounds: Arc<Outbounds>,
     outbound: usize,
     targets: Vec<Destination>,
 }
 
-impl Dialer for OutboundDialer {
-    async fn connect(&self, destination: &Destination) -> io::Result<Session> {
-        let targets = if self.targets.is_empty() {
-            std::slice::from_ref(destination)
-        } else {
-            &self.targets
-        };
-        let mut error = io::Error::new(io::ErrorKind::NotFound, "no route target");
-        for target in targets {
-            match self
-                .outbounds
-                .connect_tcp_for_fetch(&SystemDialer, self.outbound, target)
-                .await
-            {
-                Ok(session) => return Ok(session),
-                Err(failed) => error = failed,
+impl StreamDialer for OutboundDialer {
+    fn open_stream<'a>(&'a self, destination: &'a Destination, opts: DialOptions) -> Open<'a> {
+        Box::pin(async move {
+            let targets = if self.targets.is_empty() {
+                std::slice::from_ref(destination)
+            } else {
+                &self.targets
+            };
+            let mut error = io::Error::new(io::ErrorKind::NotFound, "no route target");
+            for target in targets {
+                match self
+                    .outbounds
+                    .open_stream(self.outbound, target, opts)
+                    .await
+                {
+                    Ok(session) => return Ok(session),
+                    Err(failed) => error = failed,
+                }
             }
-        }
-        Err(error)
+            Err(error)
+        })
     }
 }
 
-impl udp::Dialer for OutboundDialer {
-    async fn open_udp(&self, target: &Destination) -> io::Result<udp::Outbound> {
-        let selected = self.targets.first().unwrap_or(target);
-        let path = self
-            .outbounds
-            .open_udp(&SystemDialer, self.outbound, selected)
-            .await?;
-        Ok(match path {
-            udp::Outbound::Direct(_) if self.targets.len() > 1 => udp::Outbound::Direct(
-                self.targets
-                    .iter()
-                    .filter_map(|target| match target {
-                        Destination::Ip(address) => Some(*address),
-                        _ => None,
-                    })
-                    .collect(),
-            ),
-            path => path,
+impl udp::DatagramDialer for OutboundDialer {
+    fn targets<'a>(&'a self, target: &'a Destination) -> Open<'a, Vec<Destination>> {
+        Box::pin(async move {
+            Ok(if self.targets.is_empty() {
+                vec![target.clone()]
+            } else {
+                self.targets.clone()
+            })
         })
+    }
+
+    fn open_datagram<'a>(
+        &'a self,
+        target: &'a Destination,
+        opts: DialOptions,
+    ) -> Open<'a, udp::DatagramPath> {
+        Box::pin(self.outbounds.open_datagram(self.outbound, target, opts))
     }
 }
 

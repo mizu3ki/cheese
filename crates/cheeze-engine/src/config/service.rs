@@ -32,27 +32,25 @@ pub struct InboundConfig {
     pub listen: SocketAddr,
     pub kind: InboundKind,
     pub tag: String,
-    pub users: Vec<Credentials>,
-    pub tls: Option<InboundTlsConfig>,
-    pub hysteria2: Option<Hysteria2Inbound>,
-    pub trojan: Option<TrojanInbound>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub enum InboundKind {
-    Socks,
-    Http,
-    Hysteria2,
-    Trojan,
+    Socks(Vec<Credentials>),
+    Http {
+        users: Vec<Credentials>,
+        tls: Option<InboundTlsConfig>,
+    },
+    Hysteria2(Box<Hysteria2Inbound>),
+    Trojan(TrojanInbound),
 }
-
 impl InboundKind {
-    pub const fn name(self) -> &'static str {
+    pub const fn name(&self) -> &'static str {
         match self {
-            Self::Socks => "socks",
-            Self::Http => "http",
-            Self::Hysteria2 => "hysteria2",
-            Self::Trojan => "trojan",
+            Self::Socks(_) => "socks",
+            Self::Http { .. } => "http",
+            Self::Hysteria2(_) => "hysteria2",
+            Self::Trojan(_) => "trojan",
         }
     }
 }
@@ -63,7 +61,6 @@ pub struct OutboundConfig {
     pub kind: OutboundKind,
     /// The configured tag of the upstream outbound.
     pub detour: Option<String>,
-    pub tls: Option<OutboundTlsConfig>,
     pub domain_resolver: Option<DomainResolverConfig>,
 }
 
@@ -105,6 +102,7 @@ pub enum OutboundKind {
         network: Socks5Network,
     },
     Http {
+        tls: Option<OutboundTlsConfig>,
         server: Destination,
         credentials: Option<Credentials>,
     },
@@ -190,43 +188,32 @@ impl InboundConfig {
         let path = format!("inbounds[{index}]");
         let inbound = object(value, &path)?;
         let string = |key| string(inbound, key).map_err(|error| invalid(format!("{path}.{error}")));
-        let kind = match string("type")? {
-            Some("socks") => InboundKind::Socks,
-            Some("http") => InboundKind::Http,
-            Some("hysteria2") => InboundKind::Hysteria2,
-            Some("trojan") => InboundKind::Trojan,
+        let protocol = string("type")?;
+        let supported: &[&str] = match protocol {
+            Some("socks") => &["type", "tag", "listen", "listen_port", "users"],
+            Some("http") => &["type", "tag", "listen", "listen_port", "users", "tls"],
+            Some("hysteria2") => hysteria2::INBOUND_FIELDS,
+            Some("trojan") => trojan::INBOUND_FIELDS,
             _ => {
                 return Err(invalid(format!(
                     "{path}.type: expected socks, http, trojan or hysteria2"
                 )));
             }
         };
-        let supported: &[&str] = match kind {
-            InboundKind::Socks => &["type", "tag", "listen", "listen_port", "users"],
-            InboundKind::Http => &["type", "tag", "listen", "listen_port", "users", "tls"],
-            InboundKind::Hysteria2 => hysteria2::INBOUND_FIELDS,
-            InboundKind::Trojan => trojan::INBOUND_FIELDS,
-        };
         validate_fields(inbound, &path, supported)?;
-        let (users, hysteria2, trojan, tls) = match kind {
-            InboundKind::Hysteria2 => (
-                Vec::new(),
-                Some(hysteria2::inbound(inbound, &path)?),
-                None,
-                None,
-            ),
-            InboundKind::Trojan => (
-                Vec::new(),
-                None,
-                Some(trojan::inbound(inbound, &path)?),
-                None,
-            ),
-            _ => (
-                users(inbound, &path, kind)?,
-                None,
-                None,
-                inbound_tls(inbound, &path)?,
-            ),
+        let kind = match protocol {
+            Some("socks") => {
+                InboundKind::Socks(users(inbound, &path, Credentials::validate_socks5)?)
+            }
+            Some("http") => InboundKind::Http {
+                users: users(inbound, &path, Credentials::validate_http_basic)?,
+                tls: inbound_tls(inbound, &path)?,
+            },
+            Some("trojan") => InboundKind::Trojan(trojan::inbound(inbound, &path)?),
+            Some("hysteria2") => {
+                InboundKind::Hysteria2(Box::new(hysteria2::inbound(inbound, &path)?))
+            }
+            _ => unreachable!(),
         };
         let ip = string("listen")?
             .map(str::parse::<IpAddr>)
@@ -242,10 +229,6 @@ impl InboundConfig {
             listen: SocketAddr::new(ip, port),
             kind,
             tag,
-            users,
-            tls,
-            hysteria2,
-            trojan,
         })
     }
 }
@@ -262,20 +245,11 @@ impl OutboundConfig {
             .map_err(|error| invalid(format!("{path}.{error}")))?
             .filter(|tag| !tag.is_empty())
             .map(str::to_owned);
-        let tls = if matches!(
-            kind,
-            OutboundKind::Hysteria2 { .. } | OutboundKind::Trojan { .. }
-        ) {
-            None
-        } else {
-            outbound_tls(fields, &path)?
-        };
         let domain_resolver = decode_domain_resolver(fields, &path)?;
         Ok(Self {
             tag,
             kind,
             detour,
-            tls,
             domain_resolver,
         })
     }
@@ -419,6 +393,7 @@ fn outbound_kind(fields: &Map<String, Value>, path: &str) -> DecodeResult<Outbou
                 ],
             )?;
             Ok(OutboundKind::Http {
+                tls: outbound_tls(fields, path)?,
                 server: server(fields, path)?,
                 credentials: credentials(fields, path, Credentials::validate_http_basic)?,
             })
@@ -526,15 +501,8 @@ fn tls_string<'a>(
 fn users(
     fields: &Map<String, Value>,
     path: &str,
-    kind: InboundKind,
+    validate: fn(&Credentials) -> std::io::Result<()>,
 ) -> DecodeResult<Vec<Credentials>> {
-    let validate = match kind {
-        InboundKind::Socks => Credentials::validate_socks5,
-        InboundKind::Http => Credentials::validate_http_basic,
-        InboundKind::Hysteria2 | InboundKind::Trojan => {
-            unreachable!("users are decoded by the protocol")
-        }
-    };
     let users = components(fields, "users")
         .map_err(|error| invalid(format!("{path}.{error}")))?
         .iter()
@@ -726,7 +694,7 @@ mod tests {
         assert_eq!(exit.detour.as_deref(), Some("unresolved"));
         assert!(matches!(
             &exit.kind,
-            OutboundKind::Http { server: Destination::Ip(address), credentials: None }
+            OutboundKind::Http { server: Destination::Ip(address), credentials: None, .. }
                 if *address == "[::1]:8080".parse::<SocketAddr>().unwrap()
         ));
         assert_eq!(socks.tag, "1");
@@ -750,7 +718,9 @@ mod tests {
         .unwrap()
         .service_config()
         .unwrap();
-        assert_eq!(config.inbounds[0].users[0].username, "alice");
+        assert!(
+            matches!(&config.inbounds[0].kind,InboundKind::Socks(users) if users[0].username=="alice")
+        );
         assert!(matches!(&config.outbounds[0].kind,
             OutboundKind::Http { credentials: Some(user), .. } if user.username == "bob" && user.password.is_empty()
         ));
@@ -792,10 +762,21 @@ mod tests {
         .service_config()
         .unwrap();
 
-        let inbound = config.inbounds[0].tls.as_ref().unwrap();
+        let InboundKind::Http {
+            tls: Some(inbound), ..
+        } = &config.inbounds[0].kind
+        else {
+            panic!("expected HTTPS inbound")
+        };
         assert_eq!(inbound.certificate_path.to_str(), Some("proxy.pem"));
         assert_eq!(inbound.key_path.to_str(), Some("proxy-key.pem"));
-        let outbound = config.outbounds[0].tls.as_ref().unwrap();
+        let OutboundKind::Http {
+            tls: Some(outbound),
+            ..
+        } = &config.outbounds[0].kind
+        else {
+            panic!("expected HTTPS outbound")
+        };
         assert_eq!(outbound.server_name.as_deref(), Some("proxy.example"));
         assert_eq!(
             outbound.certificate_path.as_deref(),
@@ -811,7 +792,10 @@ mod tests {
         }"#,
         )
         .unwrap();
-        assert!(disabled.service_config().unwrap().inbounds[0].tls.is_none());
+        assert!(matches!(
+            disabled.service_config().unwrap().inbounds[0].kind,
+            InboundKind::Http { tls: None, .. }
+        ));
         let missing = Config::parse(
             r#"{
             "inbounds":[{"type":"http","listen_port":8080,"tls":{"enabled":true}}]

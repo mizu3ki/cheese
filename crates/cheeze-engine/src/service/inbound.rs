@@ -1,4 +1,5 @@
 use std::{io, net::SocketAddr, sync::Arc};
+use tokio::net::{TcpListener, TcpStream};
 
 use cheeze_tls::{Server, TimeProvider};
 use cheeze_transport::{
@@ -6,7 +7,7 @@ use cheeze_transport::{
     http, hysteria2,
     inbound::{DatagramSession, Handler},
     socks5,
-    tcp::{ConnectError, ConnectRequest, Destination, Dialer, Session, TcpListener, TcpStream},
+    tcp::{ConnectError, ConnectRequest, Session},
     trojan,
 };
 use tokio::{sync::watch, task::JoinSet};
@@ -28,11 +29,28 @@ pub(super) struct TcpInbound {
 }
 
 struct InboundSettings {
-    kind: InboundKind,
+    protocol: TcpProtocol,
     tag: Arc<str>,
-    users: Vec<Credentials>,
-    tls: Option<Server>,
-    trojan: Option<TrojanInbound>,
+}
+
+enum TcpProtocol {
+    Socks(Vec<Credentials>),
+    Http(Vec<Credentials>, Option<Server>),
+    Trojan {
+        users: Vec<trojan::User>,
+        fallback: trojan::Fallback,
+        tls: Option<Server>,
+    },
+}
+
+impl TcpProtocol {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Socks(_) => "socks",
+            Self::Http(..) => "http",
+            Self::Trojan { .. } => "trojan",
+        }
+    }
 }
 
 impl InboundSettings {
@@ -43,58 +61,54 @@ impl InboundSettings {
         handler: &impl Handler,
     ) -> io::Result<()> {
         let connect = |request| handler.connect_tcp(peer, request);
-        match (self.kind, &self.tls) {
-            (InboundKind::Socks, _) => {
-                socks5::serve_with_handler(client, &self.users, handler).await
+        match &self.protocol {
+            TcpProtocol::Socks(users) => socks5::serve_with_handler(client, users, handler).await,
+            TcpProtocol::Http(users, tls) => {
+                let (stream, _) = accept_stream(client, tls.as_ref()).await?;
+                http::serve_with_auth(stream, users, connect).await
             }
-            (InboundKind::Http, None) => http::serve_with_auth(client, &self.users, connect).await,
-            (InboundKind::Http, Some(tls)) => {
-                http::serve_with_tls(client, &self.users, connect, tls).await
+            TcpProtocol::Trojan {
+                users,
+                fallback,
+                tls,
+            } => {
+                let (stream, alpn) = accept_stream(client, tls.as_ref()).await?;
+                trojan::serve_stream(stream, peer, alpn.as_deref(), users, fallback, handler).await
             }
-            (InboundKind::Trojan, tls) => {
-                let options = self
-                    .trojan
-                    .as_ref()
-                    .ok_or_else(|| super::invalid("missing Trojan settings"))?;
-                let stream = Session::from_tcp_stream(client)?;
-                let (stream, alpn) = match tls {
-                    Some(tls) => {
-                        tokio::time::timeout(
-                            std::time::Duration::from_secs(10),
-                            cheeze_transport::stream::accept_tls(stream, tls),
-                        )
-                        .await??
-                    }
-                    None => (stream, None),
-                };
-                trojan::serve_stream(
-                    stream,
-                    peer,
-                    alpn.as_deref(),
-                    &options.users,
-                    &options.fallback,
-                    handler,
-                )
-                .await
-            }
-            (InboundKind::Hysteria2, _) => unreachable!("Hysteria 2 has a QUIC listener"),
         }
     }
 }
 
+async fn accept_stream(
+    client: TcpStream,
+    tls: Option<&Server>,
+) -> io::Result<(Session, Option<Vec<u8>>)> {
+    let session = Session::from_tcp_stream(client)?;
+    match tls {
+        Some(tls) => {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                cheeze_transport::stream::accept_tls(session, tls),
+            )
+            .await?
+        }
+        None => Ok((session, None)),
+    }
+}
+
 /// An owned routing handler for a built-in or externally hosted inbound protocol.
-pub struct InboundHandler<D> {
-    state: Arc<State<D>>,
+pub struct InboundHandler {
+    state: Arc<State>,
     inbound: Arc<str>,
 }
 
-impl<D> InboundHandler<D> {
-    pub(super) fn new(state: Arc<State<D>>, inbound: Arc<str>) -> Self {
+impl InboundHandler {
+    pub(super) fn new(state: Arc<State>, inbound: Arc<str>) -> Self {
         Self { state, inbound }
     }
 }
 
-impl<D: Dialer + 'static> Handler for InboundHandler<D> {
+impl Handler for InboundHandler {
     async fn connect_tcp(
         &self,
         source: SocketAddr,
@@ -108,44 +122,69 @@ impl<D: Dialer + 'static> Handler for InboundHandler<D> {
     }
 }
 
-struct MasqueradeDialer<D>(Arc<State<D>>);
-
-impl<D: Dialer> Dialer for MasqueradeDialer<D> {
-    async fn connect(&self, destination: &Destination) -> io::Result<Session> {
-        self.0
-            .router
-            .outbounds
-            .connect_direct(&self.0.dialer, destination)
-            .await
-    }
-}
-
 impl Inbound {
     pub async fn bind(
         options: InboundConfig,
         clock: Option<Arc<dyn TimeProvider>>,
     ) -> io::Result<Self> {
-        let mut options = options;
-        if let Some(hysteria2) = options.hysteria2.take() {
-            let tls = cheeze_tls::server_config_with_pem(
-                hysteria2.tls.certificate.as_pem(),
-                hysteria2.tls.key.as_pem(),
-                clock,
-            )?;
-            let server = hysteria2::Server::bind(options.listen, tls, hysteria2.server).map_err(
-                |error| {
-                    io::Error::new(
-                        error.kind(),
-                        format!("bind hysteria2 inbound {:?}: {error}", options.tag),
-                    )
-                },
-            )?;
-            return Ok(Self::Hysteria2 {
-                server,
-                tag: options.tag.into(),
-            });
-        }
-        TcpInbound::bind(options, clock).await.map(Self::Tcp)
+        let protocol = match options.kind {
+            InboundKind::Socks(users) => TcpProtocol::Socks(users),
+            InboundKind::Http { users, tls } => {
+                let tls = tls
+                    .map(|tls| {
+                        http::server_tls_with_time(&tls.certificate_path, &tls.key_path, clock)
+                    })
+                    .transpose()
+                    .map_err(|e| {
+                        io::Error::new(e.kind(), format!("inbound {:?} TLS: {e}", options.tag))
+                    })?;
+                TcpProtocol::Http(users, tls)
+            }
+            InboundKind::Trojan(TrojanInbound {
+                users,
+                fallback,
+                tls,
+            }) => {
+                let tls = tls
+                    .map(|tls| {
+                        let mut config = cheeze_tls::server_config_with_versions(
+                            tls.certificate.as_pem(),
+                            tls.key.as_pem(),
+                            clock,
+                            tls.versions,
+                        )?;
+                        config.alpn_protocols = tls.alpn;
+                        Ok::<_, io::Error>(Server::new(config))
+                    })
+                    .transpose()?;
+                TcpProtocol::Trojan {
+                    users,
+                    fallback,
+                    tls,
+                }
+            }
+            InboundKind::Hysteria2(hysteria2) => {
+                let tls = cheeze_tls::server_config_with_pem(
+                    hysteria2.tls.certificate.as_pem(),
+                    hysteria2.tls.key.as_pem(),
+                    clock,
+                )?;
+                let server = hysteria2::Server::bind(options.listen, tls, hysteria2.server)
+                    .map_err(|error| {
+                        io::Error::new(
+                            error.kind(),
+                            format!("bind hysteria2 inbound {:?}: {error}", options.tag),
+                        )
+                    })?;
+                return Ok(Self::Hysteria2 {
+                    server,
+                    tag: options.tag.into(),
+                });
+            }
+        };
+        TcpInbound::bind(options.listen, options.tag, protocol)
+            .await
+            .map(Self::Tcp)
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -155,23 +194,16 @@ impl Inbound {
         }
     }
 
-    pub async fn run<D: Dialer + 'static>(
-        self,
-        state: Arc<State<D>>,
-        mut shutdown: watch::Receiver<()>,
-    ) -> io::Result<()> {
+    pub async fn run(self, state: Arc<State>, mut shutdown: watch::Receiver<()>) -> io::Result<()> {
         match self {
             Self::Tcp(inbound) => inbound.run(state, shutdown).await,
             Self::Hysteria2 { server, tag } => {
                 tracing::info!(inbound = "hysteria2", %tag, listen = %server.local_addr()?, "proxy listener started");
+                let direct = state.router.outbounds.direct();
                 server
-                    .serve_until(
-                        InboundHandler::new(state.clone(), tag),
-                        MasqueradeDialer(state),
-                        async {
-                            let _ = shutdown.changed().await;
-                        },
-                    )
+                    .serve_until(InboundHandler::new(state, tag), direct, async {
+                        let _ = shutdown.changed().await;
+                    })
                     .await
             }
         }
@@ -179,66 +211,29 @@ impl Inbound {
 }
 
 impl TcpInbound {
-    async fn bind(
-        options: InboundConfig,
-        clock: Option<Arc<dyn TimeProvider>>,
-    ) -> io::Result<Self> {
-        let tls = match options
-            .trojan
-            .as_ref()
-            .and_then(|options| options.tls.as_ref())
-        {
-            Some(tls) => {
-                let mut config = cheeze_tls::server_config_with_versions(
-                    tls.certificate.as_pem(),
-                    tls.key.as_pem(),
-                    clock,
-                    tls.versions,
-                )?;
-                config.alpn_protocols.clone_from(&tls.alpn);
-                Some(Server::new(config))
-            }
-            None => options
-                .tls
-                .as_ref()
-                .map(|tls| http::server_tls_with_time(&tls.certificate_path, &tls.key_path, clock))
-                .transpose()
-                .map_err(|error| {
-                    io::Error::new(
-                        error.kind(),
-                        format!("inbound {:?} TLS: {error}", options.tag),
-                    )
-                })?,
-        };
-        let listener = TcpListener::bind(options.listen).await.map_err(|error| {
+    async fn bind(listen: SocketAddr, tag: String, protocol: TcpProtocol) -> io::Result<Self> {
+        let listener = TcpListener::bind(listen).await.map_err(|error| {
             io::Error::new(
                 error.kind(),
                 format!(
                     "bind {} inbound {:?} at {}: {error}",
-                    options.kind.name(),
-                    options.tag,
-                    options.listen
+                    protocol.name(),
+                    tag,
+                    listen
                 ),
             )
         })?;
         Ok(Self {
             listener,
             settings: Arc::new(InboundSettings {
-                kind: options.kind,
-                tag: options.tag.into(),
-                users: options.users,
-                trojan: options.trojan,
-                tls,
+                protocol,
+                tag: tag.into(),
             }),
         })
     }
 
-    async fn run<D: Dialer + 'static>(
-        self,
-        state: Arc<State<D>>,
-        mut shutdown: watch::Receiver<()>,
-    ) -> io::Result<()> {
-        tracing::info!(inbound = self.settings.kind.name(), tag = %self.settings.tag, listen = %self.listener.local_addr()?, "proxy listener started");
+    async fn run(self, state: Arc<State>, mut shutdown: watch::Receiver<()>) -> io::Result<()> {
+        tracing::info!(inbound = self.settings.protocol.name(), tag = %self.settings.tag, listen = %self.listener.local_addr()?, "proxy listener started");
         let mut clients = JoinSet::new();
         let result = loop {
             tokio::select! {

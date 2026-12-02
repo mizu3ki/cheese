@@ -13,45 +13,19 @@ use quinn::{
 };
 use tokio::{sync::mpsc, task::JoinHandle};
 
-use crate::{hysteria2, tcp::Destination, trojan, udp::matches_source};
-use bytes::Bytes;
+use crate::{
+    tcp::Destination,
+    udp::{Association, matches_source},
+};
 
-type Packet = (SocketAddr, Vec<u8>);
+type Packet = (SocketAddr, bytes::Bytes);
 const QUEUE: usize = 128;
 
-pub(super) enum DatagramTunnel {
-    Hysteria2(hysteria2::UdpSession),
-    Trojan(trojan::UdpSession),
-}
-
-impl DatagramTunnel {
-    fn target(&self) -> &Destination {
-        match self {
-            Self::Hysteria2(session) => session.target(),
-            Self::Trojan(session) => session.target(),
-        }
-    }
-
-    async fn send_to(&self, destination: &Destination, data: &[u8]) -> io::Result<()> {
-        match self {
-            Self::Hysteria2(session) => session.send_to(destination, data).await,
-            Self::Trojan(session) => session.send_to(destination, data).await,
-        }
-    }
-
-    async fn recv_from(&self) -> io::Result<(Destination, Bytes)> {
-        match self {
-            Self::Hysteria2(session) => session.recv_from().await,
-            Self::Trojan(session) => session.recv_from().await,
-        }
-    }
-}
-
-pub(super) fn socket(
-    session: DatagramTunnel,
+pub(crate) fn socket<A: Association + ?Sized>(
+    session: Box<A>,
+    target: Destination,
     hopping: bool,
 ) -> (Arc<dyn AsyncUdpSocket>, SocketAddr) {
-    let target = session.target().clone();
     let remote = match &target {
         Destination::Ip(address) => *address,
         Destination::Domain(_, port) => ([127, 0, 0, 1], *port).into(),
@@ -84,8 +58,8 @@ fn target_at(target: &Destination, port: u16) -> Destination {
     }
 }
 
-async fn transfer(
-    session: DatagramTunnel,
+async fn transfer<A: Association + ?Sized>(
+    session: Box<A>,
     mut outgoing: mpsc::Receiver<Packet>,
     incoming: mpsc::Sender<Packet>,
     target: Destination,
@@ -103,7 +77,7 @@ async fn transfer(
     };
     let receive = async {
         loop {
-            let (source, data) = session.recv_from().await?;
+            let (source, data) = session.recv_packet().await?;
             let port = if hopping {
                 match &source {
                     Destination::Ip(address) => address.port(),
@@ -114,7 +88,7 @@ async fn transfer(
             };
             if matches_source(&target_at(&target, port), &source) {
                 let peer = SocketAddr::new(remote.ip(), port);
-                let _ = incoming.try_send((peer, data.to_vec()));
+                let _ = incoming.try_send((peer, data));
             }
         }
     };
@@ -140,17 +114,14 @@ impl Drop for Socket {
 
 impl AsyncUdpSocket for Socket {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
-        Box::pin(Writable {
-            sender: self.tx.clone(),
-            waiting: None,
-        })
+        queue_poller(self.tx.clone())
     }
 
     fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
-        match self
-            .tx
-            .try_send((transmit.destination, transmit.contents.to_vec()))
-        {
+        match self.tx.try_send((
+            transmit.destination,
+            bytes::Bytes::copy_from_slice(transmit.contents),
+        )) {
             Ok(()) => Ok(()),
             Err(mpsc::error::TrySendError::Full(_)) => Err(io::ErrorKind::WouldBlock.into()),
             Err(mpsc::error::TrySendError::Closed(_)) => Err(closed()),
@@ -190,18 +161,24 @@ impl AsyncUdpSocket for Socket {
 
 type Wait = Pin<Box<dyn Future<Output = io::Result<()>> + Send + Sync>>;
 
-struct Writable {
-    sender: mpsc::Sender<Packet>,
+pub(crate) fn queue_poller<T: Send + 'static>(sender: mpsc::Sender<T>) -> Pin<Box<dyn UdpPoller>> {
+    Box::pin(Writable {
+        sender,
+        waiting: None,
+    })
+}
+struct Writable<T> {
+    sender: mpsc::Sender<T>,
     waiting: Option<Wait>,
 }
 
-impl std::fmt::Debug for Writable {
+impl<T> std::fmt::Debug for Writable<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Writable").finish_non_exhaustive()
     }
 }
 
-impl UdpPoller for Writable {
+impl<T: Send + 'static> UdpPoller for Writable<T> {
     fn poll_writable(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let sender = self.sender.clone();
         let future = self.waiting.get_or_insert_with(|| {
@@ -218,4 +195,75 @@ fn closed() -> io::Error {
         io::ErrorKind::ConnectionAborted,
         "QUIC datagram tunnel closed",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stream::Open;
+    use std::{future::poll_fn, time::Duration};
+    use tokio::sync::Notify;
+
+    #[derive(Default)]
+    struct Gates {
+        send: Notify,
+        close: Notify,
+    }
+    struct Relay(Arc<Gates>);
+    impl Association for Relay {
+        fn send_to<'a>(&'a self, _: &'a Destination, _: &'a [u8]) -> Open<'a, ()> {
+            Box::pin(async move {
+                self.0.send.notified().await;
+                Ok(())
+            })
+        }
+        fn recv_packet(&self) -> Open<'_, (Destination, bytes::Bytes)> {
+            Box::pin(async move {
+                self.0.close.notified().await;
+                Err(closed())
+            })
+        }
+    }
+    #[tokio::test]
+    async fn queued_socket_wakes_writers_on_capacity_and_close() {
+        let gates = Arc::new(Gates::default());
+        let remote = SocketAddr::from(([127, 0, 0, 1], 443));
+        let (socket, _) = Box::new(Relay(gates.clone()))
+            .quic_socket(Destination::Ip(remote), false)
+            .unwrap();
+        let packet = Transmit {
+            destination: remote,
+            contents: b"packet",
+            ecn: None,
+            segment_size: None,
+            src_ip: None,
+        };
+        for _ in 0..QUEUE {
+            socket.try_send(&packet).unwrap();
+        }
+        assert_eq!(
+            socket.try_send(&packet).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let poller = socket.clone().create_io_poller();
+        let writable = |mut poller: Pin<Box<dyn UdpPoller>>| async move {
+            let result = tokio::time::timeout(
+                Duration::from_secs(2),
+                poll_fn(|cx| poller.as_mut().poll_writable(cx)),
+            )
+            .await
+            .unwrap();
+            (poller, result)
+        };
+        let (poller, result) = writable(poller).await;
+        result.unwrap();
+        socket.try_send(&packet).unwrap();
+        gates.send.notify_one();
+        let (poller, result) = writable(poller).await;
+        result.unwrap();
+        socket.try_send(&packet).unwrap();
+        gates.close.notify_one();
+        let (_, result) = writable(poller).await;
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
+    }
 }

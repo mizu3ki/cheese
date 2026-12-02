@@ -21,10 +21,6 @@ pub(super) async fn secure_session(
     Ok((Session::from_stream(stream, bound_addr), version))
 }
 
-pub fn client_tls(server_name: &str, certificate_path: Option<&Path>) -> io::Result<Client> {
-    client_tls_with_time(server_name, certificate_path, None)
-}
-
 pub fn client_tls_with_time(
     server_name: &str,
     certificate_path: Option<&Path>,
@@ -46,10 +42,6 @@ fn client_with_alpn(
     let mut config = client_config_with_time(certificate_path, clock)?;
     config.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
     Client::new(config, server_name)
-}
-
-pub fn server_tls(certificate_path: &Path, key_path: &Path) -> io::Result<Server> {
-    server_tls_with_time(certificate_path, key_path, None)
 }
 
 pub fn server_tls_with_time(

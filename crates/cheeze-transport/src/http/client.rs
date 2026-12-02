@@ -1,6 +1,5 @@
 use std::io;
 
-use cheeze_tls::Client;
 use http_body_util::Empty;
 use hyper::{
     Method, Request, StatusCode, Uri, body::Bytes, client::conn::http1, header,
@@ -8,30 +7,14 @@ use hyper::{
 };
 use hyper_util::rt::TokioIo;
 
-use super::{basic, tls::secure_session};
+use super::basic;
 use crate::{
     auth::Credentials,
     tcp::{Destination, Session},
 };
 
-/// Opens a TCP tunnel over a session connected to an HTTP/1.1 proxy.
-pub async fn connect_over(session: Session, target: &Destination) -> io::Result<Session> {
-    connect_over_with_auth(session, target, None).await
-}
-
-/// Establishes TLS to an HTTP proxy on the supplied session before CONNECT.
-pub async fn connect_over_tls(
-    session: Session,
-    target: &Destination,
-    credentials: Option<&Credentials>,
-    tls: &Client,
-) -> io::Result<Session> {
-    let (session, _) = secure_session(session, tls).await?;
-    connect_over_with_auth(session, target, credentials).await
-}
-
 /// Opens a CONNECT tunnel, sending proxy Basic credentials when supplied.
-pub async fn connect_over_with_auth(
+async fn connect_over_with_auth(
     session: Session,
     target: &Destination,
     credentials: Option<&Credentials>,
@@ -103,4 +86,27 @@ fn authority(target: &Destination) -> io::Result<Authority> {
         return Err(invalid());
     }
     Ok(authority)
+}
+
+pub struct Connect {
+    pub lower: std::sync::Arc<dyn crate::stream::StreamDialer>,
+    pub server: Destination,
+    pub credentials: Option<Credentials>,
+}
+
+impl crate::stream::StreamDialer for Connect {
+    fn open_stream<'a>(
+        &'a self,
+        target: &'a Destination,
+        opts: crate::stream::DialOptions,
+    ) -> crate::stream::Open<'a> {
+        Box::pin(async move {
+            let session = self.lower.open_stream(&self.server, opts).await?;
+            tokio::time::timeout(
+                opts.handshake_timeout,
+                connect_over_with_auth(session, target, self.credentials.as_ref()),
+            )
+            .await?
+        })
+    }
 }

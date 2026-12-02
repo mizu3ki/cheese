@@ -17,7 +17,8 @@ use tokio::{
 
 use crate::{
     inbound::Handler,
-    tcp::{self, ConnectRequest, Dialer},
+    stream::StreamDialer,
+    tcp::{self, ConnectRequest},
 };
 
 use super::{
@@ -82,12 +83,11 @@ impl Server {
     pub async fn serve_until(
         self,
         handler: impl Handler + 'static,
-        dialer: impl Dialer + 'static,
+        dialer: Arc<dyn StreamDialer>,
         shutdown: impl Future<Output = ()>,
     ) -> io::Result<()> {
         tokio::pin!(shutdown);
         let handler = Arc::new(handler);
-        let dialer = Arc::new(dialer);
         let mut tasks = JoinSet::new();
         loop {
             tokio::select! {
@@ -128,7 +128,7 @@ async fn serve(
     incoming: quinn::Incoming,
     options: Arc<ServerOptions>,
     handler: Arc<impl Handler + 'static>,
-    dialer: Arc<impl Dialer + 'static>,
+    dialer: Arc<dyn StreamDialer>,
 ) -> io::Result<()> {
     let conn = timeout(HANDSHAKE_TIMEOUT, incoming)
         .await?
@@ -162,7 +162,7 @@ async fn serve_http(
     conn: Connection,
     identity: watch::Sender<Option<Identity>>,
     options: Arc<ServerOptions>,
-    dialer: Arc<impl Dialer + 'static>,
+    dialer: Arc<dyn StreamDialer>,
 ) -> io::Result<()> {
     let mut requests = JoinSet::new();
     loop {

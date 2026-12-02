@@ -7,8 +7,6 @@ use std::{collections::HashMap, fmt, io, net::SocketAddr, time::Duration};
 
 use crate::stream::{DialOptions, Open, StreamDialer};
 use bytes::Bytes;
-mod compat;
-pub use compat::{connect, open_udp, serve};
 use sha2::{Digest, Sha224};
 use subtle::ConstantTimeEq;
 use tokio::{io::AsyncReadExt, time::timeout};
@@ -18,8 +16,6 @@ use crate::{
     inbound::Handler,
     tcp::{self, ConnectRequest, Destination, Session},
 };
-
-pub use packet::UdpSession;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT: u8 = 1;
@@ -68,31 +64,37 @@ impl Fallback {
     }
 }
 
-pub struct Client<'a> {
-    pub lower: &'a dyn StreamDialer,
-    pub server: &'a Destination,
-    pub key: &'a Key,
+pub struct Client {
+    pub lower: std::sync::Arc<dyn StreamDialer>,
+    pub server: Destination,
+    pub key: Key,
 }
 
-impl StreamDialer for Client<'_> {
+impl StreamDialer for Client {
     fn open_stream<'a>(&'a self, target: &'a Destination, opts: DialOptions) -> Open<'a> {
         Box::pin(async move {
-            let carrier = self.lower.open_stream(self.server, opts).await?;
-            connect_over(carrier, self.key, target)
+            let header = request(&self.key, CONNECT, target)?;
+            let carrier = self.lower.open_stream(&self.server, opts).await?;
+            Ok(Session::from_stream(
+                stream::PendingRequest::new(carrier, header),
+                ([0; 4], 0).into(),
+            ))
         })
     }
 }
 
-pub fn connect_over(session: Session, key: &Key, destination: &Destination) -> io::Result<Session> {
-    let header = request(key, CONNECT, destination)?;
-    Ok(Session::from_stream(
-        stream::PendingRequest::new(session, header),
-        ([0; 4], 0).into(),
-    ))
-}
-
-pub fn udp_over(session: Session, key: &Key, destination: Destination) -> UdpSession {
-    UdpSession::new(session, destination, key.clone())
+impl crate::udp::DatagramDialer for Client {
+    fn open_datagram<'a>(
+        &'a self,
+        target: &'a Destination,
+        opts: DialOptions,
+    ) -> Open<'a, crate::udp::DatagramPath> {
+        Box::pin(async move {
+            let header = request(&self.key, UDP_ASSOCIATE, target)?;
+            let carrier = self.lower.open_stream(&self.server, opts).await?;
+            Ok(packet::outbound(carrier, target.clone(), header))
+        })
+    }
 }
 
 fn request(key: &Key, command: u8, destination: &Destination) -> io::Result<Bytes> {
@@ -259,9 +261,9 @@ mod tests {
         };
         let key = Key::new("test");
         let client = Client {
-            lower: &lower,
-            server: &server,
-            key: &key,
+            lower: std::sync::Arc::new(lower),
+            server,
+            key: key.clone(),
         };
         let opts = DialOptions {
             socket_timeout: HANDSHAKE_TIMEOUT,
@@ -281,6 +283,31 @@ mod tests {
             timeout(Duration::from_secs(2), exchange).await.unwrap(),
             b'!'
         );
+    }
+
+    #[tokio::test]
+    async fn invalid_target_fails_before_opening_tcp_or_udp_carrier() {
+        use crate::udp::DatagramDialer;
+        struct UnexpectedDial;
+        impl StreamDialer for UnexpectedDial {
+            fn open_stream<'a>(&'a self, _: &'a Destination, _: DialOptions) -> Open<'a> {
+                panic!("invalid target reached the carrier");
+            }
+        }
+        let client = Client {
+            lower: std::sync::Arc::new(UnexpectedDial),
+            server: Destination::Domain("proxy.test".into(), 443),
+            key: Key::new("test"),
+        };
+        for host in [String::new(), "x".repeat(256), "x\0y".into()] {
+            let target = Destination::Domain(host, 80);
+            assert!(
+                matches!(client.open_stream(&target,DialOptions::FETCH).await, Err(e) if e.kind()==io::ErrorKind::InvalidData)
+            );
+            assert!(
+                matches!(client.open_datagram(&target,DialOptions::FETCH).await, Err(e) if e.kind()==io::ErrorKind::InvalidData)
+            );
+        }
     }
 
     #[test]

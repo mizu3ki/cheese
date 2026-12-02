@@ -12,22 +12,20 @@ use tokio_util::io::StreamReader;
 use url::{Host, Position, Url};
 
 use super::basic;
-use crate::{
-    tcp::{Destination, Dialer},
-    udp,
-};
+use crate::{stream::StreamDialer, tcp::Destination, udp};
 
 const MAX_REQUESTS: usize = 10;
 
 /// Fetches URLs through one TCP dialer and keeps connections between requests.
 pub struct FetchClient<D> {
-    tcp: tcp::Client<D>,
+    tcp: tcp::Client,
     http3: http3::Client,
-    dialer: D,
+    dialer: Arc<D>,
 }
 
-impl<D: Dialer + Clone + 'static> FetchClient<D> {
+impl<D: StreamDialer + 'static> FetchClient<D> {
     pub fn new(dialer: D) -> Self {
+        let dialer = Arc::new(dialer);
         Self {
             tcp: tcp::Client::new(dialer.clone()),
             http3: http3::Client::default(),
@@ -51,14 +49,16 @@ impl<D: Dialer + Clone + 'static> FetchClient<D> {
         output: &mut (impl AsyncWrite + Unpin),
     ) -> io::Result<()>
     where
-        D: udp::Dialer,
+        D: udp::DatagramDialer,
     {
         let url = parse_http3_url(url)?;
         follow_redirects(url, output, async |url, referer, output| {
             if url.scheme() != "https" {
                 return Err(invalid("HTTP/3 redirects must use HTTPS"));
             }
-            self.http3.request(url, referer, output, &self.dialer).await
+            self.http3
+                .request(url, referer, output, self.dialer.as_ref())
+                .await
         })
         .await
     }
@@ -78,7 +78,7 @@ pub async fn fetch_routed<D>(
     select: impl AsyncFn(FetchProtocol, &Destination) -> io::Result<Arc<FetchClient<D>>>,
 ) -> io::Result<()>
 where
-    D: Dialer + udp::Dialer + Clone + 'static,
+    D: StreamDialer + udp::DatagramDialer + 'static,
 {
     let http3 = is_http3(input);
     let url = if http3 {
@@ -99,7 +99,7 @@ where
             FetchProtocol::Http3 => {
                 client
                     .http3
-                    .request(url, referer, output, &client.dialer)
+                    .request(url, referer, output, client.dialer.as_ref())
                     .await
             }
             _ => client.tcp.request(url, referer, output).await,

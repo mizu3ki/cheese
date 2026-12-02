@@ -3,7 +3,7 @@ use std::{collections::HashMap, io, net::SocketAddr, sync::Arc, time::Duration};
 use cheeze_rules::{MatchContext, Network};
 use cheeze_transport::{
     inbound::{Datagram, DatagramSession},
-    tcp::{Destination, Dialer},
+    tcp::Destination,
     udp,
 };
 use tokio::{
@@ -47,8 +47,8 @@ struct Flow<S> {
     association: Arc<S>,
 }
 
-pub(super) async fn serve<D: Dialer + 'static, S: DatagramSession>(
-    state: &Arc<State<D>>,
+pub(super) async fn serve<S: DatagramSession>(
+    state: &Arc<State>,
     inbound: &str,
     association: S,
 ) -> io::Result<()> {
@@ -79,11 +79,11 @@ pub(super) async fn serve<D: Dialer + 'static, S: DatagramSession>(
     }
 }
 
-fn enqueue<D: Dialer + 'static, S: DatagramSession>(
+fn enqueue<S: DatagramSession>(
     packet: Datagram,
     flows: &mut HashMap<FlowKey, ActiveFlow>,
     workers: &mut JoinSet<FlowKey>,
-    state: &Arc<State<D>>,
+    state: &Arc<State>,
     inbound: &Arc<str>,
     association: &Arc<S>,
     dropped: &mut DroppedDatagrams,
@@ -144,9 +144,9 @@ fn log_drop(count: &mut usize, reason: &str, inbound: &str, key: &FlowKey) {
 }
 
 impl<S: DatagramSession> Flow<S> {
-    async fn run<D: Dialer + 'static>(
+    async fn run(
         self: &Arc<Self>,
-        state: &State<D>,
+        state: &State,
         first: Vec<u8>,
         queue: mpsc::Receiver<Vec<u8>>,
     ) -> io::Result<()> {
@@ -271,17 +271,13 @@ impl<S: DatagramSession> Flow<S> {
     }
 }
 
-async fn open<D: Dialer>(
-    state: &State<D>,
-    selection: Selection,
-    first: &[u8],
-) -> io::Result<udp::Session> {
+async fn open(state: &State, selection: Selection, first: &[u8]) -> io::Result<udp::Session> {
     let outbounds = &state.router.outbounds;
     let mut error = io::Error::new(io::ErrorKind::NotFound, "no UDP route target");
     for target in &selection.targets {
         let result = async {
             let upstream = outbounds
-                .open_udp(&state.dialer, selection.outbound, target)
+                .open_udp(selection.outbound, target)
                 .await?
                 .connect()
                 .await?;

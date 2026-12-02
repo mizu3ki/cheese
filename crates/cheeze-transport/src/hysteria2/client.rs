@@ -22,16 +22,30 @@ use tokio::{
 
 use crate::{
     quic::ClientPath,
+    stream::{DialOptions, Open, StreamDialer},
     tcp::{Destination, Session},
     udp,
+    udp::DatagramDialer,
 };
 
 use super::{
-    ALPN, AUTH, AUTH_OK, AUTH_URL, BANDWIDTH, Bandwidth, HANDSHAKE_TIMEOUT, Obfuscation,
-    PortHopping, QuicOptions, UDP, invalid, packet, wire,
+    ALPN, AUTH, AUTH_OK, AUTH_URL, BANDWIDTH, Bandwidth, Obfuscation, PortHopping, QuicOptions,
+    UDP, invalid, packet, wire,
 };
 
+pub struct ClientOptions {
+    pub tls: cheeze_tls::ClientConfig,
+    pub server_name: String,
+    pub password: String,
+    pub bandwidth: Bandwidth,
+    pub quic: QuicOptions,
+    pub obfs: Option<Obfuscation>,
+    pub hopping: Option<PortHopping>,
+}
+
 pub struct Client {
+    server: Destination,
+    lower: Arc<dyn DatagramDialer>,
     config: quinn::ClientConfig,
     server_name: String,
     password: HeaderValue,
@@ -43,6 +57,11 @@ pub struct Client {
 
 type SendRequest = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
 type UdpChannels = Arc<Mutex<HashMap<u32, mpsc::Sender<packet::Packet>>>>;
+
+enum Carrier {
+    Path(udp::DatagramPath),
+    Connected((Endpoint, Connection)),
+}
 
 struct Link {
     endpoint: Endpoint,
@@ -57,21 +76,28 @@ struct Link {
 
 impl Client {
     pub fn new(
-        mut tls: cheeze_tls::ClientConfig,
-        server_name: String,
-        password: &str,
-        bandwidth: Bandwidth,
-        options: QuicOptions,
-        obfs: Option<Obfuscation>,
-        hopping: Option<PortHopping>,
+        server: Destination,
+        lower: Arc<dyn DatagramDialer>,
+        options: ClientOptions,
     ) -> io::Result<Self> {
+        let ClientOptions {
+            mut tls,
+            server_name,
+            password,
+            bandwidth,
+            quic,
+            obfs,
+            hopping,
+        } = options;
         tls.alpn_protocols = vec![ALPN.to_vec()];
         let mut config =
             quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).map_err(invalid)?));
-        config.transport_config(Arc::new(options.transport()?));
-        let mut password = HeaderValue::from_str(password).map_err(invalid)?;
+        config.transport_config(Arc::new(quic.transport()?));
+        let mut password = HeaderValue::from_str(&password).map_err(invalid)?;
         password.set_sensitive(true);
         Ok(Self {
+            server,
+            lower,
             config,
             server_name,
             password,
@@ -81,82 +107,107 @@ impl Client {
             link: AsyncMutex::new(None),
         })
     }
+}
 
-    pub async fn connect_tcp(
-        &self,
-        destination: &Destination,
-        open: impl AsyncFnOnce() -> io::Result<udp::Outbound>,
-    ) -> io::Result<Session> {
-        let link = self.link(open).await?;
-        let (mut send, mut recv) = link.conn.open_bi().await.map_err(io::Error::other)?;
-        timeout(HANDSHAKE_TIMEOUT, async {
-            wire::write_request(&mut send, destination).await?;
-            wire::read_response(&mut recv).await
-        })
-        .await??;
-        let local = link.endpoint.local_addr()?;
-        Ok(Session::from_stream(
-            Tunnel {
-                recv,
-                send,
-                _link: link,
-            },
-            local,
-        ))
-    }
-
-    pub async fn open_udp(
-        &self,
-        target: Destination,
-        open: impl AsyncFnOnce() -> io::Result<udp::Outbound>,
-    ) -> io::Result<UdpSession> {
-        let link = self.link(open).await?;
-        if !link.udp_supported || link.conn.max_datagram_size().is_none() {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "Hysteria 2 server does not support UDP",
-            ));
-        }
-        let (sender, receiver) = mpsc::channel(64);
-        let id = link.register(sender);
-        Ok(UdpSession {
-            link,
-            receiver: AsyncMutex::new(receiver),
-            target,
-            id,
-            sequence: AtomicU16::new(1),
+impl StreamDialer for Client {
+    fn open_stream<'a>(&'a self, destination: &'a Destination, opts: DialOptions) -> Open<'a> {
+        Box::pin(async move {
+            let link = self.link(opts).await?;
+            let (send, recv) = open_tunnel(link.conn.open_bi(), destination, opts).await?;
+            let local = link.endpoint.local_addr()?;
+            Ok(Session::from_stream(
+                Tunnel {
+                    recv,
+                    send,
+                    _link: link,
+                },
+                local,
+            ))
         })
     }
+}
 
-    async fn link(
-        &self,
-        open: impl AsyncFnOnce() -> io::Result<udp::Outbound>,
-    ) -> io::Result<Arc<Link>> {
-        if let Some(link) = self
-            .link
-            .lock()
-            .await
+async fn open_tunnel<S: AsyncWrite + Unpin, R: AsyncRead + Unpin>(
+    open: impl Future<Output = Result<(S, R), quinn::ConnectionError>>,
+    destination: &Destination,
+    opts: DialOptions,
+) -> io::Result<(S, R)> {
+    timeout(opts.handshake_timeout, async {
+        let (mut send, mut recv) = open.await.map_err(io::Error::other)?;
+        wire::write_request(&mut send, destination).await?;
+        wire::read_response(&mut recv).await?;
+        Ok((send, recv))
+    })
+    .await?
+}
+
+impl DatagramDialer for Client {
+    fn open_datagram<'a>(
+        &'a self,
+        target: &'a Destination,
+        opts: DialOptions,
+    ) -> Open<'a, udp::DatagramPath> {
+        Box::pin(async move {
+            let link = self.link(opts).await?;
+            if !link.udp_supported || link.conn.max_datagram_size().is_none() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "Hysteria 2 server does not support UDP",
+                ));
+            }
+            let (sender, receiver) = mpsc::channel(64);
+            let id = link.register(sender);
+            let session = UdpSession {
+                link,
+                receiver: AsyncMutex::new(receiver),
+                id,
+                sequence: AtomicU16::new(1),
+            };
+            Ok(udp::DatagramPath::Proxy(Box::new(session), target.clone()))
+        })
+    }
+}
+
+impl Client {
+    async fn link(&self, opts: DialOptions) -> io::Result<Arc<Link>> {
+        if let Some(link) = timeout(opts.handshake_timeout, self.link.lock())
+            .await?
             .as_ref()
             .filter(|link| link.conn.close_reason().is_none())
         {
             return Ok(link.clone());
         }
         // Resolving the carrier may itself need another outbound or a DNS detour.
-        let path = open().await?;
-        let mut slot = self.link.lock().await;
+        let candidates = self.lower.targets(&self.server).await?;
+        let carrier = match candidates.as_slice() {
+            [target] => Carrier::Path(self.lower.open_datagram(target, opts).await?),
+            _ => {
+                let connected = crate::quic::race(candidates, |target| async move {
+                    let path = self.lower.open_datagram(&target, opts).await?;
+                    timeout(opts.handshake_timeout, self.connect(path)).await?
+                })
+                .await?;
+                Carrier::Connected(connected)
+            }
+        };
+        let deadline = tokio::time::Instant::now() + opts.handshake_timeout;
+        let mut slot = tokio::time::timeout_at(deadline, self.link.lock()).await?;
         if let Some(link) = slot
             .as_ref()
             .filter(|link| link.conn.close_reason().is_none())
         {
             return Ok(link.clone());
         }
-        let link = Arc::new(timeout(HANDSHAKE_TIMEOUT, self.authenticate(path)).await??);
+        let link = Arc::new(tokio::time::timeout_at(deadline, self.authenticate(carrier)).await??);
         *slot = Some(link.clone());
         Ok(link)
     }
 
-    async fn authenticate(&self, path: udp::Outbound) -> io::Result<Link> {
-        let (endpoint, conn) = self.connect(path).await?;
+    async fn authenticate(&self, carrier: Carrier) -> io::Result<Link> {
+        let (endpoint, conn) = match carrier {
+            Carrier::Path(path) => self.connect(path).await?,
+            Carrier::Connected(connection) => connection,
+        };
         let (mut driver, mut sender) = h3::client::new(h3_quinn::Connection::new(conn.clone()))
             .await
             .map_err(io::Error::other)?;
@@ -219,7 +270,7 @@ impl Client {
         })
     }
 
-    async fn connect(&self, path: udp::Outbound) -> io::Result<(Endpoint, Connection)> {
+    async fn connect(&self, path: udp::DatagramPath) -> io::Result<(Endpoint, Connection)> {
         match ClientPath::from_outbound(path, self.hopping.is_some())? {
             ClientPath::Direct(addresses) => self.connect_direct(addresses).await,
             ClientPath::Proxied { socket, remote } => {
@@ -312,23 +363,27 @@ async fn receive(conn: Connection, sessions: UdpChannels) {
     sessions.lock().unwrap().clear();
 }
 
-pub struct UdpSession {
+struct UdpSession {
     link: Arc<Link>,
     receiver: AsyncMutex<mpsc::Receiver<packet::Packet>>,
-    target: Destination,
     id: u32,
     sequence: AtomicU16,
 }
 
+impl udp::Association for UdpSession {
+    fn send_to<'a>(
+        &'a self,
+        target: &'a Destination,
+        data: &'a [u8],
+    ) -> crate::stream::Open<'a, ()> {
+        Box::pin(self.send_to(target, data))
+    }
+    fn recv_packet(&self) -> crate::stream::Open<'_, (Destination, Bytes)> {
+        Box::pin(self.recv_from())
+    }
+}
+
 impl UdpSession {
-    pub(crate) fn target(&self) -> &Destination {
-        &self.target
-    }
-
-    pub async fn send(&self, bytes: &[u8]) -> io::Result<()> {
-        self.send_to(&self.target, bytes).await
-    }
-
     pub(crate) async fn send_to(&self, target: &Destination, bytes: &[u8]) -> io::Result<()> {
         packet::send(&self.link.conn, self.id, &self.sequence, target, bytes).await
     }
@@ -342,20 +397,6 @@ impl UdpSession {
             reason = self.link.conn.closed() => return Err(io::Error::other(reason)),
         };
         Ok((packet.destination, packet.payload))
-    }
-
-    pub async fn recv(&self, bytes: &mut [u8]) -> io::Result<usize> {
-        loop {
-            let (source, payload) = self.recv_from().await?;
-            if udp::matches_source(&self.target, &source) {
-                let len = payload.len();
-                bytes
-                    .get_mut(..len)
-                    .ok_or_else(|| invalid("Hysteria 2 receive buffer too small"))?
-                    .copy_from_slice(&payload);
-                return Ok(len);
-            }
-        }
     }
 }
 
@@ -396,5 +437,28 @@ impl AsyncWrite for Tunnel {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.send).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod timeout_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn tunnel_handshake_times_out_while_waiting_for_stream_credit_or_a_reply() {
+        let target = Destination::Ip(([127, 0, 0, 1], 443).into());
+        let opts = DialOptions {
+            handshake_timeout: Duration::from_millis(10),
+            ..DialOptions::FETCH
+        };
+        let no_credit = std::future::pending::<Result<(tokio::io::Sink, tokio::io::Empty), _>>();
+        let error = open_tunnel(no_credit, &target, opts).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+
+        let (recv, _silent_peer) = tokio::io::duplex(128);
+        let opened = std::future::ready(Ok((tokio::io::sink(), recv)));
+        let error = open_tunnel(opened, &target, opts).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     }
 }

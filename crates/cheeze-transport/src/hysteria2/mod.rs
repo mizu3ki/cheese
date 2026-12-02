@@ -10,7 +10,7 @@ mod wire;
 
 use std::{io, time::Duration};
 
-pub use client::{Client, UdpSession};
+pub use client::{Client, ClientOptions};
 pub use congestion::BbrProfile;
 pub use obfs::Obfuscation;
 pub use server::{Masquerade, Server, ServerOptions, User};
