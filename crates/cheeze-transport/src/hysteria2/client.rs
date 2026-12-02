@@ -33,16 +33,27 @@ use super::{
     UDP, invalid, packet, wire,
 };
 
+/// Settings for authenticating and reaching a Hysteria 2 server over QUIC.
 pub struct ClientOptions {
+    /// TLS configuration for QUIC. The client sets its ALPN to HTTP/3.
     pub tls: cheeze_tls::ClientConfig,
+    /// TLS server name used for the QUIC handshake.
     pub server_name: String,
+    /// Password sent in the HTTP/3 authentication request.
     pub password: String,
+    /// Local bandwidth parameters for congestion negotiation.
     pub bandwidth: Bandwidth,
+    /// QUIC connection and transport limits.
     pub quic: QuicOptions,
+    /// Optional packet obfuscation, which must match the server settings.
     pub obfs: Option<Obfuscation>,
+    /// Optional rotation of the server's UDP destination port.
     pub hopping: Option<PortHopping>,
 }
 
+/// A Hysteria 2 dialer for TCP streams and, when supported by the server, UDP.
+/// Logical streams and UDP associations share an authenticated QUIC connection.
+/// The client opens a fresh link when the cached connection has closed.
 pub struct Client {
     server: Destination,
     lower: Arc<dyn DatagramDialer>,
@@ -75,6 +86,9 @@ struct Link {
 }
 
 impl Client {
+    /// Builds a dialer that reaches the proxy through `lower`. The first request
+    /// establishes and authenticates QUIC. Construction checks the TLS settings,
+    /// QUIC options, and whether the password can be encoded as an HTTP header.
     pub fn new(
         server: Destination,
         lower: Arc<dyn DatagramDialer>,

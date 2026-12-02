@@ -25,13 +25,17 @@ use super::{
     ALPN, AUTH, AUTH_OK, BANDWIDTH, Bandwidth, HANDSHAKE_TIMEOUT, QuicOptions, UDP, invalid, wire,
 };
 
+/// A Hysteria 2 listener that owns a bound QUIC endpoint and serves multiple clients.
 pub struct Server {
     endpoint: Endpoint,
     options: Arc<ServerOptions>,
 }
 
+/// Password credential and routing identity for an accepted Hysteria 2 user.
 pub struct User {
+    /// Name made available to routing for authenticated requests.
     pub name: String,
+    /// Password matched against the client's HTTP/3 authentication header.
     pub password: String,
 }
 
@@ -43,18 +47,29 @@ impl std::fmt::Debug for User {
     }
 }
 
+/// Authentication, masquerade, and QUIC settings for a Hysteria 2 inbound.
 #[derive(Debug, Default)]
 pub struct ServerOptions {
+    /// Accepted users. The first matching password supplies the routing identity.
     pub users: Vec<User>,
+    /// Server bandwidth settings used in congestion negotiation.
     pub bandwidth: Bandwidth,
+    /// Requests automatic congestion control when no receive limit is set.
+    /// With a nonzero receive limit, clients must advertise a nonzero receive rate.
     pub ignore_client_bandwidth: bool,
+    /// Response for HTTP/3 requests that do not authenticate as Hysteria 2.
     pub masquerade: Masquerade,
+    /// QUIC connection and transport limits.
     pub quic: QuicOptions,
+    /// Optional packet obfuscation for all traffic on the listening socket.
     pub obfs: Option<super::Obfuscation>,
+    /// Idle lifetime of a UDP session. Defaults to five minutes.
     pub udp_timeout: Option<std::time::Duration>,
 }
 
 impl Server {
+    /// Binds the UDP listener and configures its QUIC endpoint with HTTP/3 ALPN.
+    /// Accepting and routing connections begins in [`Self::serve_until`].
     pub fn bind(
         address: SocketAddr,
         mut tls: cheeze_tls::ServerConfig,
@@ -76,10 +91,17 @@ impl Server {
         })
     }
 
+    /// Returns the listener's actual bound UDP address, including any assigned port.
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.endpoint.local_addr()
     }
 
+    /// Accepts and authenticates QUIC connections until `shutdown` resolves or
+    /// the endpoint stops accepting. The handler routes TCP and UDP traffic.
+    /// The supplied `dialer` serves HTTP masquerade proxy requests.
+    ///
+    /// When serving ends, closes the endpoint, stops connection tasks, and waits
+    /// for the endpoint to become idle.
     pub async fn serve_until(
         self,
         handler: impl Handler + 'static,

@@ -10,11 +10,15 @@ use std::{
 use quinn::congestion::{BbrConfig, Controller, ControllerFactory};
 use quinn_proto::RttEstimator;
 
+/// Selects the initial BBR congestion window before rate adaptation.
 #[derive(Clone, Copy, Debug, Default)]
 pub enum BbrProfile {
+    /// Starts at ten times the QUIC path MTU.
     #[default]
     Standard,
+    /// Starts at eight times the QUIC path MTU.
     Conservative,
+    /// Starts at sixteen times the QUIC path MTU.
     Aggressive,
 }
 

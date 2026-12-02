@@ -15,10 +15,13 @@ pub struct Policy {
 }
 
 impl Policy {
+    /// Creates a resolver policy from a compiled DNS rule program.
     pub fn new(rules: RuleProgram) -> Self {
         Self { rules }
     }
 
+    /// Resolves a hostname by evaluating DNS policy for each address-family query.
+    /// The server callback receives the chosen upstream tag, or `None` for the default.
     pub async fn lookup_host(
         &self,
         host: &str,
@@ -30,6 +33,8 @@ impl Policy {
             .await
     }
 
+    /// Resolves a hostname while excluding actions rejected by `eligible`.
+    /// This lets callers avoid an upstream that would reenter the current resolution path.
     pub async fn lookup_host_filtered(
         &self,
         host: &str,
@@ -49,6 +54,10 @@ impl Policy {
         .await
     }
 
+    /// Answers a single question according to DNS rules and returns a complete message.
+    /// The policy derives query metadata from the message and uses `context` for
+    /// information supplied by the caller. The server callback receives an
+    /// upstream tag or `None` for the default upstream.
     pub async fn exchange(
         &self,
         query: &Message,
@@ -304,6 +313,8 @@ fn prepare(
     Ok(exchange)
 }
 
+/// Parses a case-sensitive address strategy name used in configuration.
+/// Returns `None` for unsupported names.
 pub fn parse_strategy(value: &str) -> Option<Strategy> {
     match value {
         "prefer_ipv4" => Some(Strategy::PreferIpv4),

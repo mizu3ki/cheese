@@ -2,8 +2,13 @@ use std::{fmt, io};
 
 use subtle::ConstantTimeEq;
 
+/// Username/password credentials shared by SOCKS5 and HTTP Basic authentication.
+///
+/// The password is omitted from the `Debug` representation.
 pub struct Credentials {
+    /// Username presented to the proxy.
     pub username: String,
+    /// Password presented to the proxy.
     pub password: String,
 }
 
@@ -17,6 +22,8 @@ impl fmt::Debug for Credentials {
 }
 
 impl Credentials {
+    /// Requires both credentials to be between 1 and 255 bytes, inclusive.
+    /// Returns [`io::ErrorKind::InvalidInput`] when either length is out of range.
     pub fn validate_socks5(&self) -> io::Result<()> {
         for (name, value) in [("username", &self.username), ("password", &self.password)] {
             if !(1..=255).contains(&value.len()) {
@@ -26,6 +33,9 @@ impl Credentials {
         Ok(())
     }
 
+    /// Requires a nonempty username with no colon or ASCII control characters.
+    /// The password may be empty or contain colons, but cannot contain ASCII
+    /// control characters. Invalid credentials return [`io::ErrorKind::InvalidInput`].
     pub fn validate_http_basic(&self) -> io::Result<()> {
         if self.username.is_empty()
             || self.username.contains(':')

@@ -1,3 +1,6 @@
+//! Command-line entry point for loading proxy configurations, running the service,
+//! and invoking standalone network tools. The runtime API is in [`cheeze_engine`].
+
 mod config_input;
 mod run;
 mod tools;

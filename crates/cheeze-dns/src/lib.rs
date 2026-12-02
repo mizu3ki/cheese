@@ -25,8 +25,10 @@ use hickory_proto::{
 use tokio::time::timeout;
 pub use wire::{Datagram, exchange_over_tcp, exchange_over_udp};
 
+/// Maximum duration of one uncached upstream exchange, including TCP fallback.
 pub const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Checks for a standard DNS query containing exactly one question.
 pub fn is_query(message: &Message) -> bool {
     message.metadata.message_type == MessageType::Query
         && message.metadata.op_code == OpCode::Query
@@ -41,18 +43,26 @@ pub fn is_complete_message(packet: &[u8]) -> bool {
     Message::read(&mut decoder).is_ok() && decoder.is_empty()
 }
 
+/// Controls which address families a hostname lookup queries and their result order.
 #[derive(Clone, Copy, Debug, Default)]
 pub enum Strategy {
+    /// Query both A and AAAA records and return IPv4 addresses first.
     #[default]
     PreferIpv4,
+    /// Query both A and AAAA records and return IPv6 addresses first.
     PreferIpv6,
+    /// Query only A records.
     Ipv4Only,
+    /// Query only AAAA records.
     Ipv6Only,
 }
 
+/// Cache and TTL options for an exchange.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ExchangeOptions {
+    /// Bypasses cached responses and request coalescing.
     pub disable_cache: bool,
+    /// Overrides record TTLs in the response, in seconds.
     pub rewrite_ttl: Option<u32>,
 }
 
@@ -72,12 +82,18 @@ struct CachedUpstream {
 }
 
 impl Resolver {
+    /// Creates an upstream on the given socket address. Queries use UDP first
+    /// and retry over TCP when the server reports a truncated response.
     pub fn new(server: SocketAddr) -> Self {
         Self::with_exchange(move |query| {
             Box::pin(async move { wire::exchange(server, &query).await })
         })
     }
 
+    /// Creates an upstream backed by a caller-supplied exchange function.
+    /// The function receives the wire query with a generated transaction ID and
+    /// must return a response with that ID. The resolver enforces [`QUERY_TIMEOUT`]
+    /// and restores the caller's original transaction ID on success.
     pub fn with_exchange(
         exchange: impl Fn(Message) -> ExchangeFuture<'static> + Send + Sync + 'static,
     ) -> Self {
@@ -88,6 +104,8 @@ impl Resolver {
         }
     }
 
+    /// Attaches a cache. `tag` distinguishes this upstream's entries from other
+    /// users of the cache. Set `coalesce` to share equivalent in-flight requests.
     pub fn with_cache(mut self, cache: ResponseCache, tag: &str, coalesce: bool) -> Self {
         self.cache = Some(CachedUpstream {
             cache,
@@ -97,6 +115,7 @@ impl Resolver {
         self
     }
 
+    /// Sets this resolver's default exchange options.
     pub fn with_options(mut self, options: ExchangeOptions) -> Self {
         self.options = options;
         self
@@ -168,6 +187,8 @@ impl Resolver {
         Ok(response)
     }
 
+    /// Resolves a hostname using the requested address-family strategy.
+    /// Returns [`io::ErrorKind::NotFound`] if no addresses are available.
     pub async fn lookup_host(&self, host: &str, strategy: Strategy) -> io::Result<Vec<IpAddr>> {
         lookup_host_with(host, strategy, |query| {
             Box::pin(async move { self.exchange(&query).await })

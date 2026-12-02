@@ -21,6 +21,8 @@ pub(super) async fn secure_session(
     Ok((Session::from_stream(stream, bound_addr), version))
 }
 
+/// Builds a TLS client for an HTTP/1.1 proxy, with optional custom trust roots
+/// and a caller-supplied clock.
 pub fn client_tls_with_time(
     server_name: &str,
     certificate_path: Option<&Path>,
@@ -44,6 +46,8 @@ fn client_with_alpn(
     Client::new(config, server_name)
 }
 
+/// Builds a TLS acceptor for an HTTP/1.1 proxy from a PEM certificate chain
+/// and private key, using the supplied clock if present.
 pub fn server_tls_with_time(
     certificate_path: &Path,
     key_path: &Path,

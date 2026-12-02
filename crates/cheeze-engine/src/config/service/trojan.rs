@@ -37,9 +37,14 @@ const OUTBOUND_FIELDS: &[&str] = &[
     "transport",
 ];
 
+/// Decoded settings for a Trojan listener.
 pub struct TrojanInbound {
+    /// Accepted credentials and their routing identities.
     pub users: Vec<User>,
+    /// Optional targets for connections that fail Trojan authentication.
     pub fallback: Fallback,
+    /// Optional TLS certificate chain, private key, ALPN list, and versions
+    /// for this listener. When absent, it accepts raw TCP streams.
     pub tls: Option<ServerTls>,
 }
 
@@ -53,9 +58,14 @@ impl fmt::Debug for TrojanInbound {
     }
 }
 
+/// Decoded settings for a Trojan outbound proxy.
 pub struct TrojanOutbound {
+    /// Password-derived credential sent to the Trojan server.
     pub key: Key,
+    /// Traffic types enabled on the outbound.
     pub network: Socks5Network,
+    /// Optional TLS settings for the stream to the Trojan server. Includes
+    /// the peer name, trust roots or pins, SNI, ALPN, and protocol versions.
     pub tls: Option<ClientTls>,
 }
 
@@ -68,20 +78,33 @@ impl fmt::Debug for TrojanOutbound {
     }
 }
 
+/// TLS settings for a Trojan listener.
 pub struct ServerTls {
+    /// PEM certificate chain presented to clients.
     pub certificate: PemData,
+    /// PEM private key corresponding to the leaf certificate.
     pub key: PemData,
+    /// Raw ALPN identifiers offered to clients, also used to select fallbacks.
     pub alpn: Vec<Vec<u8>>,
+    /// Accepted TLS protocol versions.
     pub versions: Versions,
 }
 
+/// TLS settings for the carrier to an outbound Trojan proxy.
 pub struct ClientTls {
+    /// TLS peer name. The proxy host is used when this is absent.
     pub server_name: Option<String>,
+    /// Optional PEM trust roots to use in place of the system roots.
     pub certificate: Option<PemData>,
+    /// Bypasses certificate chain and hostname validation. Pins still apply when set.
     pub insecure: bool,
+    /// Suppresses the TLS Server Name Indication extension.
     pub disable_sni: bool,
+    /// Alternative certificate or public-key pins for verifying the server.
     pub pins: CertificatePins,
+    /// Raw ALPN identifiers advertised to the proxy server.
     pub alpn: Vec<Vec<u8>>,
+    /// Accepted TLS protocol versions.
     pub versions: Versions,
 }
 

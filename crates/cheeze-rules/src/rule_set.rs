@@ -8,9 +8,12 @@ use super::options::{list, optional_rules};
 use super::srs::AdGuard;
 use super::{CompileError, Matcher, object, string};
 
+/// Caller-provided contents of a local or remote rule set.
 #[derive(Clone, Copy, Debug)]
 pub enum RuleSetSource<'a> {
+    /// Text in the sing-box source rule-set format.
     Json(&'a str),
+    /// Bytes in the sing-box binary SRS rule-set format.
     Srs(&'a [u8]),
 }
 

@@ -15,10 +15,15 @@ use quinn::{
 
 use super::obfs::{Codec, Fragments, Obfuscation};
 
+/// Settings for rotating the remote UDP destination port without changing the
+/// logical QUIC peer.
 #[derive(Clone, Debug)]
 pub struct PortHopping {
+    /// Inclusive port ranges. Supply at least one range with start no greater than end.
     pub ports: Vec<(u16, u16)>,
+    /// Minimum time between port selections.
     pub interval: Duration,
+    /// Maximum time between port selections, treated as at least the minimum.
     pub interval_max: Duration,
 }
 

@@ -104,22 +104,35 @@ pub(super) fn validate_evaluate_order(rules: &[Rule]) -> Result<(), CompileError
     Ok(())
 }
 
+/// Borrowed DNS response metadata and records for response predicates.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DnsResponse<'a> {
+    /// Numeric DNS response code.
     pub rcode: i64,
+    /// Resource records in the answer section.
     pub answer: &'a [DnsRecord],
+    /// Resource records in the authority section.
     pub authority: &'a [DnsRecord],
+    /// Resource records in the additional section.
     pub additional: &'a [DnsRecord],
 }
 
+/// Owned DNS response contents decoded from a predefined action.
 pub struct PredefinedResponse {
+    /// DNS response code, including extended codes through 4095.
     pub rcode: u16,
+    /// Configured resource records for the answer section.
     pub answer: Vec<DnsRecord>,
+    /// Configured resource records for the authority section.
     pub authority: Vec<DnsRecord>,
+    /// Configured resource records for the additional section.
     pub additional: Vec<DnsRecord>,
 }
 
 impl PredefinedResponse {
+    /// Parses the response code and record sections from a predefined DNS action.
+    /// Omitted fields default to NOERROR and empty sections. Malformed records
+    /// and out-of-range response codes return a descriptive error.
     pub fn from_action(action: &super::Action) -> Result<Self, String> {
         let fields = action.parameters();
         let records = |field| {

@@ -10,15 +10,20 @@ use bytes::{Buf, Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
+/// A host and port, represented either as a socket address or as an unresolved name.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum Destination {
+    /// An IPv4 or IPv6 socket address with its port.
     Ip(SocketAddr),
+    /// A domain name and port. A dialer may resolve the name locally or pass it upstream.
     Domain(String, u16),
 }
 
 /// Target and verified identity passed from an inbound protocol to its router.
 pub struct ConnectRequest {
+    /// Requested tunnel target.
     pub destination: Destination,
+    /// Verified username, when supplied by the inbound protocol.
     pub auth_user: Option<String>,
 }
 
@@ -35,6 +40,8 @@ pub enum ConnectError {
 
 /// Opens the initial TCP session used by a direct connection or a proxy chain.
 pub trait Dialer: Send + Sync {
+    /// Opens the initial stream to `destination`. Use [`Session::from_tcp_stream`]
+    /// when callers need access to the underlying socket addresses, as SOCKS5 UDP does.
     fn connect(
         &self,
         destination: &Destination,
@@ -81,6 +88,7 @@ impl Session {
         })
     }
 
+    /// Wraps a logical or encrypted byte stream with a caller-supplied bound address.
     pub fn from_stream(
         stream: impl AsyncRead + AsyncWrite + Send + Unpin + 'static,
         bound_addr: SocketAddr,
@@ -117,6 +125,8 @@ impl Session {
         self.bound_addr = address.unwrap_or_else(|| SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)));
     }
 
+    /// Returns the bound address for this session. For a proxied stream this may
+    /// be the address reported by the proxy rather than a local socket address.
     pub fn bound_addr(&self) -> SocketAddr {
         self.bound_addr
     }
@@ -185,6 +195,9 @@ impl AsyncWrite for Session {
     }
 }
 
+/// Copies bytes in both directions until both sides reach EOF or an I/O error
+/// occurs. On EOF in one direction it shuts down the corresponding writer
+/// and continues copying in the other direction.
 pub async fn relay(
     client: &mut (impl AsyncRead + AsyncWrite + Unpin),
     upstream: &mut (impl AsyncRead + AsyncWrite + Unpin),

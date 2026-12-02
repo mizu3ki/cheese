@@ -7,12 +7,18 @@ use crate::{
 use std::{io, net::SocketAddr, sync::Arc};
 use tokio::net::UdpSocket;
 
+/// Opens outbound paths that carry datagrams while preserving packet boundaries.
 pub trait DatagramDialer: Send + Sync {
-    /// Candidate destinations for consumers that can verify remote reachability.
+    /// Returns ordered candidates for consumers that verify reachability by
+    /// exchanging traffic, such as QUIC clients. The default returns the
+    /// original destination, which may still be an unresolved domain.
     fn targets<'a>(&'a self, target: &'a Destination) -> Open<'a, Vec<Destination>> {
         Box::pin(async move { Ok(vec![target.clone()]) })
     }
 
+    /// Prepares the direct or proxied path for `target`. Success indicates that
+    /// the path is available for use. A reply or a higher-level handshake is
+    /// required to establish that the destination is reachable.
     fn open_datagram<'a>(
         &'a self,
         target: &'a Destination,
@@ -20,9 +26,24 @@ pub trait DatagramDialer: Send + Sync {
     ) -> Open<'a, DatagramPath>;
 }
 
+/// An owned proxy association that exchanges complete datagrams with their
+/// addresses. A single receive loop can run alongside sends.
 pub trait Association: Send + Sync + 'static {
+    /// Sends a complete payload to `target`. Success indicates acceptance by the
+    /// local transport or proxy association.
     fn send_to<'a>(&'a self, target: &'a Destination, data: &'a [u8]) -> Open<'a, ()>;
+    /// Receives a complete payload and the source address reported by the proxy.
+    /// A pending receive can be canceled. Stream-backed implementations retain
+    /// partial frames so the next receive resumes at the correct position.
     fn recv_packet(&self) -> Open<'_, (Destination, bytes::Bytes)>;
+    /// Consumes the association and returns a Quinn UDP socket plus the logical
+    /// peer address Quinn should dial. The default adapter starts a forwarding
+    /// task on the active Tokio runtime. Set `hopping` when the carrier can
+    /// legitimately change the peer port.
+    ///
+    /// # Panics
+    ///
+    /// The default adapter requires an active Tokio runtime.
     fn quic_socket(
         self: Box<Self>,
         target: Destination,
@@ -32,8 +53,11 @@ pub trait Association: Send + Sync + 'static {
     }
 }
 
+/// An outbound datagram path before it is bound to a consumer.
 pub enum DatagramPath {
+    /// Ordered candidate socket addresses for a direct path.
     Direct(Vec<SocketAddr>),
+    /// An established proxy association and the destination for this path.
     Proxy(Box<dyn Association>, Destination),
 }
 impl Association for UdpAssociation {
@@ -56,6 +80,7 @@ impl Association for UdpAssociation {
     }
 }
 
+/// A datagram session bound to one destination for sending and receiving.
 pub struct Session(Path);
 enum Path {
     Direct(UdpSocket),
@@ -63,6 +88,9 @@ enum Path {
 }
 
 impl DatagramPath {
+    /// Binds the path to a single destination. A direct path tries candidates in
+    /// order until local socket setup succeeds. A proxy path reuses its existing
+    /// association. Neither path waits for a response from the destination.
     pub async fn connect(self) -> io::Result<Session> {
         match self {
             Self::Proxy(relay, target) => Ok(Session(Path::Proxy(relay, target))),
@@ -80,12 +108,16 @@ impl DatagramPath {
     }
 }
 impl Session {
+    /// Sends one packet to the session's destination.
     pub async fn send(&self, packet: &[u8]) -> io::Result<()> {
         match &self.0 {
             Path::Direct(socket) => socket.send(packet).await.map(|_| ()),
             Path::Proxy(relay, target) => relay.send_to(target, packet).await,
         }
     }
+    /// Receives one packet into the supplied buffer and returns the number of
+    /// bytes copied. Proxy paths skip packets from other sources and return an
+    /// error if the buffer is too small. Direct paths use Tokio's UDP receive semantics.
     pub async fn recv(&self, packet: &mut [u8]) -> io::Result<usize> {
         match &self.0 {
             Path::Direct(socket) => socket.recv(packet).await,
@@ -118,7 +150,11 @@ async fn connect_direct(address: SocketAddr) -> io::Result<UdpSocket> {
     Ok(socket)
 }
 
-/// A proxy can return a numeric address for a peer it resolved by name.
+/// Checks whether a packet source matches the expected destination.
+///
+/// IP destinations require the exact address and port. Domain comparisons
+/// ignore ASCII case and require the same port. If a proxy returns an IP for
+/// a domain destination, only the port can be checked.
 pub fn matches_source(target: &Destination, source: &Destination) -> bool {
     match (target, source) {
         (Destination::Domain(_, port), Destination::Ip(source)) => *port == source.port(),

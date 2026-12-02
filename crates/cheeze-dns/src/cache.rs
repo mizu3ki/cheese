@@ -222,6 +222,8 @@ impl Drop for Flight<'_> {
 }
 
 impl ResponseCache {
+    /// Creates an in-memory cache with the given maximum entry count.
+    /// Cacheable responses expire according to their DNS TTLs.
     pub fn memory(capacity: u64) -> Self {
         Self::new(Backend::Memory(
             Cache::builder()

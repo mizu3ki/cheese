@@ -25,6 +25,7 @@ const AUTH_OK: u16 = 233;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const UDP_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// Bandwidth parameters for Hysteria 2 congestion negotiation.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Bandwidth {
     /// Maximum transmission rate in bytes per second, or zero for automatic control.
@@ -33,16 +34,26 @@ pub struct Bandwidth {
     pub down: u64,
 }
 
+/// Transport settings applied to the QUIC endpoint.
 #[derive(Clone, Debug)]
 pub struct QuicOptions {
+    /// Maximum duration of QUIC inactivity before the connection closes.
     pub idle_timeout: Duration,
+    /// Interval at which QUIC sends keep-alive packets when idle.
     pub keep_alive: Duration,
+    /// Receive flow-control window per QUIC stream, in bytes.
     pub stream_receive_window: u64,
+    /// Aggregate receive flow-control window per QUIC connection, in bytes.
     pub connection_receive_window: u64,
+    /// Maximum number of concurrently open bidirectional streams initiated by the peer.
     pub max_streams: u32,
+    /// Initial UDP payload size for QUIC path MTU, in bytes.
     pub initial_mtu: u16,
+    /// Disables QUIC path MTU discovery.
     pub disable_mtu_discovery: bool,
+    /// BBR profile used when no fixed sending rate is negotiated.
     pub bbr_profile: BbrProfile,
+    /// Enables debug logging for fixed-rate Brutal congestion control.
     pub brutal_debug: bool,
 }
 

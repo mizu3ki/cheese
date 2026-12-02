@@ -24,6 +24,8 @@ pub struct FetchClient<D> {
 }
 
 impl<D: StreamDialer + 'static> FetchClient<D> {
+    /// Creates a client with reusable connection pools. HTTP/3 is available when
+    /// `D` also implements [`udp::DatagramDialer`].
     pub fn new(dialer: D) -> Self {
         let dialer = Arc::new(dialer);
         Self {
@@ -64,10 +66,14 @@ impl<D: StreamDialer + 'static> FetchClient<D> {
     }
 }
 
+/// Protocol requested for an individual fetch, including each redirect.
 #[derive(Clone, Copy)]
 pub enum FetchProtocol {
+    /// Plain HTTP over a byte stream.
     Http,
+    /// HTTPS over a TLS-protected byte stream.
     Https,
+    /// HTTP/3 over QUIC using a datagram path.
     Http3,
 }
 
@@ -108,6 +114,7 @@ where
     .await
 }
 
+/// Checks for an explicit, case-insensitive `http3` scheme before parsing a URL.
 pub fn is_http3(url: &str) -> bool {
     url.split_once(':')
         .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("http3"))

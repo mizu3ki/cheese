@@ -23,28 +23,42 @@ pub use trojan::{TrojanInbound, TrojanOutbound};
 /// The inbound and outbound settings understood by the proxy service.
 #[derive(Debug)]
 pub struct ServiceConfig {
+    /// Listeners to bind, in configuration order.
     pub inbounds: Vec<InboundConfig>,
+    /// Outbounds available to routing, in configuration order.
     pub outbounds: Vec<OutboundConfig>,
 }
 
+/// Address, protocol settings, and routing identity for one inbound listener.
 #[derive(Debug)]
 pub struct InboundConfig {
+    /// Local socket address to bind. Port zero requests a system-assigned port.
     pub listen: SocketAddr,
+    /// Protocol and its listener-specific settings.
     pub kind: InboundKind,
+    /// Inbound tag attached to client traffic for routing.
     pub tag: String,
 }
 
+/// Supported protocols for accepting proxy traffic.
 #[derive(Debug)]
 pub enum InboundKind {
+    /// SOCKS5 proxy with the supplied users. An empty list permits anonymous clients.
     Socks(Vec<Credentials>),
+    /// HTTP proxy with optional TLS and Basic authentication.
     Http {
+        /// Accepted users. An empty list permits anonymous clients.
         users: Vec<Credentials>,
+        /// Server TLS settings. When absent, the listener accepts plain HTTP.
         tls: Option<InboundTlsConfig>,
     },
+    /// Hysteria 2 over QUIC with its required TLS and server settings.
     Hysteria2(Box<Hysteria2Inbound>),
+    /// Trojan over TCP, with optional TLS on the carrier.
     Trojan(TrojanInbound),
 }
 impl InboundKind {
+    /// Returns the protocol name used in the configuration.
     pub const fn name(&self) -> &'static str {
         match self {
             Self::Socks(_) => "socks",
@@ -55,19 +69,27 @@ impl InboundKind {
     }
 }
 
+/// Settings for one outbound that the engine can select by tag.
 #[derive(Debug)]
 pub struct OutboundConfig {
+    /// Tag referenced by routing rules, the default route, or another outbound.
     pub tag: String,
+    /// Protocol and its outbound-specific settings.
     pub kind: OutboundKind,
     /// The configured tag of the upstream outbound.
     pub detour: Option<String>,
+    /// Optional resolver policy for domain targets dialed by this outbound.
     pub domain_resolver: Option<DomainResolverConfig>,
 }
 
+/// Selects a configured DNS upstream and query options for a domain lookup.
 #[derive(Clone, Debug)]
 pub struct DomainResolverConfig {
+    /// Tag of the DNS upstream to query.
     pub server: String,
+    /// Optional IP address-family policy for host lookups.
     pub strategy: Option<DomainStrategy>,
+    /// Cache and TTL settings applied to the DNS exchange.
     pub exchange: cheeze_dns::ExchangeOptions,
 }
 
@@ -81,48 +103,75 @@ pub(crate) fn parse_domain_strategy(value: &str) -> Option<DomainStrategy> {
     }
 }
 
+/// PEM files used to terminate TLS on an HTTP proxy listener.
 #[derive(Debug)]
 pub struct InboundTlsConfig {
+    /// Path to the PEM-encoded certificate chain.
     pub certificate_path: PathBuf,
+    /// Path to the PEM-encoded private key for the certificate.
     pub key_path: PathBuf,
 }
 
+/// Settings for TLS on an outbound HTTP proxy connection.
 #[derive(Debug)]
 pub struct OutboundTlsConfig {
+    /// TLS peer name. The proxy host is used when this is absent.
     pub server_name: Option<String>,
+    /// Optional path to a PEM bundle that supplies the trusted roots.
     pub certificate_path: Option<PathBuf>,
 }
 
+/// Supported ways to reach a routed destination.
 #[derive(Debug)]
 pub enum OutboundKind {
+    /// Open a system-backed path to the destination without a proxy hop.
     Direct,
+    /// Reach the destination through a SOCKS5 proxy.
     Socks5 {
+        /// Address of the SOCKS5 proxy server.
         server: Destination,
+        /// Optional username and password for SOCKS5 authentication.
         credentials: Option<Credentials>,
+        /// Requested TCP and UDP capabilities. UDP also requires a native control socket.
         network: Socks5Network,
     },
+    /// Reach the destination through an HTTP CONNECT proxy.
     Http {
+        /// Optional TLS for the carrier stream to the HTTP proxy.
         tls: Option<OutboundTlsConfig>,
+        /// Address of the HTTP proxy server.
         server: Destination,
+        /// Optional HTTP Basic proxy credentials.
         credentials: Option<Credentials>,
     },
+    /// Reach the destination through a Hysteria 2 proxy over QUIC.
     Hysteria2 {
+        /// Address of the Hysteria 2 proxy server.
         server: Destination,
+        /// Hysteria 2 authentication, transport, and TLS settings.
         options: Box<Hysteria2Outbound>,
     },
+    /// Reach the destination through a Trojan proxy over a byte stream.
     Trojan {
+        /// Address of the Trojan proxy server.
         server: Destination,
+        /// Trojan authentication, network, and TLS settings.
         options: Box<TrojanOutbound>,
     },
 }
 
+/// Traffic types requested for a SOCKS5, Trojan, or Hysteria 2 outbound.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Socks5Network {
+    /// Enable only TCP streams.
     Tcp,
+    /// Enable only UDP datagrams.
     Udp,
+    /// Enable both TCP streams and UDP datagrams when the underlying path allows them.
     Both,
 }
 
+/// Error decoding proxy settings or validating their configuration fields.
 #[derive(Debug)]
 pub struct ServiceConfigError(String);
 

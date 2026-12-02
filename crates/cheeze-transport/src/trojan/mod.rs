@@ -22,10 +22,13 @@ const CONNECT: u8 = 1;
 const UDP_ASSOCIATE: u8 = 3;
 const CRLF: [u8; 2] = *b"\r\n";
 
+/// Trojan's 56-byte lowercase hexadecimal SHA-224 password digest.
+/// The digest is a credential and is omitted from `Debug` output.
 #[derive(Clone, Eq, Hash, PartialEq)]
 pub struct Key([u8; 56]);
 
 impl Key {
+    /// Derives the Trojan wire credential from the UTF-8 bytes of a password.
     pub fn new(password: &str) -> Self {
         const HEX: &[u8; 16] = b"0123456789abcdef";
         let mut key = [0; 56];
@@ -43,15 +46,23 @@ impl fmt::Debug for Key {
     }
 }
 
+/// An accepted Trojan credential and its corresponding routing identity.
 #[derive(Debug)]
 pub struct User {
+    /// User name passed to routing after authentication. An empty name is treated as absent.
     pub name: String,
+    /// Credential used to authenticate this user.
     pub key: Key,
 }
 
+/// Targets for connections whose initial bytes fail Trojan authentication.
+/// When an ALPN is negotiated and the ALPN map is nonempty, only a
+/// matching entry selects a target. Otherwise the default target applies.
 #[derive(Debug, Default)]
 pub struct Fallback {
+    /// Fallback used when no ALPN was negotiated or the ALPN map is empty.
     pub default: Option<Destination>,
+    /// Fallback targets keyed by raw negotiated ALPN bytes.
     pub by_alpn: HashMap<Vec<u8>, Destination>,
 }
 
@@ -64,9 +75,13 @@ impl Fallback {
     }
 }
 
+/// A Trojan client that opens TCP tunnels and framed UDP associations.
 pub struct Client {
+    /// Carrier dialer used to reach the Trojan server. A TLS layer can wrap the carrier.
     pub lower: std::sync::Arc<dyn StreamDialer>,
+    /// Address of the Trojan server, separate from each requested tunnel target.
     pub server: Destination,
+    /// Credential sent in the Trojan request header.
     pub key: Key,
 }
 
@@ -107,6 +122,11 @@ fn request(key: &Key, command: u8, destination: &Destination) -> io::Result<Byte
     Ok(bytes.into())
 }
 
+/// Handles one accepted Trojan byte stream after the caller has accepted the
+/// carrier and performed any TLS handshake. `peer` identifies the original
+/// client and `alpn` selects a configured fallback. A fallback replays the
+/// bytes already consumed during authentication. The future runs through the
+/// end of the tunnel or datagram association.
 pub async fn serve_stream(
     mut session: Session,
     peer: SocketAddr,

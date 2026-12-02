@@ -29,9 +29,12 @@ use options::{RuleSection, object, string};
 pub use rule_set::RuleSetSource;
 use rule_set::RuleSets;
 
+/// Selects the configuration section and rule semantics to compile.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RuleKind {
+    /// Connection and packet routing rules from `route`.
     Route,
+    /// DNS query and response rules from `dns`.
     Dns,
 }
 
@@ -44,40 +47,67 @@ impl RuleKind {
     }
 }
 
+/// Request metadata available to rule predicates.
+///
+/// The caller fills in what it knows and may update the context after
+/// an action such as sniffing or resolution.
 #[derive(Clone, Debug, Default)]
 pub struct MatchContext<'a> {
+    /// Tag of the inbound that accepted the traffic.
     pub inbound: Option<&'a str>,
+    /// Transport network of the connection or DNS request.
     pub network: Option<Network>,
+    /// Detected application protocol used by protocol predicates.
     pub protocol: Option<&'a str>,
+    /// Username authenticated by the inbound.
     pub auth_user: Option<&'a str>,
     /// Sniffed domain, taking precedence over the destination host.
     pub domain: Option<&'a str>,
+    /// Domain from the original or overridden destination.
     pub destination_domain: Option<&'a str>,
+    /// Source IP address, when available.
     pub source_ip: Option<IpAddr>,
+    /// Numeric destination IP address, when available.
     pub destination_ip: Option<IpAddr>,
+    /// Candidate IP addresses obtained by resolving the destination name.
     pub resolved_ips: &'a [IpAddr],
+    /// Source port. Use zero when it is unavailable.
     pub source_port: u16,
+    /// Destination port. Use zero when it is unavailable.
     pub destination_port: u16,
+    /// Record type in the DNS question.
     pub dns_query_type: Option<DnsQueryType>,
+    /// Explicit IP version, expressed as 4 or 6.
     pub ip_version: Option<u8>,
+    /// Detected client implementation name used by client predicates.
     pub client: Option<&'a str>,
+    /// Platform metadata about the originating process and user.
     pub process: ProcessMetadata<'a>,
+    /// Interface and Wi-Fi metadata supplied by the host.
     pub interfaces: NetworkMetadata<'a>,
+    /// Hostname associated with the source.
     pub source_hostname: Option<&'a str>,
     /// Canonical colon-separated, lowercase hardware address from the caller.
     pub source_mac_address: Option<&'a str>,
+    /// Active Clash compatibility mode, if the host supplies one.
     pub clash_mode: Option<&'a str>,
     /// Outbound or DNS transport tags that prefer the current destination.
     pub preferred_by: &'a [&'a str],
+    /// Outbound tag associated with the request, when available.
     pub outbound: Option<&'a str>,
+    /// Client subnet carried by the DNS query.
     pub query_client_subnet: Option<ipnet::IpNet>,
+    /// Whether the query requests DNSSEC records.
     pub query_dnssec: bool,
+    /// Most recent anonymous DNS response available to response predicates.
     pub dns_response: Option<&'a DnsResponse<'a>>,
+    /// DNS responses associated with their named evaluate tags.
     pub named_dns_responses: &'a [(&'a str, DnsResponse<'a>)],
     /// Enables the policy decision for bypass during Linux auto-redirect pre-match.
     pub auto_redirect: bool,
 }
 
+/// Compiled, ordered rules and the optional final tag for one policy section.
 #[derive(Debug)]
 pub struct RuleProgram {
     rules: Vec<Rule>,
@@ -88,10 +118,12 @@ pub struct RuleProgram {
 }
 
 impl RuleProgram {
+    /// Returns the number of top-level rules in the program.
     pub fn rule_count(&self) -> usize {
         self.rules.len()
     }
 
+    /// Checks whether any rule in the program has the requested action kind.
     pub fn has_action(&self, kind: ActionKind) -> bool {
         self.rules.iter().any(|rule| rule.action.kind() == kind)
     }
@@ -150,6 +182,8 @@ impl RuleProgram {
         (self.kind == RuleKind::Dns && !self.legacy_dns).then(|| DnsCursor::new(self))
     }
 
+    /// Starts a sequential walk over the rule program.
+    /// Modern programs with racing DNS rules require [`Self::dns_cursor`].
     pub fn cursor(&self) -> RuleCursor<'_> {
         RuleCursor {
             program: self,
@@ -160,6 +194,7 @@ impl RuleProgram {
     }
 }
 
+/// Per-request state for a sequential walk through a compiled program.
 #[derive(Debug)]
 pub struct RuleCursor<'a> {
     program: &'a RuleProgram,
@@ -168,15 +203,21 @@ pub struct RuleCursor<'a> {
     pending_legacy: Option<usize>,
 }
 
+/// Work or a final outcome returned by the sequential rule cursor.
 #[derive(Debug)]
 pub enum Step<'a> {
+    /// Execute a matched rule. Continue walking after a nonterminal action.
     Match {
+        /// Zero-based index of the matched rule.
         index: usize,
+        /// Operation to execute.
         action: &'a Action,
     },
     /// Run this DNS query and submit its response before scanning further rules.
     LegacyQuery {
+        /// Zero-based index of the legacy rule that requested the query.
         index: usize,
+        /// Upstream selection and options for the legacy query.
         action: &'a Action,
     },
     /// A racing DNS program needs the event-driven DNS cursor.
@@ -191,6 +232,8 @@ impl<'a> RuleCursor<'a> {
         self.advance_filtered(context, |_| true)
     }
 
+    /// Advances in rule order, skipping actions rejected by `eligible`.
+    /// A pending legacy query is returned again until its response is submitted.
     pub fn advance_filtered(
         &mut self,
         context: &MatchContext<'_>,
@@ -313,6 +356,7 @@ impl Rule {
     }
 }
 
+/// Rule compilation error with a configuration location and diagnostic message.
 #[derive(Debug)]
 pub struct CompileError {
     path: String,

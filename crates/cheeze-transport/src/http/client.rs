@@ -88,9 +88,13 @@ fn authority(target: &Destination) -> io::Result<Authority> {
     Ok(authority)
 }
 
+/// An HTTP CONNECT client that uses a supplied carrier to reach its proxy.
 pub struct Connect {
+    /// Carrier used to open a stream to the proxy, optionally with TLS.
     pub lower: std::sync::Arc<dyn crate::stream::StreamDialer>,
+    /// Proxy server address. Each CONNECT request carries its own target separately.
     pub server: Destination,
+    /// Optional HTTP Basic proxy credentials.
     pub credentials: Option<Credentials>,
 }
 

@@ -30,6 +30,29 @@ use outbound::Outbounds;
 use router::{RouteDecision, RouteError, Router};
 use sniff::{Sniffer, StreamSniffer};
 
+/// A bound proxy runtime with inbound listeners, routing, and an outbound graph.
+///
+/// [`Self::bind`] prepares the runtime and binds sockets. Drive listeners and
+/// optional NTP synchronization with [`Self::run_until`] and a shutdown future.
+/// An independently hosted listener can obtain a routing handle with
+/// [`Self::inbound_handler`] and manage its own lifetime.
+///
+/// # Example
+///
+/// ```no_run
+/// use cheeze_engine::{config::Config, service::Service};
+/// use std::io;
+///
+/// async fn serve(shutdown: impl Future<Output = io::Result<()>>) -> io::Result<()> {
+///     let config = Config::parse(r#"{
+///         "inbounds": [{"type": "socks", "listen": "127.0.0.1", "listen_port": 0}],
+///         "outbounds": [{"type": "direct", "tag": "direct"}]
+///     }"#).map_err(io::Error::other)?;
+///     let service = Service::bind(&config).await?;
+///     println!("SOCKS5 listener: {}", service.local_addr()?);
+///     service.run_until(shutdown).await
+/// }
+/// ```
 pub struct Service {
     inbounds: Vec<Inbound>,
     state: Arc<State>,

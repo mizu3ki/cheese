@@ -4,31 +4,50 @@ use serde_json::Value;
 
 use super::section_field;
 
+/// Settings for the engine's optional text logging dispatcher.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct LogConfig {
+    /// Disables logging regardless of level and output.
     pub disabled: bool,
+    /// Minimum severity to emit.
     pub level: LogLevel,
+    /// Destination for formatted log events.
     pub output: LogOutput,
+    /// Includes a timestamp on each emitted event.
     pub timestamp: bool,
 }
 
+/// Severity threshold for formatted tracing events.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum LogLevel {
+    /// Emit trace events and above. This is the default.
     #[default]
     Trace,
+    /// Emit debug events and above.
     Debug,
+    /// Emit informational events and above.
     Info,
+    /// Emit warnings and errors.
     Warn,
+    /// Emit errors only.
     Error,
+    /// Accepts the configured fatal threshold. The tracing dispatcher has no
+    /// matching level and emits no events.
     Fatal,
+    /// Accepts the configured panic threshold. The tracing dispatcher has no
+    /// matching level and emits no events.
     Panic,
 }
 
+/// Destination for plain-text log output.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub enum LogOutput {
+    /// Write to the process's standard error stream. This is the default.
     #[default]
     Stderr,
+    /// Write to the process's standard output stream.
     Stdout,
+    /// Append to a file at the specified path, creating it if needed.
     File(PathBuf),
 }
 
@@ -76,12 +95,17 @@ impl LogConfig {
     }
 }
 
+/// Error decoding a field of the log configuration.
 #[derive(Debug, Eq, PartialEq)]
 pub enum LogConfigError {
+    /// A log field or section has the wrong JSON type.
     ExpectedType {
+        /// Configuration path of the invalid value.
         path: &'static str,
+        /// Description of the expected type.
         expected: &'static str,
     },
+    /// The supplied threshold name is unsupported.
     UnknownLevel(String),
 }
 

@@ -22,18 +22,28 @@ use super::{AUTH, BANDWIDTH, H3Stream, send_response};
 const PROXY_TIMEOUT: Duration = Duration::from_secs(20);
 const BODY_LIMIT: usize = 16 * 1024 * 1024;
 
+/// How to answer HTTP/3 requests that do not authenticate as Hysteria 2.
 #[derive(Debug, Default)]
 pub enum Masquerade {
+    /// Sends the built-in HTTP 404 response.
     #[default]
     NotFound,
+    /// Sends a fixed HTTP response.
     String {
+        /// Status code for the fixed response.
         status: StatusCode,
+        /// Headers sent with the response.
         headers: HeaderMap,
+        /// Body bytes sent for requests other than HEAD.
         content: Bytes,
     },
+    /// Serves files rooted at the supplied directory.
     Files(PathBuf),
+    /// Forwards the request to an HTTP or HTTPS upstream.
     Proxy {
+        /// Base upstream URL. Its path and query are combined with the incoming request.
         url: Uri,
+        /// Rewrites the request's Host header to the upstream authority when true.
         rewrite_host: bool,
     },
 }

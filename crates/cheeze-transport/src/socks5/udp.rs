@@ -130,6 +130,10 @@ impl DatagramSession for InboundAssociation {
     }
 }
 
+/// An outbound UDP association established with a SOCKS5 proxy.
+///
+/// Keeps the native TCP control connection open while the association is in
+/// use. When the control connection ends, pending I/O can observe closure.
 pub struct UdpAssociation {
     socket: UdpSocket,
     closed: CancellationToken,
@@ -151,7 +155,12 @@ impl fmt::Debug for UdpAssociation {
     }
 }
 
-/// Establishes an association using the caller's DNS policy for a named relay.
+/// Establishes a UDP association over a native TCP control session, using the
+/// caller's DNS policy when the proxy returns a named relay.
+///
+/// The returned association owns the control stream. Wrapped stream sessions
+/// return [`io::ErrorKind::Unsupported`] because their TCP socket addresses
+/// are unavailable.
 pub async fn udp_associate_with(
     mut control: Session,
     credentials: Option<&Credentials>,
@@ -205,10 +214,12 @@ pub async fn udp_associate_with(
 }
 
 impl UdpAssociation {
+    /// Returns the local address of the UDP socket used to reach the relay.
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.socket.local_addr()
     }
 
+    /// Returns the UDP relay address selected after the SOCKS5 handshake.
     pub fn relay_addr(&self) -> io::Result<SocketAddr> {
         self.socket.peer_addr()
     }

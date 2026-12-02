@@ -69,8 +69,8 @@ impl Config {
         LogConfig::decode(section_field(&self.document, "log"))
     }
 
-    /// Decodes the settings used to construct the TCP service.
-    /// Outbound detour tags are resolved separately when the service is built.
+    /// Decodes the settings for proxy listeners and outbounds.
+    /// The runtime resolves outbound detour tags when assembling its graph.
     pub fn service_config(&self) -> Result<ServiceConfig, ServiceConfigError> {
         ServiceConfig::decode(&self.document)
     }

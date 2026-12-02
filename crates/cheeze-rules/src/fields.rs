@@ -1,13 +1,18 @@
 /// Network reported by the connection or DNS request.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Network {
+    /// TCP.
     Tcp,
+    /// UDP.
     Udp,
+    /// ICMP.
     Icmp,
+    /// Another network name, preserved as provided.
     Other(String),
 }
 
 impl Network {
+    /// Returns the configuration name for this network.
     pub fn as_str(&self) -> &str {
         match self {
             Self::Tcp => "tcp",
@@ -32,18 +37,31 @@ impl From<&str> for Network {
 /// DNS question type with named variants for commonly used codes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DnsQueryType {
+    /// IPv4 address record.
     A,
+    /// Authoritative name server record.
     Ns,
+    /// Canonical name alias record.
     Cname,
+    /// Start of authority record.
     Soa,
+    /// Domain name pointer record.
     Ptr,
+    /// Mail exchanger record.
     Mx,
+    /// Text record.
     Txt,
+    /// IPv6 address record.
     Aaaa,
+    /// Service location record.
     Srv,
+    /// Service binding record.
     Svcb,
+    /// HTTPS service binding record.
     Https,
+    /// Wildcard query type.
     Any,
+    /// A numeric type without a dedicated variant.
     Other(u16),
 }
 
@@ -63,6 +81,8 @@ impl DnsQueryType {
         (Self::Any, "ANY"),
     ];
 
+    /// Looks up a case-sensitive DNS record type mnemonic.
+    /// Known numeric types without a dedicated variant become [`Self::Other`].
     pub fn from_name(name: &str) -> Option<Self> {
         let names = super::dns_types::RECORD_TYPES;
         names
@@ -71,6 +91,7 @@ impl DnsQueryType {
             .map(|index| Self::from(names[index].1))
     }
 
+    /// Returns the numeric DNS wire code.
     pub const fn code(self) -> u16 {
         match self {
             Self::A => 1,

@@ -7,14 +7,22 @@ use crate::{
 use std::{net::SocketAddr, sync::Arc};
 use tokio::time::timeout;
 
+/// Resolves the address of a UDP relay returned by the SOCKS5 server.
 pub trait RelayResolver: Send + Sync {
+    /// Returns socket address candidates for the relay's hostname and port.
     fn resolve<'a>(&'a self, host: &'a str, port: u16) -> Open<'a, Vec<SocketAddr>>;
 }
 
+/// A SOCKS5 client supporting CONNECT and UDP ASSOCIATE.
+/// UDP requires a native TCP control socket from the lower dialer.
 pub struct Client {
+    /// Carrier used to reach the SOCKS5 server.
     pub lower: Arc<dyn StreamDialer>,
+    /// Address of the SOCKS5 server, separate from each requested tunnel target.
     pub server: Destination,
+    /// Optional credentials for username/password authentication.
     pub credentials: Option<Credentials>,
+    /// Resolver for relay addresses returned as domain names.
     pub resolver: Arc<dyn RelayResolver>,
 }
 impl StreamDialer for Client {

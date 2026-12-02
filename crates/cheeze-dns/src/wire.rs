@@ -23,7 +23,9 @@ pub(super) async fn exchange(server: SocketAddr, query: &Message) -> io::Result<
 
 /// Exchanges datagrams with a connected peer selected by the caller.
 pub trait Datagram: Sync {
+    /// Sends one DNS packet to the connected peer.
     fn send(&self, packet: &[u8]) -> impl Future<Output = io::Result<()>> + Send;
+    /// Receives one packet into `packet` and returns the number of bytes written.
     fn recv(&self, packet: &mut [u8]) -> impl Future<Output = io::Result<usize>> + Send;
 }
 
@@ -37,6 +39,9 @@ impl Datagram for UdpSocket {
     }
 }
 
+/// Sends a query and waits for a response with the same transaction and question.
+/// Malformed and unrelated packets are skipped. The caller supplies any timeout
+/// and handles a response marked as truncated.
 pub async fn exchange_over_udp(socket: &impl Datagram, query: &Message) -> io::Result<Message> {
     let packet = query.to_vec().map_err(io::Error::other)?;
     socket.send(&packet).await?;

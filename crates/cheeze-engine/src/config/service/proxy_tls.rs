@@ -4,12 +4,16 @@ use serde_json::{Map, Value};
 
 use super::{DecodeResult, invalid, section_field, string};
 
+/// Owned PEM data decoded from proxy TLS settings.
 pub enum PemData {
+    /// Path to a file containing PEM data.
     File(PathBuf),
+    /// PEM text embedded directly in the configuration.
     Inline(String),
 }
 
 impl PemData {
+    /// Borrows the path or bytes for a TLS configuration builder.
     pub fn as_pem(&self) -> cheeze_tls::Pem<'_> {
         match self {
             Self::File(path) => cheeze_tls::Pem::File(path),

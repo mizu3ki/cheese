@@ -2,45 +2,72 @@ use std::collections::HashMap;
 
 use super::{Action, ActionKind, DnsResponse, MatchContext, Rule, RuleProgram, normalized_domain};
 
+/// Identifier for a query started by one DNS cursor.
+/// Use it with the cursor that issued it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DnsQueryId(usize);
 
 impl DnsQueryId {
+    /// Returns the zero-based query number within the issuing cursor.
     pub fn index(self) -> usize {
         self.0
     }
 }
 
+/// Terminal result of evaluating a DNS rule program.
 #[derive(Debug)]
 pub enum DnsDecision<'program> {
+    /// A matched rule determines what to do with the request.
     Rule {
+        /// Zero-based rule index.
         index: usize,
+        /// Terminal action the caller should execute.
         action: &'program Action,
+        /// Query to reuse, such as a prior evaluation or speculative upstream query.
         reuse: Option<DnsQueryId>,
     },
+    /// No rule committed. Use the explicit final upstream or the host's default.
     Final(Option<&'program str>),
+    /// A respond action matched but the response it references is unavailable.
     MissingResponse {
+        /// Zero-based index of the respond rule.
         index: usize,
     },
 }
 
+/// Work requested from the host as a DNS cursor advances.
 #[derive(Debug)]
 pub enum DnsStep<'program> {
     /// Perform the action's query and report its result using its ID.
     Query {
+        /// Identifier to pass to [`DnsCursor::complete`] when the query finishes.
         id: DnsQueryId,
+        /// Zero-based index of the rule that issued the query.
         index: usize,
+        /// Action selecting the upstream and query behavior.
         action: &'program Action,
+        /// DNS option actions accumulated before the query was issued, in rule order.
         options: Vec<&'program Action>,
     },
+    /// Wait for a pending query to complete before advancing again.
     Await,
+    /// Apply the final decision and stop advancing the cursor.
     Commit {
+        /// Selected DNS outcome.
         decision: DnsDecision<'program>,
+        /// DNS option actions accumulated for the selected outcome, in rule order.
         options: Vec<&'program Action>,
+        /// Outstanding queries the caller can cancel. A query retained by the
+        /// decision is excluded.
         cancel: Vec<DnsQueryId>,
     },
 }
 
+/// Per-request evaluator for a modern DNS rule program.
+///
+/// Drive it with [`Self::advance`], run the requested queries, and report their
+/// outcomes with [`Self::complete`]. Completed response records stay borrowed
+/// for the lifetime parameter `'response`.
 #[derive(Debug)]
 pub struct DnsCursor<'program, 'response> {
     program: &'program RuleProgram,
@@ -94,10 +121,13 @@ impl<'program, 'response> DnsCursor<'program, 'response> {
         true
     }
 
+    /// Advances until the host must start a query, wait, or commit a result.
+    /// Returns `None` after a terminal decision has been emitted.
     pub fn advance(&mut self, context: &MatchContext<'_>) -> Option<DnsStep<'program>> {
         self.advance_filtered(context, |_| true)
     }
 
+    /// Advances while skipping rules whose action is rejected by `eligible`.
     pub fn advance_filtered(
         &mut self,
         context: &MatchContext<'_>,

@@ -8,13 +8,19 @@ use serde_json::{Map, Value};
 
 use super::Config;
 
+/// Failure to combine configuration documents in path order.
 #[derive(Debug)]
 pub enum MergeError {
+    /// The caller supplied no configuration documents.
     NoInputs,
+    /// An incoming value cannot merge into an existing object.
     ExpectedObject {
+        /// Path used to identify the incoming document.
         source_path: PathBuf,
+        /// JSON Pointer to the field that must be an object.
         pointer: String,
     },
+    /// Serialization of the merged document failed.
     Serialize(serde_json::Error),
 }
 

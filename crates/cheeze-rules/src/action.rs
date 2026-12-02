@@ -2,20 +2,33 @@ use serde_json::{Map, Value};
 
 use super::{MatchContext, RuleKind, string};
 
+/// Operation that the host performs when a rule matches.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ActionKind {
+    /// Select an outbound for traffic or an upstream for a DNS query.
     Route,
+    /// Update options for later matching or execution and continue evaluating rules.
     RouteOptions,
+    /// Reject the connection or DNS query according to the action's parameters.
     Reject,
+    /// Inspect initial traffic for protocol and host metadata before continuing.
     Sniff,
+    /// Resolve the destination before continuing to evaluate route rules.
     Resolve,
+    /// Pass the request to the DNS handler.
     HijackDns,
+    /// Produce a DNS response from records configured on the action.
     Predefined,
+    /// Query a DNS upstream for a response that later rules can match or return.
     Evaluate,
+    /// Return the response from a preceding DNS evaluation.
     Respond,
+    /// Bypass the interception path during auto-redirect pre-match, or use the
+    /// configured outbound when applying the rule to normal traffic.
     Bypass,
 }
 
+/// A compiled operation with the configuration parameters needed by its executor.
 #[derive(Debug)]
 pub struct Action {
     kind: ActionKind,
@@ -24,6 +37,7 @@ pub struct Action {
 }
 
 impl Action {
+    /// Returns the operation to perform.
     pub fn kind(&self) -> ActionKind {
         self.kind
     }
@@ -153,6 +167,7 @@ impl Action {
 }
 
 impl ActionKind {
+    /// Returns whether a matching action ends the sequential rule walk.
     pub fn is_terminal(self) -> bool {
         !matches!(
             self,

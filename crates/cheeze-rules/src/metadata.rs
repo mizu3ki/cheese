@@ -10,22 +10,33 @@ use super::{
     options::{list, text},
 };
 
+/// Platform-supplied process and user metadata for rule predicates.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ProcessMetadata<'a> {
+    /// Path to the process executable.
     pub path: Option<&'a str>,
     /// Basename as interpreted by the platform supplying the process metadata.
     pub name: Option<&'a str>,
+    /// Application package names associated with the process.
     pub package_names: &'a [&'a str],
+    /// Name of the operating-system user running the process.
     pub user: Option<&'a str>,
+    /// Numeric operating-system user identifier.
     pub user_id: Option<i32>,
+    /// Whether the process metadata comes from Android.
     pub android: bool,
 }
 
+/// Interface category used by network-type predicates.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InterfaceKind {
+    /// Wi-Fi interface.
     Wifi,
+    /// Cellular network interface.
     Cellular,
+    /// Ethernet interface.
     Ethernet,
+    /// An interface outside the recognized categories.
     Other,
 }
 
@@ -41,21 +52,34 @@ impl InterfaceKind {
     }
 }
 
+/// Metadata for one network interface on the host.
 #[derive(Clone, Copy, Debug)]
 pub struct Interface<'a> {
+    /// Platform interface name.
     pub name: &'a str,
+    /// Network category of the interface.
     pub kind: InterfaceKind,
+    /// Addresses and their prefix lengths on the interface.
     pub addresses: &'a [IpNet],
+    /// Whether the platform marks the interface as expensive.
     pub expensive: bool,
+    /// Whether the platform marks the interface as constrained.
     pub constrained: bool,
+    /// Whether the interface belongs to the engine and should be excluded
+    /// from interface-type address matching.
     pub owned_by_engine: bool,
 }
 
+/// Interface and Wi-Fi metadata supplied by the caller.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NetworkMetadata<'a> {
+    /// Interface used by default, when known.
     pub default: Option<&'a Interface<'a>>,
+    /// Available interfaces to inspect for address predicates.
     pub available: &'a [Interface<'a>],
+    /// Service set identifier of the connected Wi-Fi network, if available.
     pub wifi_ssid: Option<&'a str>,
+    /// Basic service set identifier of the connected Wi-Fi network, if available.
     pub wifi_bssid: Option<&'a str>,
 }
 

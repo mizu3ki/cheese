@@ -15,12 +15,18 @@ const MAX_FRAGMENTS_PER_PEER: usize = 8;
 const REASSEMBLY_TIMEOUT: Duration = Duration::from_secs(8);
 type Blake2b256 = Blake2b<U32>;
 
+/// Packet obfuscation applied around the QUIC transport.
 #[derive(Clone)]
 pub enum Obfuscation {
+    /// Salamander packet obfuscation with the supplied password.
     Salamander(String),
+    /// Gecko packet obfuscation with padding and fragmentation.
     Gecko {
+        /// Shared Gecko password.
         password: String,
+        /// Lower bound for the configured obfuscated packet size, in bytes.
         min_packet_size: u16,
+        /// Upper bound for the configured obfuscated packet size, in bytes.
         max_packet_size: u16,
     },
 }

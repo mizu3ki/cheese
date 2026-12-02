@@ -65,13 +65,22 @@ const OUTBOUND_FIELDS: &[&str] = &[
     "disable_chrome_parrot",
 ];
 
+/// Decoded settings for a Hysteria 2 proxy client.
 pub struct Hysteria2Outbound {
+    /// Password used to authenticate to the Hysteria 2 server.
     pub password: String,
+    /// Traffic types enabled on the outbound.
     pub network: Socks5Network,
+    /// Local bandwidth parameters for congestion negotiation.
     pub bandwidth: Bandwidth,
+    /// QUIC connection and transport limits.
     pub quic: QuicOptions,
+    /// Optional packet obfuscation, which must match the server settings.
     pub obfs: Option<Obfuscation>,
+    /// Optional rotation of the server's UDP destination port.
     pub hopping: Option<PortHopping>,
+    /// TLS settings for the QUIC handshake. Includes the peer name, trust
+    /// roots or certificate pins, and controls for verification and SNI.
     pub tls: Hysteria2ClientTls,
 }
 
@@ -86,8 +95,11 @@ impl fmt::Debug for Hysteria2Outbound {
     }
 }
 
+/// Decoded settings for a Hysteria 2 inbound listener.
 pub struct Hysteria2Inbound {
+    /// Hysteria 2 authentication, masquerade, and QUIC transport settings.
     pub server: ServerOptions,
+    /// Certificate chain and private key presented by the QUIC endpoint.
     pub tls: Hysteria2ServerTls,
 }
 
@@ -100,16 +112,25 @@ impl fmt::Debug for Hysteria2Inbound {
     }
 }
 
+/// TLS identity for a Hysteria 2 QUIC endpoint.
 pub struct Hysteria2ServerTls {
+    /// PEM certificate chain presented to clients.
     pub certificate: PemData,
+    /// PEM private key corresponding to the leaf certificate.
     pub key: PemData,
 }
 
+/// TLS settings for connecting to a Hysteria 2 QUIC endpoint.
 pub struct Hysteria2ClientTls {
+    /// TLS peer name. The proxy host is used when this is absent.
     pub server_name: Option<String>,
+    /// Optional PEM trust roots to use in place of the system roots.
     pub certificate: Option<PemData>,
+    /// Bypasses certificate chain and hostname validation. Pins still apply when set.
     pub insecure: bool,
+    /// Suppresses the TLS Server Name Indication extension.
     pub disable_sni: bool,
+    /// Alternative certificate or public-key pins for verifying the server.
     pub pins: cheeze_tls::CertificatePins,
 }
 
