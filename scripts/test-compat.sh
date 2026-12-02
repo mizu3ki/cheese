@@ -64,4 +64,4 @@ if [ "$first_line" != "sing-box version $version" ]; then
     exit 1
 fi
 printf 'Reference binary: %s (%s)\n' "$binary" "$first_line"
-SING_BOX_BIN="$binary" cargo test --locked -p cheeze-box --features sing-box-compat --test sing_box_compat "$@"
+SING_BOX_BIN="$binary" cargo test --locked -p cheese-box --features sing-box-compat --test sing_box_compat "$@"

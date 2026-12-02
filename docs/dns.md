@@ -85,6 +85,6 @@ Use `remove_client_subnet` to strip incoming or globally configured EDNS Client 
 Set `experimental.cache_file.enabled` to keep downloaded rule sets for offline startup.
 The same section enables response persistence with `store_dns`, FakeIP mapping
 persistence with `store_fakeip`, and legacy address-filter rejection persistence with
-`store_rdrc`. The base `path` defaults to `cheeze-cache.db`. The rule-set, FakeIP, and
+`store_rdrc`. The base `path` defaults to `cheese-cache.db`. The rule-set, FakeIP, and
 legacy rejection stores use the suffixes `.rules`, `.fakeip`, and `.rdrc` respectively.
 Use `cache_id` to distinguish configurations sharing the same location.

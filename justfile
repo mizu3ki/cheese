@@ -1,6 +1,6 @@
 [default]
 build:
-    cargo build -p cheeze-box
+    cargo build -p cheese-box
 
 fmt-check:
     cargo fmt --all -- --check

@@ -1,0 +1,26 @@
+[package]
+name = "cheese-box"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+sing-box-compat = []
+
+[dependencies]
+cheese-engine = { path = "../cheese-engine", features = ["logging"] }
+clap = { version = "4", features = ["derive"] }
+tokio = { version = "1", features = ["io-std", "io-util", "rt", "signal"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+cheese-dns = { path = "../cheese-dns" }
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "net", "process", "time"] }
+
+[[test]]
+name = "sing_box_compat"
+required-features = ["sing-box-compat"]
+
+[lints]
+workspace = true

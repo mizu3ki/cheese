@@ -1,11 +1,11 @@
 [workspace]
 members = [
-    "crates/cheeze-box",
-    "crates/cheeze-dns",
-    "crates/cheeze-engine",
-    "crates/cheeze-rules",
-    "crates/cheeze-tls",
-    "crates/cheeze-transport",
+    "crates/cheese-box",
+    "crates/cheese-dns",
+    "crates/cheese-engine",
+    "crates/cheese-rules",
+    "crates/cheese-tls",
+    "crates/cheese-transport",
 ]
 resolver = "3"
 
