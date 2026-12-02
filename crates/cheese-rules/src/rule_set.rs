@@ -50,6 +50,15 @@ impl RuleSetOptions {
         &'a self,
         sections: &[&'a super::RuleSection],
     ) -> Result<Vec<ExternalRuleSet<'a>>, CompileError> {
+        self.external_sources_for(sections, &[])
+    }
+
+    /// Lists external resources used by rule sections and explicitly named sets.
+    pub fn external_sources_for<'a>(
+        &'a self,
+        sections: &[&'a super::RuleSection],
+        sets: &[&'a str],
+    ) -> Result<Vec<ExternalRuleSet<'a>>, CompileError> {
         use std::collections::HashSet;
         fn collect<'a>(rules: &'a [RuleInput], tags: &mut HashSet<&'a str>) {
             for rule in rules {
@@ -63,7 +72,7 @@ impl RuleSetOptions {
                 }
             }
         }
-        let mut references = HashSet::new();
+        let mut references = sets.iter().copied().collect::<HashSet<_>>();
         for section in sections {
             collect(section.rules(), &mut references);
         }
@@ -123,6 +132,27 @@ impl RuleSetOptions {
             ));
         }
         Ok(result)
+    }
+}
+
+impl RuleSetOptions {
+    /// Extracts destination IP prefixes from a loaded or inline named rule set.
+    pub fn address_sets(
+        &self,
+        tags: &[String],
+        sources: &[(&str, RuleSetSource<'_>)],
+    ) -> Result<HashMap<String, Vec<ipnet::IpNet>>, CompileError> {
+        let mut sets = RuleSets::from_options(self, sources)?;
+        tags.iter()
+            .map(|tag| {
+                let mut prefixes = Vec::new();
+                let rules = sets.resolve(tag, "route_address_set")?;
+                for rule in rules.iter() {
+                    rule.collect_cidrs(&mut prefixes);
+                }
+                Ok((tag.clone(), ipnet::IpNet::aggregate(&prefixes)))
+            })
+            .collect()
     }
 }
 

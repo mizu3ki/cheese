@@ -238,6 +238,54 @@ impl Matcher {
         }
     }
 
+    pub(super) fn platform_needs(&self, needs: &mut crate::PlatformNeeds) {
+        match &self.condition {
+            Condition::And(children) | Condition::Or(children) => {
+                for child in children {
+                    child.platform_needs(needs);
+                }
+            }
+            Condition::Default(groups) => {
+                for predicate in groups
+                    .other
+                    .iter()
+                    .chain(&groups.source_address)
+                    .chain(&groups.destination_address)
+                {
+                    if let Predicate::Metadata(predicate) = predicate {
+                        predicate.needs(needs);
+                    }
+                }
+                if let Some(sets) = &groups.rule_sets {
+                    for child in sets.rules() {
+                        child.platform_needs(needs);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn collect_cidrs(&self, prefixes: &mut Vec<IpNet>) {
+        match &self.condition {
+            Condition::Default(groups) => {
+                for predicate in &groups.destination_cidr {
+                    if let Predicate::Ip {
+                        source: false,
+                        prefixes: cidrs,
+                    } = predicate
+                    {
+                        prefixes.extend(cidrs.iter().copied());
+                    }
+                }
+            }
+            Condition::And(rules) | Condition::Or(rules) => {
+                for rule in rules {
+                    rule.collect_cidrs(prefixes);
+                }
+            }
+        }
+    }
+
     fn has_destination_cidr(&self) -> bool {
         match &self.condition {
             Condition::Default(groups) => !groups.destination_cidr.is_empty(),

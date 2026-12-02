@@ -170,6 +170,7 @@ impl Server {
                         server,
                         query,
                         deadline,
+                        None,
                     )
                     .await
                 })
@@ -197,6 +198,7 @@ impl Server {
                             endpoint.address,
                             query,
                             deadline,
+                            None,
                         )
                         .await
                     }
@@ -207,11 +209,17 @@ impl Server {
     }
 }
 
+struct SystemPath {
+    servers: Vec<SocketAddr>,
+    socket: Arc<cheese_transport::socket::Options>,
+}
+
 pub(super) struct Local {
     detour: Option<String>,
     outbound: OnceLock<usize>,
     own_resolved: Option<SocketAddr>,
     prefer_go: bool,
+    preserved: OnceLock<SystemPath>,
     neighbor_domain: Vec<String>,
     neighbors: Arc<Neighbors>,
 }
@@ -229,6 +237,7 @@ impl Local {
             outbound: OnceLock::new(),
             own_resolved,
             prefer_go,
+            preserved: OnceLock::new(),
             neighbor_domain,
             neighbors,
         }
@@ -239,6 +248,20 @@ impl Local {
             let local = self.clone();
             Box::pin(async move { local.exchange(&query, deadline, None).await })
         })
+    }
+
+    pub async fn preserve(&self, socket: Arc<cheese_transport::socket::Options>) {
+        let mut servers = nameservers(self.own_resolved).await.unwrap_or_default();
+        #[cfg(target_os = "linux")]
+        if servers.iter().any(|address| address.ip().is_loopback())
+            && let Ok(direct) =
+                nameservers_from("/run/systemd/resolve/resolv.conf", self.own_resolved).await
+            && !direct.is_empty()
+        {
+            servers = direct;
+        }
+        servers.dedup();
+        let _ = self.preserved.set(SystemPath { servers, socket });
     }
 
     pub fn bind_detour(&self, name: &str, tags: &HashMap<&str, usize>) -> io::Result<()> {
@@ -300,7 +323,12 @@ impl Local {
                 return Ok(host_response(query, addresses, 60));
             }
         }
-        if is_address && !self.prefer_go && self.detour.is_none() && self.own_resolved.is_none() {
+        if is_address
+            && self.preserved.get().is_none()
+            && !self.prefer_go
+            && self.detour.is_none()
+            && self.own_resolved.is_none()
+        {
             match tokio::net::lookup_host((name.as_str(), 0)).await {
                 Ok(addresses) => {
                     let result = host_response(query, addresses.map(|address| address.ip()), 60);
@@ -311,15 +339,25 @@ impl Local {
                 Err(error) => tracing::trace!(%error, "system hostname resolution failed"),
             }
         }
-        let servers = nameservers(self.own_resolved).await?;
-        super::server::try_candidates(&servers, deadline, |&server| async move {
-            if let Some((outbounds, index)) = outbounds.zip(self.outbound.get()) {
+        let preserved = self.preserved.get();
+        let current;
+        let servers = if let Some(path) = preserved {
+            path.servers.as_slice()
+        } else {
+            current = nameservers(self.own_resolved).await?;
+            current.as_slice()
+        };
+        super::server::try_candidates(servers, deadline, |&server| async move {
+            if let Some(outbounds) = outbounds
+                && (preserved.is_some() || self.outbound.get().is_some())
+            {
                 return super::server::classic_exchange(
                     outbounds,
-                    Some(*index),
+                    self.outbound.get().copied(),
                     server,
                     query,
                     deadline,
+                    preserved.map(|path| path.socket.clone()),
                 )
                 .await;
             }
@@ -472,14 +510,50 @@ impl Hosts {
 }
 
 async fn nameservers(own: Option<SocketAddr>) -> io::Result<Vec<SocketAddr>> {
-    let addresses = nameservers_from("/etc/resolv.conf", own).await?;
-    #[cfg(target_os = "linux")]
-    if addresses.is_empty() && own.is_some() {
-        return nameservers_from("/run/systemd/resolve/resolv.conf", own).await;
+    #[cfg(windows)]
+    {
+        let output = tokio::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Get-DnsClientServerAddress | Select-Object -ExpandProperty ServerAddresses",
+            ])
+            .output()
+            .await?;
+        if !output.status.success() {
+            return Err(io::Error::other(
+                "read Windows interface DNS server addresses",
+            ));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| dns_socket(line.trim()))
+            .filter(|address| Some(*address) != own)
+            .collect())
     }
-    Ok(addresses)
+    #[cfg(not(windows))]
+    {
+        let addresses = nameservers_from("/etc/resolv.conf", own).await?;
+        #[cfg(target_os = "linux")]
+        if addresses.is_empty() && own.is_some() {
+            return nameservers_from("/run/systemd/resolve/resolv.conf", own).await;
+        }
+        Ok(addresses)
+    }
 }
 
+#[cfg(windows)]
+fn dns_socket(value: &str) -> Option<SocketAddr> {
+    if let Some((ip, zone)) = value.split_once('%') {
+        let ip = ip.parse().ok()?;
+        Some(std::net::SocketAddrV6::new(ip, 53, 0, zone.parse().ok()?).into())
+    } else {
+        Some(SocketAddr::new(value.parse().ok()?, 53))
+    }
+}
+
+#[cfg(not(windows))]
 async fn nameservers_from(path: &str, own: Option<SocketAddr>) -> io::Result<Vec<SocketAddr>> {
     let config = tokio::fs::read_to_string(path).await?;
     Ok(config

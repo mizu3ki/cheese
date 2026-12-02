@@ -1,3 +1,5 @@
+mod nat;
+
 use cheese_router::{RouteDecision, RouteError, Selection};
 use std::{collections::HashMap, io, net::SocketAddr, sync::Arc, time::Duration};
 
@@ -9,7 +11,7 @@ use cheese_transport::{
 };
 use tokio::{
     sync::mpsc::{self, Sender, error::TrySendError},
-    task::{Id, JoinSet},
+    task::{AbortHandle, JoinSet},
     time::{Instant, sleep},
 };
 
@@ -31,6 +33,12 @@ struct FlowKey {
     destination: Destination,
 }
 
+struct Flows {
+    active: HashMap<FlowKey, ActiveFlow>,
+    nat: Arc<nat::Pool>,
+    dropped: DroppedDatagrams,
+}
+
 #[derive(Default)]
 struct DroppedDatagrams {
     queue_full: usize,
@@ -39,13 +47,15 @@ struct DroppedDatagrams {
 
 struct ActiveFlow {
     sender: Sender<Vec<u8>>,
-    worker: Id,
+    worker: AbortHandle,
+    last_packet: Instant,
 }
 
 struct Flow<S> {
     key: FlowKey,
     inbound: Arc<str>,
     association: Arc<S>,
+    nat: Arc<nat::Pool>,
 }
 
 pub(super) async fn serve<S: DatagramSession>(
@@ -55,25 +65,29 @@ pub(super) async fn serve<S: DatagramSession>(
 ) -> io::Result<()> {
     let association = Arc::new(association);
     let inbound: Arc<str> = inbound.into();
-    let mut flows = HashMap::new();
+    let mut flows = Flows {
+        active: HashMap::new(),
+        nat: Arc::new(nat::Pool::new(association.flow_limit())),
+        dropped: DroppedDatagrams::default(),
+    };
     let mut workers = JoinSet::new();
-    let mut dropped = DroppedDatagrams::default();
     loop {
         tokio::select! {
             packet = association.recv() => {
-                enqueue(packet?, &mut flows, &mut workers, state, &inbound, &association, &mut dropped);
+                enqueue(packet?, &mut flows, &mut workers, state, &inbound, &association);
             }
             Some(result) = workers.join_next_with_id(), if !workers.is_empty() => {
                 match result {
                     Ok((id, key)) => {
-                        if flows.get(&key).is_some_and(|flow| flow.worker == id) {
-                            flows.remove(&key);
+                        if flows.active.get(&key).is_some_and(|flow| flow.worker.id() == id) {
+                            flows.active.remove(&key);
                         }
                     }
-                    Err(error) => {
-                        flows.retain(|_, flow| flow.worker != error.id());
+                    Err(error) if !error.is_cancelled() => {
+                        flows.active.retain(|_, flow| flow.worker.id() != error.id());
                         tracing::warn!(tag = &*inbound, %error, "UDP flow task failed");
                     }
+                    Err(_) => {}
                 }
             }
         }
@@ -82,40 +96,65 @@ pub(super) async fn serve<S: DatagramSession>(
 
 fn enqueue<S: DatagramSession>(
     packet: Datagram,
-    flows: &mut HashMap<FlowKey, ActiveFlow>,
+    flows: &mut Flows,
     workers: &mut JoinSet<FlowKey>,
     state: &Arc<State>,
     inbound: &Arc<str>,
     association: &Arc<S>,
-    dropped: &mut DroppedDatagrams,
 ) {
+    let Flows {
+        active: flows,
+        nat,
+        dropped,
+    } = flows;
     let key = FlowKey {
         source: packet.source,
         destination: packet.destination,
     };
-    let first = match flows.get(&key) {
-        Some(flow) => match flow.sender.try_send(packet.payload) {
-            Ok(()) => return,
-            Err(TrySendError::Full(_)) => {
-                log_drop(&mut dropped.queue_full, "queue_full", inbound, &key);
-                return;
+    let first = match flows.get_mut(&key) {
+        Some(flow) => {
+            flow.last_packet = Instant::now();
+            match flow.sender.try_send(packet.payload) {
+                Ok(()) => return,
+                Err(TrySendError::Full(_)) => {
+                    log_drop(&mut dropped.queue_full, "queue_full", inbound, &key);
+                    return;
+                }
+                Err(TrySendError::Closed(packet)) => {
+                    flows.remove(&key);
+                    packet
+                }
             }
-            Err(TrySendError::Closed(packet)) => {
-                flows.remove(&key);
-                packet
-            }
-        },
+        }
         None => packet.payload,
     };
-    if flows.len() >= MAX_FLOWS {
-        log_drop(&mut dropped.flow_limit, "flow_limit", inbound, &key);
-        return;
+    let limit = association.flow_limit().map(std::num::NonZeroUsize::get);
+    // A mapping can serve many routed destinations. Bound routing tasks separately.
+    let routing_limit = if association.udp_nat().is_some() {
+        limit.unwrap_or(MAX_FLOWS).saturating_add(MAX_FLOWS)
+    } else {
+        limit.unwrap_or(MAX_FLOWS)
+    };
+    if flows.len() >= routing_limit {
+        if limit.is_none() {
+            log_drop(&mut dropped.flow_limit, "flow_limit", inbound, &key);
+            return;
+        }
+        if let Some(oldest) = flows
+            .iter()
+            .min_by_key(|(_, flow)| flow.last_packet)
+            .map(|(key, _)| key.clone())
+            && let Some(evicted) = flows.remove(&oldest)
+        {
+            evicted.worker.abort();
+        }
     }
     let (sender, queue) = mpsc::channel(QUEUED_PACKETS);
     let flow = Arc::new(Flow {
         key: key.clone(),
         inbound: inbound.clone(),
         association: association.clone(),
+        nat: nat.clone(),
     });
     let state = state.clone();
     let worker = workers.spawn(async move {
@@ -128,7 +167,8 @@ fn enqueue<S: DatagramSession>(
         key,
         ActiveFlow {
             sender,
-            worker: worker.id(),
+            worker,
+            last_packet: Instant::now(),
         },
     );
 }
@@ -155,14 +195,21 @@ impl<S: DatagramSession> Flow<S> {
             pending: vec![first],
             queue,
         };
+        if state.intercepts_dns(&self.inbound, &self.key.destination) {
+            return self
+                .serve_dns(&state.outbounds, sniffer.pending, sniffer.queue)
+                .await;
+        }
         let decision = state
-            .router
             .select(
-                state.outbounds.as_ref(),
-                Some((&self.inbound, self.key.source)),
+                &self.inbound,
+                self.key.source,
                 &self.key.destination,
-                self.association.auth_user(),
-                Network::Udp,
+                MatchContext {
+                    auth_user: self.association.auth_user(),
+                    network: Some(Network::Udp),
+                    ..Default::default()
+                },
                 &mut sniffer,
             )
             .await;
@@ -193,8 +240,9 @@ impl<S: DatagramSession> Flow<S> {
             .index(Some(&selection.outbound))
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "route outbound disappeared"))?;
         let trace = state.outbounds.trace(outbound, Network::Udp);
-        let (upstream, target) =
-            open(&state.outbounds, outbound, &selection, &pending[0], &trace).await?;
+        let (upstream, target) = self
+            .open(&state.outbounds, outbound, &selection, &pending[0], &trace)
+            .await?;
         let flow = super::connections::Flow {
             inbound: &self.inbound,
             inbound_kind: state.inbound_kind(&self.inbound),
@@ -225,6 +273,41 @@ impl<S: DatagramSession> Flow<S> {
         }
     }
 
+    async fn open<'a>(
+        &self,
+        outbounds: &Outbounds,
+        outbound: usize,
+        selection: &'a Selection,
+        first: &[u8],
+        trace: &RouteTrace,
+    ) -> io::Result<(Upstream, &'a Destination)> {
+        let mut error = io::Error::new(io::ErrorKind::NotFound, "no UDP route target");
+        for target in &selection.targets {
+            let result = trace
+                .dial(async {
+                    let path = outbounds.open_udp(outbound, target).await?;
+                    match self.association.udp_nat() {
+                        Some(policy) => self
+                            .nat
+                            .open(&self.key, policy, outbound, trace.revision, path, first)
+                            .await
+                            .map(Upstream::Nat),
+                        None => {
+                            let session = path.connect().await?;
+                            session.send(first).await?;
+                            Ok(Upstream::Session(session))
+                        }
+                    }
+                })
+                .await;
+            match result {
+                Ok(upstream) => return Ok((upstream, target)),
+                Err(failed) => error = failed,
+            }
+        }
+        Err(error)
+    }
+
     async fn reply(&self, packet: &[u8]) -> io::Result<()> {
         // Preserve the client's logical destination across DNS and route overrides.
         self.association
@@ -234,7 +317,7 @@ impl<S: DatagramSession> Flow<S> {
 
     async fn relay(
         &self,
-        upstream: udp::Session,
+        mut upstream: Upstream,
         mut queue: mpsc::Receiver<Vec<u8>>,
         entry: Option<&Registration>,
     ) -> io::Result<()> {
@@ -250,9 +333,9 @@ impl<S: DatagramSession> Flow<S> {
                     if let Some(connection) = entry { connection.upload(packet.len()); }
                 }
                 received = upstream.recv(&mut buffer) => {
-                    let size = received?;
-                    self.reply(&buffer[..size]).await?;
-                    if let Some(connection) = entry { connection.download(size); }
+                    let (source, payload) = received?;
+                    self.association.send(self.key.source, source.as_ref().unwrap_or(&self.key.destination), payload).await?;
+                    if let Some(connection) = entry { connection.download(payload.len()); }
                 }
                 () = &mut idle => return Ok(()),
             }
@@ -314,30 +397,41 @@ impl<S: DatagramSession> Flow<S> {
     }
 }
 
-async fn open<'a>(
-    outbounds: &Outbounds,
-    outbound: usize,
-    selection: &'a Selection,
-    first: &[u8],
-    trace: &RouteTrace,
-) -> io::Result<(udp::Session, &'a Destination)> {
-    let mut error = io::Error::new(io::ErrorKind::NotFound, "no UDP route target");
-    for target in &selection.targets {
-        let result = trace
-            .dial(async {
-                let upstream = outbounds
-                    .open_udp(outbound, target)
-                    .await?
-                    .connect()
-                    .await?;
-                upstream.send(first).await?;
-                Ok(upstream)
-            })
-            .await;
-        match result {
-            Ok(upstream) => return Ok((upstream, target)),
-            Err(failed) => error = failed,
+enum Upstream {
+    Session(udp::Session),
+    Nat(nat::Lease),
+}
+
+impl Upstream {
+    async fn send(&self, bytes: &[u8]) -> io::Result<()> {
+        match self {
+            Self::Session(session) => session.send(bytes).await,
+            Self::Nat(lease) => lease.send(bytes).await,
         }
     }
-    Err(error)
+
+    async fn recv<'a>(
+        &'a mut self,
+        buffer: &'a mut [u8],
+    ) -> io::Result<(Option<Destination>, &'a [u8])> {
+        Ok(match self {
+            Self::Session(session) => {
+                let size = session.recv(buffer).await?;
+                (None, &buffer[..size])
+            }
+            Self::Nat(lease) => {
+                let reply = lease
+                    .replies
+                    .recv()
+                    .await
+                    .ok_or(io::ErrorKind::ConnectionAborted)?;
+                let data = buffer.get_mut(..reply.payload.len()).ok_or(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "UDP NAT response exceeds receive buffer",
+                ))?;
+                data.copy_from_slice(&reply.payload);
+                (Some(reply.source), data)
+            }
+        })
+    }
 }

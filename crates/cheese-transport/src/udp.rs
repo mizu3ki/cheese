@@ -29,6 +29,11 @@ pub trait DatagramDialer: Send + Sync {
 /// An owned proxy association that exchanges complete datagrams with their
 /// addresses. A single receive loop can run alongside sends.
 pub trait Association: Send + Sync + 'static {
+    /// Whether this association may send to multiple destinations.
+    fn supports_multiple_targets(&self) -> bool {
+        false
+    }
+
     /// Sends a complete payload to `target`. Success indicates acceptance by the
     /// local transport or proxy association.
     fn send_to<'a>(&'a self, target: &'a Destination, data: &'a [u8]) -> Open<'a, ()>;
@@ -63,6 +68,9 @@ pub enum DatagramPath {
     Proxy(Box<dyn Association>, Destination),
 }
 impl Association for UdpAssociation {
+    fn supports_multiple_targets(&self) -> bool {
+        true
+    }
     fn send_to<'a>(&'a self, target: &'a Destination, data: &'a [u8]) -> Open<'a, ()> {
         Box::pin(self.send_to(data, target))
     }

@@ -66,25 +66,42 @@ enum NamespaceKind {
     Unshare,
 }
 
+enum Namespace {
+    Existing(PathBuf),
+    Managed(std::sync::Arc<cheese_platform::namespace::Managed>),
+}
+
 fn namespace_paths(
     input: Vec<NamespaceInput>,
-) -> Result<HashMap<PathBuf, PathBuf>, ServiceConfigError> {
+) -> Result<HashMap<PathBuf, Namespace>, ServiceConfigError> {
     let mut paths = HashMap::new();
     for (index, namespace) in input.into_iter().enumerate() {
         let path = format!("network_namespaces[{index}]");
         let tag = input::present(Some(namespace.tag))
             .ok_or_else(|| service::invalid(format!("{path}.tag: expected a nonempty tag")))?;
-        if matches!(namespace.kind, NamespaceKind::Unshare) || namespace.pid_file.is_some() {
+        if !cfg!(target_os = "linux") {
             return Err(service::invalid(format!(
-                "{path}: managed network namespaces are unavailable"
+                "{path}: network namespaces require Linux"
             )));
         }
-        let target = namespace
-            .path
-            .filter(|path| !path.as_os_str().is_empty())
-            .ok_or_else(|| {
-                service::invalid(format!("{path}.path: expected a namespace name or path"))
-            })?;
+        let target = match namespace.kind {
+            NamespaceKind::Default if namespace.pid_file.is_none() => Namespace::Existing(
+                namespace
+                    .path
+                    .filter(|path| !path.as_os_str().is_empty())
+                    .ok_or_else(|| {
+                        service::invalid(format!("{path}.path: expected a namespace name or path"))
+                    })?,
+            ),
+            NamespaceKind::Unshare if namespace.path.is_none() => Namespace::Managed(
+                std::sync::Arc::new(cheese_platform::namespace::Managed::new(namespace.pid_file)),
+            ),
+            _ => {
+                return Err(service::invalid(format!(
+                    "{path}: invalid fields for network namespace type"
+                )));
+            }
+        };
         if paths.insert(PathBuf::from(&tag), target).is_some() {
             return Err(service::invalid(format!(
                 "{path}.tag: duplicate network namespace {tag:?}"
@@ -96,12 +113,15 @@ fn namespace_paths(
 
 fn resolve_namespace(
     socket: &mut cheese_transport::socket::Options,
-    paths: &HashMap<PathBuf, PathBuf>,
+    paths: &HashMap<PathBuf, Namespace>,
 ) {
-    if let Some(path) = socket.namespace.as_mut()
-        && let Some(resolved) = paths.get(path)
-    {
-        path.clone_from(resolved);
+    match socket.namespace.as_ref().and_then(|path| paths.get(path)) {
+        Some(Namespace::Existing(path)) => socket.namespace = Some(path.clone()),
+        Some(Namespace::Managed(namespace)) => {
+            socket.namespace = None;
+            socket.managed_namespace = Some(namespace.clone());
+        }
+        None => {}
     }
 }
 
@@ -112,7 +132,102 @@ struct RouteInput {
     #[serde(flatten)]
     rule_sets: cheese_rules::RuleSetOptions,
     default_domain_resolver: Option<service::ResolverInput>,
+    auto_detect_interface: Option<bool>,
+    find_process: Option<bool>,
+    find_neighbor: Option<bool>,
+    default_interface: Option<String>,
+    default_network_strategy: Option<service::socket::NetworkStrategy>,
+    default_network_type: Option<input::OneOrMany<service::socket::NetworkType>>,
+    default_fallback_network_type: Option<input::OneOrMany<service::socket::NetworkType>>,
+    default_fallback_delay: Option<String>,
+    default_mark: Option<service::socket::Mark>,
     dhcp_lease_files: Option<input::OneOrMany<std::path::PathBuf>>,
+}
+
+impl RouteInput {
+    fn outbound_defaults(
+        &mut self,
+        inbounds: &[InboundConfig],
+    ) -> Result<cheese_transport::socket::Options, ServiceConfigError> {
+        let tun_routes = inbounds.iter().filter_map(|inbound| match &inbound.kind {
+            InboundKind::Tun(tun)
+                if tun.auto_route
+                    && inbound.socket.namespace.is_none()
+                    && inbound.socket.managed_namespace.is_none() =>
+            {
+                Some(tun)
+            }
+            _ => None,
+        });
+        let auto_route = tun_routes.clone().next().is_some();
+        let mut marks = tun_routes
+            .filter(|tun| tun.redirect.enabled)
+            .map(|tun| tun.redirect.output_mark);
+        let auto_redirect_mark = marks.next();
+        if marks.any(|mark| Some(mark) != auto_redirect_mark) {
+            return Err(service::invalid(
+                "root TUN listeners must use the same auto_redirect output mark",
+            ));
+        }
+        let interface = input::present(self.default_interface.clone());
+        let routing_mark = self
+            .default_mark
+            .take()
+            .map(|mark| mark.build("route.default_mark"))
+            .transpose()?
+            .flatten();
+        if routing_mark.is_some() && !cfg!(target_os = "linux") {
+            return Err(service::invalid("route.default_mark requires Linux"));
+        }
+        if let (Some(configured), Some(bypass)) = (routing_mark, auto_redirect_mark)
+            && configured != bypass
+        {
+            return Err(service::invalid(
+                "route.default_mark conflicts with TUN auto_redirect output mark",
+            ));
+        }
+        let network = self.network_defaults()?;
+        if interface.is_some() && network.is_some() {
+            return Err(service::invalid(
+                "route.default_interface conflicts with the default network strategy",
+            ));
+        }
+        let egress = (interface.is_none()
+            && (self.auto_detect_interface.unwrap_or(false) || auto_route))
+            .then(|| std::sync::Arc::new(cheese_platform::Egress::default()));
+        Ok(cheese_transport::socket::Options {
+            interface,
+            routing_mark: routing_mark.or(auto_redirect_mark),
+            egress,
+            network,
+            ..Default::default()
+        })
+    }
+
+    fn network_defaults(
+        &mut self,
+    ) -> Result<Option<cheese_transport::socket::Selection>, ServiceConfigError> {
+        use cheese_transport::socket::{Selection, Strategy};
+        let primary = input::OneOrMany::into_vec(self.default_network_type.take());
+        let fallback = input::OneOrMany::into_vec(self.default_fallback_network_type.take());
+        let delay = service::socket::duration(
+            self.default_fallback_delay.as_deref(),
+            "route",
+            "default_fallback_delay",
+        )?;
+        let strategy = match self.default_network_strategy.take() {
+            Some(strategy) => strategy.into(),
+            None if !fallback.is_empty() => Strategy::Fallback,
+            None if !primary.is_empty() || delay.is_some() => Strategy::Default,
+            None => return Ok(None),
+        };
+        Ok(Some(Selection {
+            strategy,
+            primary: primary.into_iter().map(Into::into).collect(),
+            fallback: fallback.into_iter().map(Into::into).collect(),
+            delay,
+        }))
+    }
 }
 
 /// A configuration object and its original text, including comments.
@@ -126,6 +241,10 @@ pub struct Config {
     route: cheese_rules::RuleSection,
     rule_sets: cheese_rules::RuleSetOptions,
     default_domain_resolver: Option<DomainResolverConfig>,
+    outbound_socket_defaults: cheese_transport::socket::Options,
+    namespaces: HashMap<PathBuf, Namespace>,
+    find_process: bool,
+    find_neighbor: bool,
     cache_file: Option<CacheFile>,
     clash: Option<cheese_control::clash::Options>,
     dns_services: Vec<ResolvedConfig>,
@@ -226,11 +345,13 @@ impl Config {
         for outbound in &mut outbounds {
             resolve_namespace(&mut outbound.socket, &namespaces);
         }
-        let route = input.route.unwrap_or_default();
+        let mut route = input.route.unwrap_or_default();
+        let outbound_socket_defaults = route.outbound_defaults(&inbounds)?;
         let mut dns = input.dns.unwrap_or_default().build()?;
         for (_, server) in &mut dns.servers {
             if let DnsServer::Remote(server) = server {
                 resolve_namespace(&mut server.socket, &namespaces);
+                server.socket.inherit_egress(&outbound_socket_defaults);
             }
         }
         let experimental = input.experimental.unwrap_or_default();
@@ -251,6 +372,10 @@ impl Config {
             dns,
             route: route.rules,
             rule_sets: route.rule_sets,
+            outbound_socket_defaults,
+            namespaces,
+            find_process: route.find_process.unwrap_or_default(),
+            find_neighbor: route.find_neighbor.unwrap_or_default(),
             default_domain_resolver: service::resolver(
                 route.default_domain_resolver,
                 "route.default_domain_resolver",
@@ -261,6 +386,25 @@ impl Config {
             dhcp_lease_files: input::OneOrMany::into_vec(route.dhcp_lease_files),
             rule_sources: tokio::sync::OnceCell::new(),
         })
+    }
+
+    pub(crate) fn force_platform_metadata(&self) -> (bool, bool) {
+        (self.find_process, self.find_neighbor)
+    }
+
+    pub(crate) fn managed_namespaces(
+        &self,
+    ) -> impl Iterator<Item = std::sync::Arc<cheese_platform::namespace::Managed>> + '_ {
+        self.namespaces
+            .values()
+            .filter_map(|namespace| match namespace {
+                Namespace::Existing(_) => None,
+                Namespace::Managed(namespace) => Some(namespace.clone()),
+            })
+    }
+
+    pub(crate) fn outbound_socket_defaults(&self) -> &cheese_transport::socket::Options {
+        &self.outbound_socket_defaults
     }
 
     /// Returns the input text verbatim for parsed configurations, or the
@@ -337,8 +481,19 @@ impl Config {
     pub(crate) fn rule_resources(
         &self,
     ) -> Result<Vec<cheese_rules::ExternalRuleSet<'_>>, cheese_rules::CompileError> {
+        let sets = self.tun_rule_sets().map(String::as_str).collect::<Vec<_>>();
         self.rule_sets
-            .external_sources(&[&self.route, &self.dns.rules])
+            .external_sources_for(&[&self.route, &self.dns.rules], &sets)
+    }
+
+    fn tun_rule_sets(&self) -> impl Iterator<Item = &String> {
+        self.inbounds()
+            .iter()
+            .filter_map(|inbound| match &inbound.kind {
+                InboundKind::Tun(tun) => Some(tun.include_sets.iter().chain(&tun.exclude_sets)),
+                _ => None,
+            })
+            .flatten()
     }
 
     pub(crate) fn rule_definitions(&self) -> RuleDefinitions {
@@ -346,6 +501,7 @@ impl Config {
             route: self.route.clone(),
             dns: self.dns.rules.clone(),
             sets: self.rule_sets.clone(),
+            route_sets: self.tun_rule_sets().cloned().collect(),
         }
     }
 

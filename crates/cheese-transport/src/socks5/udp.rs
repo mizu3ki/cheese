@@ -296,6 +296,9 @@ struct TunneledAssociation {
 }
 
 impl udp::Association for TunneledAssociation {
+    fn supports_multiple_targets(&self) -> bool {
+        true
+    }
     fn send_to<'a>(
         &'a self,
         target: &'a Destination,

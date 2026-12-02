@@ -10,6 +10,8 @@ workspace = true
 logging = ["dep:tracing-subscriber"]
 
 [dependencies]
+cheese-platform = { path = "../cheese-platform" }
+cheese-tun = { path = "../cheese-tun" }
 cheese-control = { path = "../cheese-control" }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 redb = "5"
@@ -25,7 +27,7 @@ cheese-sniff = { path = "../cheese-sniff" }
 cheese-tls = { path = "../cheese-tls" }
 cheese-transport = { path = "../cheese-transport" }
 http = "1"
-ipnet = "2"
+ipnet = { version = "2", features = ["serde"] }
 indexmap = { version = "2", features = ["serde"] }
 base64 = "0.22"
 serde = { version = "1", features = ["derive"] }

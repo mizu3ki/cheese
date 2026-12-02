@@ -44,7 +44,15 @@ fn shutdown_signal() -> io::Result<impl Future<Output = io::Result<()>>> {
     })
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 fn shutdown_signal() -> io::Result<impl Future<Output = io::Result<()>>> {
-    Ok(tokio::signal::ctrl_c())
+    let mut interrupt = tokio::signal::windows::ctrl_c()?;
+    let mut terminate = tokio::signal::windows::ctrl_break()?;
+    Ok(async move {
+        tokio::select! {
+            _ = interrupt.recv() => {},
+            _ = terminate.recv() => {},
+        }
+        Ok(())
+    })
 }

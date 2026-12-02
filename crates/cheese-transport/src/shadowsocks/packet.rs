@@ -386,6 +386,9 @@ impl ClientSession {
 }
 
 impl Association for ClientSession {
+    fn supports_multiple_targets(&self) -> bool {
+        true
+    }
     fn send_to<'a>(&'a self, target: &'a Destination, data: &'a [u8]) -> Open<'a, ()> {
         Box::pin(async move {
             let key = self.keys.key();

@@ -10,7 +10,7 @@ struct Change {
 }
 
 impl SystemProxy {
-    pub fn enable(mut address: SocketAddr) -> io::Result<Self> {
+    pub fn enable(mut address: SocketAddr, socks: bool) -> io::Result<Self> {
         if address.ip().is_unspecified() {
             address.set_ip(if address.is_ipv4() {
                 std::net::Ipv4Addr::LOCALHOST.into()
@@ -21,7 +21,7 @@ impl SystemProxy {
         let mut proxy = Self {
             changes: Vec::new(),
         };
-        proxy.configure(address)?;
+        proxy.configure(address, socks)?;
         Ok(proxy)
     }
 
@@ -36,10 +36,13 @@ impl SystemProxy {
     }
 
     #[cfg(target_os = "linux")]
-    fn configure(&mut self, address: SocketAddr) -> io::Result<()> {
+    fn configure(&mut self, address: SocketAddr, socks: bool) -> io::Result<()> {
         let host = format!("'{}'", address.ip());
         let port = address.port().to_string();
-        for scheme in ["http", "https"] {
+        for scheme in ["http", "https"]
+            .into_iter()
+            .chain(socks.then_some("socks"))
+        {
             let schema = format!("org.gnome.system.proxy.{scheme}");
             self.gsetting(&schema, "host", &host)?;
             self.gsetting(&schema, "port", &port)?;
@@ -60,7 +63,7 @@ impl SystemProxy {
     }
 
     #[cfg(target_os = "macos")]
-    fn configure(&mut self, address: SocketAddr) -> io::Result<()> {
+    fn configure(&mut self, address: SocketAddr, socks: bool) -> io::Result<()> {
         let interface = command("/sbin/route", &["-n", "get", "default"])?;
         let interface = interface
             .lines()
@@ -87,7 +90,10 @@ impl SystemProxy {
             .ok_or_else(|| io::Error::other("default interface has no system proxy service"))?;
         let host = address.ip().to_string();
         let port = address.port().to_string();
-        for scheme in ["webproxy", "securewebproxy"] {
+        for scheme in ["webproxy", "securewebproxy"]
+            .into_iter()
+            .chain(socks.then_some("socksfirewallproxy"))
+        {
             let tool = "/usr/sbin/networksetup";
             let get = format!("-get{scheme}");
             let set = format!("-set{scheme}");
@@ -121,7 +127,7 @@ impl SystemProxy {
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    fn configure(&mut self, _: SocketAddr) -> io::Result<()> {
+    fn configure(&mut self, _: SocketAddr, _: bool) -> io::Result<()> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "set_system_proxy is unavailable on this platform",

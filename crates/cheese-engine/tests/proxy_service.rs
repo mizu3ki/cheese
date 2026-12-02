@@ -35,7 +35,11 @@ impl Proxy {
             }"#,
         )
         .unwrap();
-        let service = Service::bind(&config).await.unwrap();
+        Self::bind(&config).await
+    }
+
+    async fn bind(config: &Config) -> Self {
+        let service = Service::bind(config).await.unwrap();
         let listen = service.local_addr().unwrap();
         let (stop, shutdown) = oneshot::channel();
         let task = spawn_local(service.run_until(async {
@@ -100,6 +104,55 @@ async fn rebind_udp(address: SocketAddr) -> UdpSocket {
     })
     .await
     .unwrap_or_else(|_| panic!("UDP address {address} still bound after control closed"))
+}
+
+#[tokio::test]
+async fn mixed_negotiates_socks_and_http_on_one_listener() {
+    LocalSet::new()
+        .run_until(timeout(DEADLINE, async {
+            let config = Config::parse(r#"{"inbounds":[{"type":"mixed","tag":"mixed"}]}"#).unwrap();
+            let proxy = Proxy::bind(&config).await;
+            let upstream = TcpListener::bind(LOOPBACK).await.unwrap();
+            let destination = ipv4(upstream.local_addr().unwrap());
+            let (mut socks, _) = socks_command(proxy.listen, 1, destination).await;
+            let (mut origin, _) = upstream.accept().await.unwrap();
+            origin.write_all(b"socks").await.unwrap();
+            let mut payload = [0; 5];
+            socks.read_exact(&mut payload).await.unwrap();
+            assert_eq!(&payload, b"socks");
+
+            let mut legacy = TcpStream::connect(proxy.listen).await.unwrap();
+            let mut request = vec![4, 1];
+            request.extend(destination.port().to_be_bytes());
+            request.extend(destination.ip().octets());
+            request.push(0);
+            legacy.write_all(&request).await.unwrap();
+            let mut reply = [0; 8];
+            legacy.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply[..2], &[0, 90]);
+            let (mut origin, _) = upstream.accept().await.unwrap();
+            origin.write_all(b"v4").await.unwrap();
+            let mut payload = [0; 2];
+            legacy.read_exact(&mut payload).await.unwrap();
+            assert_eq!(&payload, b"v4");
+
+            let mut http = TcpStream::connect(proxy.listen).await.unwrap();
+            let request = format!("CONNECT {destination} HTTP/1.1\r\nHost: {destination}\r\n\r\n");
+            http.write_all(request.as_bytes()).await.unwrap();
+            let mut reply = Vec::new();
+            while !reply.ends_with(b"\r\n\r\n") {
+                reply.push(http.read_u8().await.unwrap());
+            }
+            assert!(std::str::from_utf8(&reply).unwrap().contains(" 200 "));
+            let (mut origin, _) = upstream.accept().await.unwrap();
+            http.write_all(b"http").await.unwrap();
+            let mut payload = [0; 4];
+            origin.read_exact(&mut payload).await.unwrap();
+            assert_eq!(&payload, b"http");
+            proxy.stop().await;
+        }))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

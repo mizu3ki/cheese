@@ -11,11 +11,21 @@ use socket2::{Domain, Protocol, Socket, TcpKeepalive, Type};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
 mod network;
+/// Original-destination lookup for redirected TCP.
+pub mod redirect;
+/// Transparent UDP association support.
+#[cfg(target_os = "linux")]
+pub mod tproxy;
 pub use network::{InterfaceType, Selection, Strategy};
 
 /// Settings applied before an operating system socket is bound or connected.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Options {
+    /// Allow transparent IPv4 and IPv6 binding and receive UDP original destinations on Linux.
+    pub transparent: bool,
+    /// Shared uplink policy for connections that do not explicitly bind an interface.
+    pub egress: Option<std::sync::Arc<cheese_platform::Egress>>,
+
     /// Optional interface that must carry traffic for this socket.
     pub interface: Option<String>,
     /// Linux routing mark used by policy routing.
@@ -24,6 +34,8 @@ pub struct Options {
     pub reuse_address: bool,
     /// Linux network namespace name or absolute path.
     pub namespace: Option<PathBuf>,
+    /// A managed Linux namespace whose holder supplies the socket namespace at runtime.
+    pub managed_namespace: Option<std::sync::Arc<cheese_platform::namespace::Managed>>,
     /// Disable TCP keepalive probes.
     pub disable_tcp_keep_alive: bool,
     /// Idle period before sending the first TCP keepalive probe.
@@ -51,6 +63,24 @@ pub struct Options {
 }
 
 impl Options {
+    /// Inherits the global interface policy and mark where the dialer did not override them.
+    pub fn inherit_egress(&mut self, defaults: &Self) {
+        if self.interface.is_none() && self.namespace.is_none() && self.managed_namespace.is_none()
+        {
+            if self.network.is_none()
+                && self.inet4_bind_address.is_none()
+                && self.inet6_bind_address.is_none()
+            {
+                self.interface.clone_from(&defaults.interface);
+                self.network.clone_from(&defaults.network);
+            }
+            self.egress.clone_from(&defaults.egress);
+        }
+        if self.routing_mark.is_none() {
+            self.routing_mark = defaults.routing_mark;
+        }
+    }
+
     /// Computes the local socket address for an outbound path to this peer.
     pub fn source_address(&self, peer: SocketAddr) -> SocketAddr {
         let ip = match peer.ip() {
@@ -83,7 +113,7 @@ impl Options {
         let Some(selection) = &self.network else {
             return self.connect_on_interface(address).await;
         };
-        let candidates = selection.candidates(address)?;
+        let candidates = selection.candidates(address, self.egress.as_deref())?;
         let connect = |interface| async move {
             let options = Self {
                 interface: Some(interface),
@@ -122,6 +152,7 @@ impl Options {
     async fn connect_on_interface(&self, address: SocketAddr) -> io::Result<TcpStream> {
         let (socket, pending) = self.in_namespace(move || {
             let socket = self.tcp(address, false)?;
+            self.bind_egress(&socket, address)?;
             let local = self.source_address(address);
             if !local.ip().is_unspecified() || self.bind_address_no_port {
                 socket.bind(&local.into())?;
@@ -143,6 +174,22 @@ impl Options {
         Ok(stream)
     }
 
+    /// Identifies peer-dependent interface bindings for reusable UDP sockets.
+    pub fn udp_egress(&self, peer: SocketAddr) -> io::Result<(Option<u32>, Vec<String>)> {
+        if let Some(selection) = &self.network {
+            let candidates = selection.candidates(peer, self.egress.as_deref())?;
+            return Ok((None, candidates.into_iter().map(|(name, _)| name).collect()));
+        }
+        if self.interface.is_none()
+            && self.namespace.is_none()
+            && self.managed_namespace.is_none()
+            && let Some(egress) = &self.egress
+        {
+            return Ok((egress.interface_for(peer)?, Vec::new()));
+        }
+        Ok((None, Vec::new()))
+    }
+
     /// Binds a Tokio UDP socket.
     pub fn bind_udp(&self, address: SocketAddr) -> io::Result<UdpSocket> {
         UdpSocket::from_std(self.bind_std_udp(address)?)
@@ -160,15 +207,15 @@ impl Options {
         peer: SocketAddr,
     ) -> io::Result<std::net::UdpSocket> {
         let Some(selection) = &self.network else {
-            return self.bind_std_udp(local);
+            return self.bind_udp_socket(local, Some(peer));
         };
         let mut last = io::Error::new(io::ErrorKind::NotFound, "no usable UDP interface");
-        for (interface, _) in selection.candidates(peer)? {
+        for (interface, _) in selection.candidates(peer, self.egress.as_deref())? {
             let options = Self {
                 interface: Some(interface),
                 ..self.clone()
             };
-            match options.bind_std_udp(local) {
+            match options.bind_udp_socket(local, Some(peer)) {
                 Ok(socket) => return Ok(socket),
                 Err(error) => last = error,
             }
@@ -178,6 +225,14 @@ impl Options {
 
     /// Binds a nonblocking UDP socket for a caller such as the QUIC runtime.
     pub fn bind_std_udp(&self, address: SocketAddr) -> io::Result<std::net::UdpSocket> {
+        self.bind_udp_socket(address, None)
+    }
+
+    fn bind_udp_socket(
+        &self,
+        address: SocketAddr,
+        peer: Option<SocketAddr>,
+    ) -> io::Result<std::net::UdpSocket> {
         self.in_namespace(move || {
             let socket = Socket::new(
                 Domain::for_address(address),
@@ -185,6 +240,12 @@ impl Options {
                 Some(Protocol::UDP),
             )?;
             self.common(&socket, address)?;
+            if let Some(peer) = peer {
+                self.bind_egress(&socket, peer)?;
+            }
+            if self.transparent {
+                transparent(&socket, address, true)?;
+            }
             if let Some(fragment) = self.udp_fragment {
                 udp_fragment(&socket, address, fragment)?;
             }
@@ -197,6 +258,9 @@ impl Options {
         let domain = Domain::for_address(address);
         let socket = tcp_socket(domain, self.tcp_multi_path)?;
         self.common(&socket, address)?;
+        if self.transparent {
+            transparent(&socket, address, false)?;
+        }
         #[cfg(unix)]
         if listen && !self.reuse_address {
             socket.set_reuse_address(true)?;
@@ -222,10 +286,21 @@ impl Options {
         Ok(socket)
     }
 
+    fn bind_egress(&self, socket: &Socket, peer: SocketAddr) -> io::Result<()> {
+        if self.interface.is_none()
+            && self.namespace.is_none()
+            && self.managed_namespace.is_none()
+            && let Some(egress) = &self.egress
+        {
+            egress.bind(socket, peer)?;
+        }
+        Ok(())
+    }
+
     fn common(&self, socket: &Socket, address: SocketAddr) -> io::Result<()> {
         socket.set_nonblocking(true)?;
         if let Some(interface) = &self.interface {
-            bind_interface(socket, address, interface)?;
+            cheese_platform::bind_interface(socket, address, interface)?;
         }
         if let Some(mark) = self.routing_mark {
             routing_mark(socket, mark)?;
@@ -241,45 +316,20 @@ impl Options {
         Ok(())
     }
 
+    /// Resolves the network namespace path, starting a configured managed namespace if needed.
+    pub fn namespace_path(&self) -> io::Result<Option<PathBuf>> {
+        if let Some(namespace) = &self.managed_namespace {
+            return namespace.start().map(Some);
+        }
+        Ok(self.namespace.clone())
+    }
+
     fn in_namespace<T: Send>(&self, f: impl FnOnce() -> io::Result<T> + Send) -> io::Result<T> {
-        match &self.namespace {
+        match self.namespace_path()? {
             None => f(),
-            Some(namespace) => in_namespace(namespace, f),
+            Some(namespace) => cheese_platform::namespace::enter(&namespace, f),
         }
     }
-}
-
-#[cfg(target_os = "linux")]
-fn in_namespace<T: Send>(
-    namespace: &std::path::Path,
-    f: impl FnOnce() -> io::Result<T> + Send,
-) -> io::Result<T> {
-    let path = if namespace.is_absolute() {
-        namespace.to_owned()
-    } else {
-        std::path::Path::new("/var/run/netns").join(namespace)
-    };
-    let fd = std::fs::File::open(path)?;
-    // Only this disposable OS thread changes namespace. Tokio workers never switch.
-    std::thread::scope(|scope| {
-        std::thread::Builder::new()
-            .name("cheese-netns".into())
-            .spawn_scoped(scope, move || {
-                use std::os::fd::AsRawFd;
-                // SAFETY: fd remains open and identifies the requested network namespace.
-                if unsafe { libc::setns(fd.as_raw_fd(), libc::CLONE_NEWNET) } == -1 {
-                    return Err(io::Error::last_os_error());
-                }
-                f()
-            })?
-            .join()
-            .unwrap_or_else(|error| std::panic::resume_unwind(error))
-    })
-}
-
-#[cfg(not(target_os = "linux"))]
-fn in_namespace<T>(_: &std::path::Path, _: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
-    Err(unsupported("netns"))
 }
 
 fn tcp_socket(domain: Domain, multipath: bool) -> io::Result<Socket> {
@@ -311,23 +361,13 @@ fn in_progress(error: &io::Error) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn bind_interface(socket: &Socket, _: SocketAddr, interface: &str) -> io::Result<()> {
-    socket.bind_device(Some(interface.as_bytes()))
+fn transparent(socket: &Socket, address: SocketAddr, udp: bool) -> io::Result<()> {
+    tproxy::configure(socket, address.is_ipv6(), udp)
 }
-#[cfg(any(target_os = "macos", target_os = "ios"))]
-fn bind_interface(socket: &Socket, address: SocketAddr, interface: &str) -> io::Result<()> {
-    let index = nix::net::if_::if_nametoindex(interface)
-        .map_err(io::Error::from)
-        .map(std::num::NonZeroU32::new)?;
-    if address.is_ipv4() {
-        socket.bind_device_by_index_v4(index)
-    } else {
-        socket.bind_device_by_index_v6(index)
-    }
-}
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios")))]
-fn bind_interface(_: &Socket, _: SocketAddr, _: &str) -> io::Result<()> {
-    Err(unsupported("bind_interface"))
+
+#[cfg(not(target_os = "linux"))]
+fn transparent(_: &Socket, _: SocketAddr, _: bool) -> io::Result<()> {
+    Err(unsupported("tproxy"))
 }
 
 #[cfg(target_os = "linux")]

@@ -22,6 +22,7 @@ mod sip003;
 pub(super) mod socket;
 mod trojan;
 mod tuic;
+mod tun;
 pub use group::{GroupConfig, UrlTestConfig};
 pub use hysteria2::{Hysteria2Inbound, Hysteria2Outbound};
 pub(crate) use ntp::NtpConfig;
@@ -80,6 +81,28 @@ pub enum InboundKind {
         /// Direct the local desktop system proxy to this listener while running.
         set_system_proxy: bool,
     },
+    /// HTTP, SOCKS4 and SOCKS5 proxy sharing a TCP listener.
+    Mixed {
+        /// Accepted users. An empty list permits anonymous clients.
+        users: Vec<Credentials>,
+        /// Optional server TLS for both protocols.
+        tls: Option<Box<InboundTlsConfig>>,
+        /// Direct the local desktop system proxy to this listener while running.
+        set_system_proxy: bool,
+    },
+    /// A TCP listener using the destination recovered from OS NAT state.
+    Redirect,
+    /// A Linux transparent listener preserving original TCP and UDP destinations.
+    Tproxy {
+        /// Networks on which the transparent listener accepts packets.
+        network: Socks5Network,
+        /// Number of recent UDP flows to retain.
+        limit: std::num::NonZeroUsize,
+        /// Outbound association sharing and remote reply admission policies.
+        nat: cheese_transport::inbound::UdpNat,
+    },
+    /// IP traffic received on a platform TUN interface.
+    Tun(Box<cheese_tun::Options>),
     /// Hysteria 2 over QUIC with its required TLS and server settings.
     Hysteria2(Box<Hysteria2Inbound>),
     /// TUIC v5 over QUIC with TLS and per-user credentials.
@@ -98,6 +121,10 @@ impl InboundKind {
             Self::Direct { .. } => "direct",
             Self::Socks(_) => "socks",
             Self::Http { .. } => "http",
+            Self::Mixed { .. } => "mixed",
+            Self::Tun(_) => "tun",
+            Self::Redirect => "redirect",
+            Self::Tproxy { .. } => "tproxy",
             Self::Hysteria2(_) => "hysteria2",
             Self::Tuic(_) => "tuic",
             Self::Trojan(_) => "trojan",
@@ -135,6 +162,8 @@ pub type OutboundTlsConfig = trojan::ClientTls;
 pub enum OutboundKind {
     /// Open a system-backed path to the destination without a proxy hop.
     Direct,
+    /// Route full packets from a TUN into the native forwarding path.
+    Bridge(cheese_tun::bridge::Options),
     /// Manually select the member used for new streams and datagrams.
     Selector {
         /// Members and interruption behavior.
@@ -217,6 +246,7 @@ impl OutboundKind {
     pub(crate) const fn display_name(&self) -> &'static str {
         match self {
             Self::Direct => "Direct",
+            Self::Bridge(_) => "Bridge",
             Self::Selector { .. } => "Selector",
             Self::UrlTest { .. } => "URLTest",
             Self::Socks5 { .. } => "SOCKS",
@@ -287,11 +317,46 @@ enum InboundProtocol {
         #[serde(rename = "domain_resolver")]
         _domain_resolver: Option<ResolverInput>,
     },
+    Mixed {
+        users: Option<Vec<AuthInput>>,
+        tls: Option<Box<proxy_tls::ServerTlsInput>>,
+        set_system_proxy: Option<bool>,
+        #[serde(rename = "domain_resolver")]
+        _domain_resolver: Option<ResolverInput>,
+    },
+    Tun(Box<tun::Input>),
+    Redirect {},
+    Tproxy(TproxyInput),
     Hysteria2(Box<hysteria2::InboundInput>),
     Tuic(Box<tuic::InboundInput>),
     Trojan(Box<trojan::InboundInput>),
     Shadowsocks(Box<shadowsocks::InboundInput>),
     Dns(Box<super::dns::InboundDnsInput>),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TproxyInput {
+    network: Option<OneOrMany<NetworkInput>>,
+    udp_nat_max: Option<usize>,
+    udp_mapping: Option<cheese_transport::inbound::NatBehavior>,
+    udp_filtering: Option<cheese_transport::inbound::NatBehavior>,
+}
+
+impl TproxyInput {
+    fn build(self, path: &str) -> DecodeResult<InboundKind> {
+        if !cfg!(target_os = "linux") {
+            return Err(invalid(format!("{path}: tproxy requires Linux")));
+        }
+        Ok(InboundKind::Tproxy {
+            network: network_value(self.network),
+            limit: tun::nat_limit(self.udp_nat_max),
+            nat: cheese_transport::inbound::UdpNat {
+                mapping: self.udp_mapping.unwrap_or_default(),
+                filtering: self.udp_filtering.unwrap_or_default(),
+            },
+        })
+    }
 }
 
 impl InboundInput {
@@ -307,20 +372,7 @@ impl InboundInput {
                 network,
                 override_address,
                 override_port,
-            } => {
-                let override_address = present(override_address);
-                if override_address
-                    .as_ref()
-                    .is_some_and(|host| host.contains('\0'))
-                {
-                    return Err(invalid(format!("{path}.override_address: invalid host")));
-                }
-                InboundKind::Direct {
-                    network: network_value(network),
-                    override_address,
-                    override_port: override_port.filter(|port| *port != 0),
-                }
-            }
+            } => direct_kind(network, override_address, override_port, &path)?,
             InboundProtocol::Socks { users, .. } => {
                 InboundKind::Socks(auth_users(users, &path, Credentials::validate_socks5)?)
             }
@@ -332,11 +384,30 @@ impl InboundInput {
             } => InboundKind::Http {
                 set_system_proxy: set_system_proxy.unwrap_or(false),
                 users: auth_users(users, &path, Credentials::validate_http_basic)?,
-                tls: tls
-                    .filter(|tls| tls.enabled == Some(true))
-                    .map(|tls| http_inbound_tls(*tls, &path).map(Box::new))
-                    .transpose()?,
+                tls: proxy_inbound_tls(tls, &path)?,
             },
+            InboundProtocol::Mixed {
+                users,
+                tls,
+                set_system_proxy,
+                ..
+            } => InboundKind::Mixed {
+                users: auth_users(users, &path, validate_mixed_user)?,
+                tls: proxy_inbound_tls(tls, &path)?,
+                set_system_proxy: set_system_proxy.unwrap_or(false),
+            },
+            InboundProtocol::Redirect {} => redirect_kind(&path)?,
+            InboundProtocol::Tproxy(options) => options.build(&path)?,
+            InboundProtocol::Tun(options)
+                if self.listen.is_none() && self.listen_port.is_none() =>
+            {
+                InboundKind::Tun(Box::new(options.build(&path, udp_timeout)?))
+            }
+            InboundProtocol::Tun(_) => {
+                return Err(invalid(format!(
+                    "{path}: TUN uses address instead of listen or listen_port"
+                )));
+            }
             InboundProtocol::Hysteria2(options) => {
                 InboundKind::Hysteria2(Box::new(options.build(&path, udp_timeout)?))
             }
@@ -365,6 +436,48 @@ impl InboundInput {
     }
 }
 
+fn proxy_inbound_tls(
+    tls: Option<Box<proxy_tls::ServerTlsInput>>,
+    path: &str,
+) -> DecodeResult<Option<Box<InboundTlsConfig>>> {
+    tls.filter(|tls| tls.enabled == Some(true))
+        .map(|tls| http_inbound_tls(*tls, path).map(Box::new))
+        .transpose()
+}
+
+fn validate_mixed_user(credentials: &Credentials) -> std::io::Result<()> {
+    credentials.validate_socks5()?;
+    credentials.validate_http_basic()
+}
+
+fn direct_kind(
+    network: Option<OneOrMany<NetworkInput>>,
+    override_address: Option<String>,
+    override_port: Option<u16>,
+    path: &str,
+) -> DecodeResult<InboundKind> {
+    let override_address = present(override_address);
+    if override_address
+        .as_ref()
+        .is_some_and(|host| host.contains('\0'))
+    {
+        return Err(invalid(format!("{path}.override_address: invalid host")));
+    }
+    Ok(InboundKind::Direct {
+        network: network_value(network),
+        override_address,
+        override_port: override_port.filter(|port| *port != 0),
+    })
+}
+
+fn redirect_kind(path: &str) -> DecodeResult<InboundKind> {
+    if cfg!(any(target_os = "linux", target_os = "macos")) {
+        Ok(InboundKind::Redirect)
+    } else {
+        Err(invalid(format!("{path}: redirect requires Linux or macOS")))
+    }
+}
+
 #[derive(Deserialize)]
 pub(super) struct OutboundInput {
     tag: Option<String>,
@@ -385,6 +498,7 @@ enum OutboundProtocol {
         #[serde(flatten)]
         extra: Unsupported,
     },
+    Bridge(BridgeInput),
     Selector(group::SelectorInput),
     #[serde(rename = "urltest")]
     UrlTest(group::UrlTestInput),
@@ -416,9 +530,55 @@ enum OutboundProtocol {
     Tuic(Box<tuic::OutboundInput>),
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BridgeInput {
+    interface: Option<String>,
+    bridge_name: Option<String>,
+    iproute2_table_index: Option<u32>,
+    iproute2_rule_index: Option<u32>,
+}
+
+impl BridgeInput {
+    fn build(self, path: &str) -> DecodeResult<cheese_tun::bridge::Options> {
+        if !cfg!(any(
+            target_os = "linux",
+            target_os = "macos",
+            all(windows, target_arch = "x86_64")
+        )) {
+            return Err(invalid(format!(
+                "{path}: bridge requires Linux, macOS or Windows AMD64"
+            )));
+        }
+        if !cfg!(target_os = "linux")
+            && (self.iproute2_table_index.is_some() || self.iproute2_rule_index.is_some())
+        {
+            return Err(invalid(format!("{path}: iproute2 options require Linux")));
+        }
+        if self
+            .iproute2_table_index
+            .is_some_and(|table| matches!(table, 0 | 253..=255))
+            || self
+                .iproute2_rule_index
+                .is_some_and(|index| !(1..9000).contains(&index))
+        {
+            return Err(invalid(format!(
+                "{path}: invalid bridge routing table or priority"
+            )));
+        }
+        Ok(cheese_tun::bridge::Options {
+            interface: present(self.interface),
+            name: present(self.bridge_name),
+            table: self.iproute2_table_index,
+            priority: self.iproute2_rule_index,
+        })
+    }
+}
+
 impl OutboundProtocol {
     fn build(self, path: &str) -> DecodeResult<OutboundKind> {
         Ok(match self {
+            Self::Bridge(options) => OutboundKind::Bridge(options.build(path)?),
             Self::Direct { extra } => {
                 reject_extra(extra, path)?;
                 OutboundKind::Direct

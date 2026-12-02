@@ -204,7 +204,7 @@ impl Refresh {
     pub async fn run(
         mut self,
         fetch: impl AsyncFn(Option<String>, String) -> io::Result<Vec<u8>>,
-        mut publish: impl FnMut(RuleProgram, RuleProgram),
+        mut publish: impl FnMut(RuleProgram, RuleProgram, AddressSets),
     ) -> io::Result<()> {
         loop {
             let Some((index, (source, next))) = self
@@ -223,11 +223,11 @@ impl Refresh {
                 .and_then(|updated| replace(&mut self.sources, &self.definitions, index, updated));
             *next = Instant::now() + source.interval;
             match result {
-                Ok(Some((route, dns))) => {
+                Ok(Some((route, dns, prefixes))) => {
                     if let Some(cache) = &self.cache {
                         source.persist(cache, &self.sources[index]).await;
                     }
-                    publish(route, dns);
+                    publish(route, dns, prefixes);
                 }
                 Ok(None) => {}
                 Err(error) => tracing::warn!(tag = %source.tag, %error, "rule-set refresh failed"),
@@ -236,10 +236,12 @@ impl Refresh {
     }
 }
 
-fn compile(
-    definitions: &RuleDefinitions,
-    sources: &[LoadedRuleSet],
-) -> io::Result<(RuleProgram, RuleProgram)> {
+/// Destination prefixes extracted from named rule sets.
+pub type AddressSets = std::collections::HashMap<String, Vec<ipnet::IpNet>>;
+
+type Compiled = (RuleProgram, RuleProgram, AddressSets);
+
+fn compile(definitions: &RuleDefinitions, sources: &[LoadedRuleSet]) -> io::Result<Compiled> {
     let route = compile_rule_program(
         &definitions.route,
         &definitions.sets,
@@ -249,7 +251,8 @@ fn compile(
     .map_err(invalid)?;
     let dns = compile_rule_program(&definitions.dns, &definitions.sets, RuleKind::Dns, sources)
         .map_err(invalid)?;
-    Ok((route, dns))
+    let prefixes = definitions.address_sets(sources).map_err(invalid)?;
+    Ok((route, dns, prefixes))
 }
 
 fn replace(
@@ -257,7 +260,7 @@ fn replace(
     definitions: &RuleDefinitions,
     index: usize,
     source: LoadedRuleSet,
-) -> io::Result<Option<(RuleProgram, RuleProgram)>> {
+) -> io::Result<Option<Compiled>> {
     if sources[index] == source {
         return Ok(None);
     }
@@ -275,6 +278,19 @@ pub struct RuleDefinitions {
     pub dns: crate::RuleSection,
     /// Named rule-set definitions.
     pub sets: crate::RuleSetOptions,
+    /// Additional named sets used by operating-system capture routes.
+    pub route_sets: Vec<String>,
+}
+
+impl RuleDefinitions {
+    /// Loads route-address sets from the compiled definitions and current source data.
+    pub fn address_sets(
+        &self,
+        loaded: &[LoadedRuleSet],
+    ) -> Result<AddressSets, crate::CompileError> {
+        self.sets
+            .address_sets(&self.route_sets, &source_contents(loaded))
+    }
 }
 
 /// Compiles a rule program using the supplied external rule-set contents.
@@ -284,14 +300,17 @@ pub fn compile_rule_program(
     kind: crate::RuleKind,
     sources: &[LoadedRuleSet],
 ) -> Result<crate::RuleProgram, crate::CompileError> {
-    let sources: Vec<_> = sources
+    crate::RuleProgram::from_rules(rules, definitions, kind, &source_contents(sources))
+}
+
+fn source_contents(sources: &[LoadedRuleSet]) -> Vec<(&str, crate::RuleSetSource<'_>)> {
+    sources
         .iter()
         .map(|source| match source {
             LoadedRuleSet::Source(tag, text) => (tag.as_str(), crate::RuleSetSource::Json(text)),
             LoadedRuleSet::Binary(tag, data) => (tag.as_str(), crate::RuleSetSource::Srs(data)),
         })
-        .collect();
-    crate::RuleProgram::from_rules(rules, definitions, kind, &sources)
+        .collect()
 }
 
 #[derive(Clone, PartialEq)]

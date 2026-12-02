@@ -461,6 +461,9 @@ struct UdpSession {
 }
 
 impl udp::Association for UdpSession {
+    fn supports_multiple_targets(&self) -> bool {
+        true
+    }
     fn send_to<'a>(
         &'a self,
         target: &'a Destination,

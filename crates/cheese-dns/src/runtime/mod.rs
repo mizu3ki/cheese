@@ -83,6 +83,7 @@ pub struct DnsRuntime {
     exchange: ExchangeOptions,
     platform: platform::Registry,
     neighbors: Arc<platform::Neighbors>,
+    fallback_local: Arc<platform::Local>,
 }
 
 impl DnsRuntime {
@@ -118,6 +119,13 @@ impl DnsRuntime {
         if fake_ips.next().is_some() {
             return Err(invalid("only one FakeIP DNS server is supported"));
         }
+        let fallback_local = Arc::new(platform::Local::new(
+            false,
+            Vec::new(),
+            neighbors.clone(),
+            None,
+            platform.service().map(|(config, _)| config.address),
+        ));
         let rejected = cache_config::open_rejected(&config)?;
         let runtime = Self {
             policy: RwLock::new(Arc::new(
@@ -134,6 +142,7 @@ impl DnsRuntime {
             exchange: config.exchange,
             platform,
             neighbors,
+            fallback_local,
         };
         if let Some(resolver) = &runtime.default_resolver {
             runtime.validate_tag(&resolver.server)?;
@@ -221,7 +230,7 @@ impl DnsRuntime {
                 tracing::debug!(upstream = tag, "DNS upstream unavailable");
                 return Err(invalid(format!("DNS server not found: {tag:?}")));
             }
-            return Ok(self.system_resolver());
+            return Ok(self.system_resolver(outbounds));
         };
         tracing::debug!(
             upstream = selected_tag,
@@ -276,24 +285,41 @@ impl DnsRuntime {
         })
     }
 
-    fn system_resolver(&self) -> Resolver {
+    fn system_resolver(&self, outbounds: &dyn NetworkContext) -> Resolver {
         tracing::debug!(
             upstream = "local",
             transport = "local",
             "DNS upstream selected"
         );
-        let local = Arc::new(platform::Local::new(
-            false,
-            Vec::new(),
-            self.neighbors.clone(),
-            None,
-            self.platform.service().map(|(config, _)| config.address),
-        ));
+        let local = self.fallback_local.clone();
+        let outbounds = outbounds.share();
+        let resolver = Resolver::with_exchange_deadline(move |query, deadline| {
+            let local = local.clone();
+            let outbounds = outbounds.clone();
+            Box::pin(async move {
+                local
+                    .exchange(&query, deadline, Some(outbounds.as_ref()))
+                    .await
+            })
+        });
         self.cached(
-            local.resolver(),
+            resolver,
             "local",
             DNS_PATH.try_with(Vec::is_empty).unwrap_or(true),
         )
+    }
+
+    /// Captures system nameservers before installing DNS on a TUN interface.
+    pub async fn preserve_system_path(&self, socket: Arc<cheese_transport::socket::Options>) {
+        if self.servers.is_empty() {
+            self.fallback_local.preserve(socket).await;
+        } else {
+            for (_, server) in &self.servers {
+                if let Server::Local(local) = server {
+                    local.preserve(socket.clone()).await;
+                }
+            }
+        }
     }
 
     fn cached(&self, resolver: Resolver, tag: &str, coalesce: bool) -> Resolver {
@@ -506,6 +532,12 @@ impl DnsRuntime {
                 )
                 .await
         }
+    }
+
+    /// Looks up the source hostname and link-layer address using the local neighbor cache.
+    pub async fn neighbor(&self, ip: std::net::IpAddr) -> (Option<String>, Option<String>) {
+        let peer = self.neighbors.peer(ip).await;
+        (peer.name, peer.mac)
     }
 
     /// Applies the DNS rules and exchanges a query with the selected upstream.

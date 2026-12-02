@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+cheese-platform = { path = "../cheese-platform" }
 cheese-multiplex = { path = "../cheese-multiplex" }
 cheese-v2ray = { path = "../cheese-v2ray" }
 async-compression = { version = "0.4", features = ["gzip", "tokio"] }

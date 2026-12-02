@@ -83,6 +83,8 @@ pub struct Selection {
     pub targets: Vec<Destination>,
     /// Description of the terminal rule, if a rule selected the outbound.
     pub rule: Option<String>,
+    /// Executable path associated with the source socket when available.
+    pub process_path: Option<String>,
 }
 
 fn invalid(message: &'static str) -> io::Error {
@@ -112,6 +114,45 @@ impl Router {
         self.rules.read().unwrap().has_action(action)
     }
 
+    /// Reports which host metadata the current rules can match.
+    pub fn platform_needs(&self) -> cheese_rules::PlatformNeeds {
+        self.rules.read().unwrap().platform_needs()
+    }
+
+    /// Evaluates rules that can be resolved from the packet before interception.
+    pub fn pre_match(&self, context: &MatchContext<'_>) -> Option<ActionKind> {
+        let rules = self.rules.read().unwrap().clone();
+        let mut cursor = rules.cursor();
+        let mut candidate = context.clone();
+        let original = (
+            candidate.destination_ip,
+            candidate.destination_domain,
+            candidate.destination_port,
+        );
+        let mut resolved = Vec::new();
+        loop {
+            match cursor.advance(&candidate) {
+                Some(Step::Match { action, .. }) => match action.kind() {
+                    ActionKind::RouteOptions => {
+                        apply_options(action, &mut candidate, &mut resolved).ok()?
+                    }
+                    ActionKind::Bypass => {
+                        apply_options(action, &mut candidate, &mut resolved).ok()?;
+                        let target = (
+                            candidate.destination_ip,
+                            candidate.destination_domain,
+                            candidate.destination_port,
+                        );
+                        return (target == original).then_some(ActionKind::Bypass);
+                    }
+                    ActionKind::Reject => return Some(ActionKind::Reject),
+                    _ => return None,
+                },
+                _ => return None,
+            }
+        }
+    }
+
     /// Evaluates routing rules and returns the terminal action.
     pub async fn select(
         &self,
@@ -122,11 +163,35 @@ impl Router {
         network: Network,
         sniffer: &mut impl Sniffer,
     ) -> Result<RouteDecision, RouteError> {
+        self.select_with_context(
+            outbounds,
+            inbound,
+            destination,
+            MatchContext {
+                auth_user,
+                network: Some(network),
+                ..Default::default()
+            },
+            sniffer,
+        )
+        .await
+    }
+
+    /// Evaluates routing rules using process and network metadata supplied by the caller.
+    pub async fn select_with_context(
+        &self,
+        outbounds: &impl NetworkContext,
+        inbound: Option<(&str, SocketAddr)>,
+        destination: &Destination,
+        supplied: MatchContext<'_>,
+        sniffer: &mut impl Sniffer,
+    ) -> Result<RouteDecision, RouteError> {
+        let network = supplied.network.clone().unwrap_or(Network::Tcp);
         let (fake_domain, reverse_domain) = destination_domains(outbounds, destination)?;
         let mut context = match_context(
             inbound,
             destination,
-            auth_user,
+            supplied,
             network.clone(),
             fake_domain.as_deref(),
             reverse_domain.as_deref(),
@@ -231,6 +296,7 @@ async fn selection(
         outbound: outbound.to_owned(),
         targets,
         rule: None,
+        process_path: context.process.path.map(str::to_owned),
     })
 }
 
@@ -332,7 +398,7 @@ fn destination_domains(
 fn match_context<'a>(
     inbound: Option<(&'a str, SocketAddr)>,
     destination: &'a Destination,
-    auth_user: Option<&'a str>,
+    supplied: MatchContext<'a>,
     network: Network,
     fake_domain: Option<&'a str>,
     reverse_domain: Option<&'a str>,
@@ -344,7 +410,7 @@ fn match_context<'a>(
     };
     MatchContext {
         inbound: inbound.map(|(tag, _)| tag),
-        auth_user,
+        auth_user: supplied.auth_user,
         source_ip: inbound.map(|(_, peer)| peer.ip()),
         source_port: inbound.map_or(0, |(_, peer)| peer.port()),
         network: Some(network),
@@ -352,7 +418,7 @@ fn match_context<'a>(
         domain: reverse_domain,
         destination_domain,
         destination_port,
-        ..Default::default()
+        ..supplied
     }
 }
 

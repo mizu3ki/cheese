@@ -20,6 +20,9 @@ pub(super) fn outbound(stream: Session, target: Destination, header: Bytes) -> u
 }
 
 impl udp::Association for PacketIo {
+    fn supports_multiple_targets(&self) -> bool {
+        true
+    }
     fn send_to<'a>(
         &'a self,
         target: &'a Destination,

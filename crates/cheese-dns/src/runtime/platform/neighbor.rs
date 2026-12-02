@@ -89,6 +89,17 @@ impl Neighbors {
                 }
             }
         }
+        if let Ok(neighbors) = tokio::task::spawn_blocking(cheese_platform::neighbor::entries).await
+        {
+            for (ip, mac) in neighbors {
+                let mac = mac
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<Vec<_>>()
+                    .join(":");
+                peers.entry(ip).or_default().mac = Some(mac);
+            }
+        }
         peers
     }
 }

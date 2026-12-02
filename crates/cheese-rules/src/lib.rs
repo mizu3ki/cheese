@@ -26,7 +26,7 @@ pub use dns_response::{DnsRecord, DnsResponse, PredefinedResponse};
 pub use dns_scheduler::{DnsCursor, DnsDecision, DnsQueryId, DnsStep};
 pub use fields::{DnsQueryType, Network};
 use matcher::Matcher;
-pub use metadata::{Interface, InterfaceKind, NetworkMetadata, ProcessMetadata};
+pub use metadata::{Interface, InterfaceKind, NetworkMetadata, PlatformNeeds, ProcessMetadata};
 use options::RuleInput;
 pub use options::{RuleSection, RuleSetOptions};
 use rule_set::RuleSets;
@@ -118,6 +118,7 @@ pub struct RuleProgram {
     legacy_dns: bool,
     kind: RuleKind,
     has_race: bool,
+    platform_needs: PlatformNeeds,
 }
 
 /// Display information for one rule in a compiled program.
@@ -147,6 +148,11 @@ impl RuleProgram {
     /// Checks whether any rule in the program has the requested action kind.
     pub fn has_action(&self, kind: ActionKind) -> bool {
         self.rules.iter().any(|rule| rule.action.kind() == kind)
+    }
+
+    /// Reports which platform metadata is referenced by this rule program.
+    pub fn platform_needs(&self) -> PlatformNeeds {
+        self.platform_needs
     }
 
     /// Compiles one rule list. Unsupported rule features produce a compile error
@@ -210,6 +216,10 @@ impl RuleProgram {
         }
         let legacy_dns = kind == RuleKind::Dns && dns_response::legacy_mode(&rules)?;
         let has_race = kind == RuleKind::Dns && rules.iter().any(|rule| rule.action.is_race());
+        let mut platform_needs = PlatformNeeds::default();
+        for rule in &rules {
+            rule.matcher.platform_needs(&mut platform_needs);
+        }
         tracing::debug!(section, rules = rules.len(), "compiled rule program");
         Ok(Self {
             rules,
@@ -217,6 +227,7 @@ impl RuleProgram {
             legacy_dns,
             kind,
             has_race,
+            platform_needs,
         })
     }
 

@@ -6,10 +6,7 @@ use std::{
 };
 
 use crate::{Message, ResponseCode};
-use nix::{
-    ifaddrs::getifaddrs,
-    net::if_::{InterfaceFlags, if_nametoindex},
-};
+use cheese_platform::network::Snapshot;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::{
     net::UdpSocket,
@@ -23,33 +20,25 @@ use super::response;
 struct Interface {
     name: String,
     address: IpAddr,
+    index: u32,
 }
 
 fn interfaces() -> io::Result<Vec<Interface>> {
-    let mut result = Vec::new();
-    for entry in getifaddrs()? {
-        if !entry
-            .flags
-            .contains(InterfaceFlags::IFF_UP | InterfaceFlags::IFF_MULTICAST)
-            || entry.flags.contains(InterfaceFlags::IFF_LOOPBACK)
-        {
-            continue;
-        }
-        let Some(address) = entry.address else {
-            continue;
-        };
-        let address = address
-            .as_sockaddr_in()
-            .map(|address| address.ip().into())
-            .or_else(|| address.as_sockaddr_in6().map(|address| address.ip().into()));
-        if let Some(address) = address {
-            result.push(Interface {
-                name: entry.interface_name,
-                address,
-            });
-        }
-    }
-    Ok(result)
+    Ok(Snapshot::read(false)?
+        .interfaces
+        .into_iter()
+        .filter(|interface| interface.up && interface.multicast && !interface.loopback)
+        .flat_map(|interface| {
+            interface
+                .addresses
+                .into_iter()
+                .map(move |address| Interface {
+                    name: interface.name.clone(),
+                    index: interface.index,
+                    address: address.addr(),
+                })
+        })
+        .collect())
 }
 
 pub(in crate::runtime) struct Dhcp {
@@ -135,30 +124,18 @@ impl Dhcp {
 }
 
 fn default_interface() -> Option<String> {
-    #[cfg(target_os = "linux")]
-    {
-        let routes = std::fs::read_to_string("/proc/net/route").ok()?;
-        routes.lines().skip(1).find_map(|line| {
-            let mut words = line.split_whitespace();
-            let interface = words.next()?;
-            (words.next()? == "00000000").then(|| interface.to_owned())
-        })
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        None
-    }
+    Snapshot::read(false)
+        .ok()?
+        .default_interface(false)
+        .map(|interface| interface.name.clone())
 }
 
 async fn discover(interface: &str, address: Ipv4Addr) -> io::Result<Offer> {
-    let mac = getifaddrs()?
-        .filter(|entry| entry.interface_name == interface)
-        .filter_map(|entry| {
-            entry
-                .address
-                .and_then(|address| address.as_link_addr().and_then(|link| link.addr()))
-        })
-        .next()
+    let mac = Snapshot::read(false)?
+        .interfaces
+        .iter()
+        .find(|entry| entry.name == interface)
+        .and_then(|entry| entry.mac)
         .ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
@@ -169,10 +146,7 @@ async fn discover(interface: &str, address: Ipv4Addr) -> io::Result<Offer> {
     socket.set_reuse_address(true)?;
     socket.set_broadcast(true)?;
     socket.set_nonblocking(true)?;
-    #[cfg(target_os = "linux")]
-    socket.bind_device(Some(interface.as_bytes()))?;
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    socket.bind_device_by_index_v4(std::num::NonZeroU32::new(if_nametoindex(interface)?))?;
+    cheese_platform::bind_interface(&socket, SocketAddr::from((address, 0)), interface)?;
     let bind_ip = if cfg!(target_os = "linux") {
         Ipv4Addr::BROADCAST
     } else {
@@ -379,7 +353,7 @@ fn multicast_socket(interface: &Interface) -> io::Result<(UdpSocket, SocketAddr)
             ((address, 0).into(), ([224, 0, 0, 251], 5353).into())
         }
         IpAddr::V6(address) => {
-            let scope = if_nametoindex(interface.name.as_str())?;
+            let scope = interface.index;
             socket.set_multicast_if_v6(scope)?;
             socket.set_multicast_hops_v6(255)?;
             let group = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0xfb);

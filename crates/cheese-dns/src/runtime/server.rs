@@ -210,6 +210,7 @@ pub(super) async fn classic_exchange(
     target: SocketAddr,
     query: &Message,
     deadline: Instant,
+    socket: Option<Arc<cheese_transport::socket::Options>>,
 ) -> io::Result<Message> {
     Remote {
         protocol: Protocol::Udp,
@@ -218,7 +219,7 @@ pub(super) async fn classic_exchange(
         detour: None,
         outbound: index,
         bootstrap: None,
-        socket: Arc::default(),
+        socket: socket.unwrap_or_default(),
         connect_timeout: None,
     }
     .exchange_candidates(outbounds, &[Destination::Ip(target)], query, deadline)

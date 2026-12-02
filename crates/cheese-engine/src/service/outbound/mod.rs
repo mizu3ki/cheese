@@ -189,6 +189,34 @@ fn build_dns(
     )
 }
 
+fn resolve_detours(
+    configs: &[OutboundConfig],
+    tags: &HashMap<&str, usize>,
+) -> io::Result<Vec<Option<usize>>> {
+    configs
+        .iter()
+        .enumerate()
+        .map(|(index, outbound)| {
+            let Some(tag) = outbound.detour.as_deref() else {
+                return Ok(None);
+            };
+            if matches!(
+                outbound.kind,
+                OutboundKind::Direct | OutboundKind::Bridge(_)
+            ) {
+                return Err(invalid(format!(
+                    "outbounds[{index}].detour: native outbounds cannot use a detour"
+                )));
+            }
+            tags.get(tag).copied().map(Some).ok_or_else(|| {
+                invalid(format!(
+                    "outbounds[{index}].detour: outbound {tag:?} not found"
+                ))
+            })
+        })
+        .collect()
+}
+
 impl Outbounds {
     pub fn new(configs: Vec<OutboundConfig>, config: Option<&Config>) -> io::Result<Self> {
         Self::with_dialer(
@@ -225,6 +253,10 @@ impl Outbounds {
         dialer: Arc<D>,
         bootstrap: bool,
     ) -> io::Result<Self> {
+        let socket = config
+            .map(Config::outbound_socket_defaults)
+            .cloned()
+            .unwrap_or_default();
         let mut dns = config
             .map(|config| build_dns(config, clock.clone(), bootstrap))
             .transpose()?;
@@ -234,9 +266,12 @@ impl Outbounds {
                 kind: OutboundKind::Direct,
                 detour: None,
                 domain_resolver: None,
-                socket: Default::default(),
+                socket: socket.clone(),
                 connect_timeout: None,
             });
+        }
+        for config in &mut configs {
+            config.socket.inherit_egress(&socket);
         }
         let mut tags = HashMap::new();
         for (index, outbound) in configs.iter().enumerate() {
@@ -247,25 +282,7 @@ impl Outbounds {
                 )));
             }
         }
-        let detours = configs
-            .iter()
-            .enumerate()
-            .map(|(index, outbound)| {
-                let Some(tag) = outbound.detour.as_deref() else {
-                    return Ok(None);
-                };
-                if matches!(outbound.kind, OutboundKind::Direct) {
-                    return Err(invalid(format!(
-                        "outbounds[{index}].detour: direct cannot use a detour"
-                    )));
-                }
-                tags.get(tag).copied().map(Some).ok_or_else(|| {
-                    invalid(format!(
-                        "outbounds[{index}].detour: outbound {tag:?} not found"
-                    ))
-                })
-            })
-            .collect::<io::Result<Vec<_>>>()?;
+        let detours = resolve_detours(&configs, &tags)?;
         let members = configs
             .iter()
             .map(|outbound| {
@@ -298,6 +315,7 @@ impl Outbounds {
                 dns: dns.map(Arc::new),
                 clock,
                 default,
+                socket,
                 store,
                 mode,
             },
@@ -307,6 +325,17 @@ impl Outbounds {
 
     pub(super) fn mode(&self) -> Option<&Mode> {
         self.0.mode.as_ref()
+    }
+
+    pub(super) async fn preserve_system_dns(&self, options: &cheese_transport::socket::Options) {
+        if let Some(dns) = &self.0.dns {
+            dns.preserve_system_path(Arc::new(options.clone())).await;
+        }
+    }
+
+    pub(super) fn echo_socket(&self, tag: &str) -> Option<Arc<cheese_transport::socket::Options>> {
+        let index = self.index(Some(tag))?;
+        self.0.entries[index].direct_socket()
     }
 
     pub(super) fn reset_connections(&self) {
@@ -455,6 +484,13 @@ impl Outbounds {
 
     pub fn reverse_domain(&self, address: IpAddr) -> Option<String> {
         self.0.dns.as_ref()?.reverse_domain(address)
+    }
+
+    pub(super) async fn neighbor(&self, ip: std::net::IpAddr) -> (Option<String>, Option<String>) {
+        match &self.0.dns {
+            Some(dns) => dns.neighbor(ip).await,
+            None => (None, None),
+        }
     }
 
     pub async fn answer_dns(

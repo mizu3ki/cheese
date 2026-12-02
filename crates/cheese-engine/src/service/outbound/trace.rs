@@ -19,7 +19,7 @@ pub(in crate::service) struct RouteTrace {
     pub(in crate::service) chains: Vec<String>,
     pub(in crate::service) tokens: Vec<CancellationToken>,
     choices: Vec<(ChoiceKey, Choice)>,
-    revision: u64,
+    pub(in crate::service) revision: u64,
 }
 
 impl RouteTrace {

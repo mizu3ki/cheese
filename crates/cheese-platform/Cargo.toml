@@ -1,0 +1,30 @@
+[package]
+name = "cheese-platform"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+getifaddrs = "0.6"
+ipnet = "2"
+routex = "0.3"
+socket2 = { version = "0.6", features = ["all"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_NetworkManagement_WiFi",
+    "Win32_Networking_WinInet",
+    "Win32_Networking_WinSock",
+    "Win32_System_IO",
+    "Win32_Security",
+    "Win32_System_Threading",
+] }
+
+[lints]
+workspace = true

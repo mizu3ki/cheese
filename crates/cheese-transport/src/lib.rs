@@ -26,3 +26,6 @@ pub mod tuic;
 pub mod udp;
 pub mod uot;
 pub mod v2ray;
+
+/// Shared HTTP and SOCKS inbound negotiation.
+pub mod mixed;

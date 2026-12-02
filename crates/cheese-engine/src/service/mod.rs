@@ -8,6 +8,7 @@ mod fetch;
 mod inbound;
 mod ntp;
 mod outbound;
+mod platform;
 mod router;
 mod rule_sources;
 mod session;
@@ -27,7 +28,7 @@ use tokio::{
     task::JoinSet,
 };
 
-use crate::config::Config;
+use crate::config::{Config, InboundKind};
 use cheese_router::{RouteDecision, RouteError, Router};
 use inbound::Inbound;
 pub use inbound::InboundHandler;
@@ -62,14 +63,66 @@ pub struct Service {
     state: Arc<State>,
     ntp: Option<ntp::Service>,
     rule_refresh: Option<cheese_rules::sources::Refresh>,
+    egress: Option<Arc<cheese_platform::Egress>>,
+    _namespaces: Namespaces,
+    tun_routes: Vec<TunRoutes>,
     clash: Option<cheese_control::clash::Server>,
+}
+
+struct TunRoutes {
+    include: Vec<String>,
+    exclude: Vec<String>,
+    sender: watch::Sender<cheese_tun::RoutePrefixes>,
+}
+
+impl TunRoutes {
+    fn prefixes(
+        include: &[String],
+        exclude: &[String],
+        sets: &cheese_rules::sources::AddressSets,
+    ) -> cheese_tun::RoutePrefixes {
+        let read = |tags: &[String]| {
+            tags.iter()
+                .filter_map(|tag| sets.get(tag))
+                .flatten()
+                .copied()
+                .collect()
+        };
+        cheese_tun::RoutePrefixes {
+            include: read(include),
+            exclude: read(exclude),
+        }
+    }
+}
+
+struct Namespaces(Vec<Arc<cheese_platform::namespace::Managed>>);
+
+impl Namespaces {
+    fn start(config: &Config) -> io::Result<Self> {
+        let namespaces = Self(config.managed_namespaces().collect());
+        for namespace in &namespaces.0 {
+            namespace.start()?;
+        }
+        Ok(namespaces)
+    }
+}
+
+impl Drop for Namespaces {
+    fn drop(&mut self) {
+        for namespace in &self.0 {
+            namespace.stop();
+        }
+    }
 }
 
 struct State {
     router: Router,
+    platform: platform::Platform,
+    bridges: HashMap<String, Arc<cheese_tun::bridge::Bridge>>,
     outbounds: Arc<Outbounds>,
     inbound_detours: HashMap<Arc<str>, Arc<inbound::InboundSettings>>,
     inbound_kinds: HashMap<String, &'static str>,
+    tun_dns: HashMap<String, (cheese_tun::Dns, Vec<ipnet::IpNet>)>,
     control: Option<control::Control>,
 }
 
@@ -95,12 +148,18 @@ impl Service {
         dialer: D,
     ) -> io::Result<Self> {
         let options = config.service_config().map_err(invalid)?;
+        let namespaces = Namespaces::start(config)?;
+        let egress = config.outbound_socket_defaults().egress.clone();
+        if let Some(egress) = &egress {
+            egress.refresh()?;
+        }
         rule_sources::prepare(config).await?;
         let mut ntp = config.ntp().cloned().map(ntp::Service::new);
         let clock = ntp.as_ref().map(ntp::Service::time_provider);
         let dialer = Arc::new(dialer);
         let outbounds =
             Outbounds::with_dialer(options.outbounds, Some(config), clock.clone(), dialer)?;
+        preserve_system_dns(config, &outbounds).await;
         if let Some(ntp) = &mut ntp {
             ntp.bind(&outbounds)?;
         }
@@ -111,11 +170,23 @@ impl Service {
             .iter()
             .map(|inbound| (inbound.tag.clone(), inbound.kind.name()))
             .collect();
+        let tun_dns = tun_dns_options(&options.inbounds);
         let detours = inbound_detour_indexes(&options.inbounds)?;
-        let mut inbounds = Vec::with_capacity(options.inbounds.len());
-        for inbound in options.inbounds {
-            inbounds.push(Inbound::bind(inbound, clock.clone()).await?);
+        let bridges = bind_bridges(config)?;
+        let (inbounds, tun_routes) = bind_inbounds(config, options.inbounds, clock).await?;
+        if let Some(egress) = &egress {
+            for name in inbounds.iter().filter_map(Inbound::interface_name) {
+                egress.exclude_interface(name);
+            }
         }
+        let platform = platform::Platform::new(
+            config.force_platform_metadata(),
+            inbounds
+                .iter()
+                .filter_map(Inbound::interface_name)
+                .map(str::to_owned)
+                .collect(),
+        );
         let inbound_detours = detours
             .into_iter()
             .map(|(source, target)| {
@@ -133,12 +204,18 @@ impl Service {
             inbounds,
             ntp,
             clash,
+            egress,
+            _namespaces: namespaces,
+            tun_routes,
             rule_refresh: rule_sources::refresh(config)?,
             state: Arc::new(State {
                 inbound_detours,
                 inbound_kinds,
+                tun_dns,
                 control: control::Control::new(config),
                 router: Router::new(rules),
+                platform,
+                bridges,
                 outbounds: Arc::new(outbounds),
             }),
         })
@@ -201,6 +278,17 @@ impl Service {
                 let _ = stopped.changed().await;
             }));
         }
+        for bridge in self.state.bridges.values() {
+            let bridge = bridge.clone();
+            let mut stopped = signal.clone();
+            listeners.spawn(async move {
+                bridge
+                    .serve(async {
+                        let _ = stopped.changed().await;
+                    })
+                    .await
+            });
+        }
         outbounds.start_groups(&mut listeners, signal.clone());
         outbounds.spawn_dns_services(&mut listeners, signal.clone());
         let refresh_rules = async {
@@ -210,7 +298,14 @@ impl Service {
                         async |tag, url| {
                             fetch::download_rule_set(outbounds.clone(), tag, url).await
                         },
-                        |route, dns| {
+                        |route, dns, addresses| {
+                            for routes in &self.tun_routes {
+                                routes.sender.send_replace(TunRoutes::prefixes(
+                                    &routes.include,
+                                    &routes.exclude,
+                                    &addresses,
+                                ));
+                            }
                             self.state.router.replace_rules(route);
                             outbounds.replace_dns_rules(dns);
                         },
@@ -225,11 +320,13 @@ impl Service {
             }
             std::future::pending::<io::Result<()>>().await
         };
+        let monitor = monitor_egress(self.egress.as_deref(), outbounds);
         let mut result = tokio::select! {
             result = &mut shutdown => result,
             Some(result) = listeners.join_next() => result.map_err(io::Error::other).flatten(),
             result = synchronize => result,
             result = refresh_rules => result,
+            result = monitor => result,
         };
         tracing::info!("proxy service stopping");
         // Dropping the sender wakes all listener tasks so each can close its clients.
@@ -240,6 +337,109 @@ impl Service {
         outbounds.shutdown_dns().await;
         result
     }
+}
+
+fn tun_dns_options(
+    inbounds: &[crate::config::InboundConfig],
+) -> HashMap<String, (cheese_tun::Dns, Vec<ipnet::IpNet>)> {
+    inbounds
+        .iter()
+        .filter_map(|inbound| match &inbound.kind {
+            InboundKind::Tun(tun) => Some((
+                inbound.tag.clone(),
+                (tun.dns.clone(), tun.addresses.clone()),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+async fn preserve_system_dns(config: &Config, outbounds: &Outbounds) {
+    if config.inbounds().iter().any(|inbound| {
+        matches!(&inbound.kind, InboundKind::Tun(tun) if tun.dns.mode != cheese_tun::DnsMode::Disabled)
+            && inbound.socket.namespace.is_none() && inbound.socket.managed_namespace.is_none()
+    }) {
+        outbounds.preserve_system_dns(config.outbound_socket_defaults()).await;
+    }
+}
+
+fn bind_bridges(config: &Config) -> io::Result<HashMap<String, Arc<cheese_tun::bridge::Bridge>>> {
+    config
+        .outbounds()
+        .iter()
+        .filter_map(|outbound| match &outbound.kind {
+            crate::config::OutboundKind::Bridge(options) => Some((&outbound.tag, options)),
+            _ => None,
+        })
+        .enumerate()
+        .map(|(index, (tag, options))| {
+            let bridge =
+                cheese_tun::bridge::Bridge::bind(options, index as u32).map_err(|error| {
+                    io::Error::new(error.kind(), format!("bind bridge {tag:?}: {error}"))
+                })?;
+            Ok((tag.clone(), Arc::new(bridge)))
+        })
+        .collect()
+}
+
+async fn bind_inbounds(
+    config: &Config,
+    configured: Vec<crate::config::InboundConfig>,
+    clock: Option<Arc<dyn cheese_tls::TimeProvider>>,
+) -> io::Result<(Vec<Inbound>, Vec<TunRoutes>)> {
+    let sets = config
+        .rule_definitions()
+        .address_sets(
+            config
+                .rule_sources()
+                .get()
+                .map(Vec::as_slice)
+                .unwrap_or_default(),
+        )
+        .map_err(invalid)?;
+    let mut inbounds = Vec::with_capacity(configured.len());
+    let mut tun_routes = Vec::new();
+    for inbound in configured {
+        let updates = match &inbound.kind {
+            InboundKind::Tun(tun)
+                if !tun.include_sets.is_empty() || !tun.exclude_sets.is_empty() =>
+            {
+                let (sender, updates) = watch::channel(TunRoutes::prefixes(
+                    &tun.include_sets,
+                    &tun.exclude_sets,
+                    &sets,
+                ));
+                tun_routes.push(TunRoutes {
+                    include: tun.include_sets.clone(),
+                    exclude: tun.exclude_sets.clone(),
+                    sender,
+                });
+                Some(updates)
+            }
+            _ => None,
+        };
+        inbounds.push(Inbound::bind(inbound, clock.clone(), updates).await?);
+    }
+    Ok((inbounds, tun_routes))
+}
+
+async fn monitor_egress(
+    egress: Option<&cheese_platform::Egress>,
+    outbounds: &Outbounds,
+) -> io::Result<()> {
+    if let Some(egress) = egress {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            match egress.refresh() {
+                Ok(true) => outbounds.reset_connections(),
+                Ok(false) => {}
+                Err(error) => tracing::debug!(%error, "refresh default uplink"),
+            }
+        }
+    }
+    std::future::pending().await
 }
 
 fn validate_clash(config: &Config, outbounds: &Outbounds) -> io::Result<()> {
@@ -376,21 +576,32 @@ impl State {
         request: &ConnectRequest,
         sniffer: &mut impl Sniffer,
     ) -> Result<RouteDecision, ConnectError> {
-        self.router
-            .select(
-                self.outbounds.as_ref(),
-                Some((inbound_tag, peer)),
-                &request.destination,
-                request.auth_user.as_deref(),
-                Network::Tcp,
-                sniffer,
-            )
-            .await
-            .map_err(|error| match error {
-                RouteError::Rejected => ConnectError::Rejected,
-                RouteError::Unavailable => ConnectError::Unavailable,
-                RouteError::Resolve(error) => ConnectError::Dial(error),
-            })
+        self.select(
+            inbound_tag,
+            peer,
+            &request.destination,
+            cheese_rules::MatchContext {
+                auth_user: request.auth_user.as_deref(),
+                network: Some(Network::Tcp),
+                ..Default::default()
+            },
+            sniffer,
+        )
+        .await
+        .map_err(|error| match error {
+            RouteError::Rejected => ConnectError::Rejected,
+            RouteError::Unavailable => ConnectError::Unavailable,
+            RouteError::Resolve(error) => ConnectError::Dial(error),
+        })
+    }
+
+    fn intercepts_dns(&self, inbound: &str, destination: &Destination) -> bool {
+        let Destination::Ip(destination) = destination else {
+            return false;
+        };
+        self.tun_dns
+            .get(inbound)
+            .is_some_and(|(dns, addresses)| dns.intercepts(addresses, *destination))
     }
 
     async fn connect_route(

@@ -25,30 +25,37 @@ pub(in crate::config) struct SocketInput {
 
 #[derive(Deserialize)]
 #[serde(untagged)]
-enum Mark {
+pub(in crate::config) enum Mark {
     Number(u32),
     Text(String),
 }
 
+impl Mark {
+    pub(in crate::config) fn build(self, field: &str) -> DecodeResult<Option<u32>> {
+        let mark = match self {
+            Self::Number(mark) => mark,
+            Self::Text(text) => {
+                let result = match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+                    Some(hex) => u32::from_str_radix(hex, 16),
+                    None => text.parse(),
+                };
+                result.map_err(|_| invalid(format!("{field}: expected a 32-bit mark")))?
+            }
+        };
+        Ok((mark != 0).then_some(mark))
+    }
+}
+
 impl SocketInput {
     pub(in crate::config) fn build(self, path: &str) -> DecodeResult<Options> {
-        let mark =
-            match self.routing_mark {
-                None => None,
-                Some(Mark::Number(mark)) => Some(mark),
-                Some(Mark::Text(text)) => {
-                    let result = match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
-                        Some(hex) => u32::from_str_radix(hex, 16),
-                        None => text.parse(),
-                    };
-                    Some(result.map_err(|_| {
-                        invalid(format!("{path}.routing_mark: expected a 32-bit mark"))
-                    })?)
-                }
-            };
+        let mark = self
+            .routing_mark
+            .map(|mark| mark.build(&format!("{path}.routing_mark")))
+            .transpose()?
+            .flatten();
         Ok(Options {
             interface: crate::config::input::present(self.bind_interface),
-            routing_mark: mark.filter(|mark| *mark != 0),
+            routing_mark: mark,
             reuse_address: self.reuse_addr.unwrap_or(false),
             namespace: self.netns.filter(|path| !path.as_os_str().is_empty()),
             disable_tcp_keep_alive: self.disable_tcp_keep_alive.unwrap_or(false),
@@ -81,7 +88,7 @@ pub(in crate::config) struct DialInput {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
-enum NetworkStrategy {
+pub(in crate::config) enum NetworkStrategy {
     Default,
     Hybrid,
     Fallback,
@@ -99,7 +106,7 @@ impl From<NetworkStrategy> for cheese_transport::socket::Strategy {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
-enum NetworkType {
+pub(in crate::config) enum NetworkType {
     Wifi,
     Ethernet,
     Cellular,
@@ -180,7 +187,7 @@ impl UdpTimeout {
     }
 }
 
-pub(super) fn duration(
+pub(in crate::config) fn duration(
     value: Option<&str>,
     path: &str,
     field: &str,

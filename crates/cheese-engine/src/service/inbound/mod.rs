@@ -19,7 +19,10 @@ use crate::config::{
 };
 
 mod direct;
+#[cfg(not(windows))]
 mod system_proxy;
+#[cfg(windows)]
+use cheese_platform as system_proxy;
 
 pub(super) enum Inbound {
     Tcp(TcpInbound),
@@ -29,6 +32,12 @@ pub(super) enum Inbound {
         tag: Arc<str>,
     },
     Quic(QuicInbound),
+    Tun {
+        device: Box<cheese_tun::Inbound>,
+        tag: Arc<str>,
+        updates: Option<watch::Receiver<cheese_tun::RoutePrefixes>>,
+        root: bool,
+    },
 }
 
 pub(super) struct TcpUdpInbound {
@@ -40,6 +49,8 @@ pub(super) struct TcpUdpInbound {
 
 enum UdpProtocol {
     Direct(direct::Association),
+    #[cfg(target_os = "linux")]
+    Tproxy(cheese_transport::socket::tproxy::Association),
     Shadowsocks {
         socket: tokio::net::UdpSocket,
         server: shadowsocks::Inbound,
@@ -101,6 +112,9 @@ pub(super) struct InboundSettings {
 }
 
 enum TcpProtocol {
+    Redirect,
+    #[cfg(target_os = "linux")]
+    Tproxy,
     Direct(direct::Target),
     Socks(
         Vec<Credentials>,
@@ -108,6 +122,13 @@ enum TcpProtocol {
         Option<std::time::Duration>,
     ),
     Http(Vec<Credentials>, Option<Server>, bool),
+    Mixed {
+        users: Vec<Credentials>,
+        socket: Box<cheese_transport::socket::Options>,
+        timeout: Option<std::time::Duration>,
+        tls: Option<Server>,
+        set_system_proxy: bool,
+    },
     Trojan(Box<TrojanTcp>),
     Shadowsocks(
         shadowsocks::Inbound,
@@ -120,8 +141,12 @@ impl TcpProtocol {
     fn name(&self) -> &'static str {
         match self {
             Self::Direct(_) => "direct",
+            Self::Redirect => "redirect",
+            #[cfg(target_os = "linux")]
+            Self::Tproxy => "tproxy",
             Self::Socks(..) => "socks",
             Self::Http(..) => "http",
+            Self::Mixed { .. } => "mixed",
             Self::Trojan(_) => "trojan",
             Self::Shadowsocks(..) => "shadowsocks",
         }
@@ -140,19 +165,14 @@ impl InboundSettings {
             let connect = |request| handler.connect_tcp(peer, request);
             match &self.protocol {
                 TcpProtocol::Direct(target) => {
-                    let destination = target.destination(local);
-                    let mut client = client;
-                    let mut remote = match connect(ConnectRequest {
-                        destination,
-                        auth_user: None,
-                    })
-                    .await
-                    {
-                        Ok(stream) => stream,
-                        Err(ConnectError::Dial(error)) => return Err(error),
-                        Err(_) => return Ok(()),
-                    };
-                    tcp::relay(&mut client, &mut remote).await
+                    forward_tcp(client, target.destination(local), connect).await
+                }
+                TcpProtocol::Redirect => {
+                    forward_tcp(client, tcp::Destination::Ip(local), connect).await
+                }
+                #[cfg(target_os = "linux")]
+                TcpProtocol::Tproxy => {
+                    forward_tcp(client, tcp::Destination::Ip(local), connect).await
                 }
                 TcpProtocol::Socks(users, socket, timeout) => {
                     socks5::serve_stream(client, local, peer, users, handler, socket, *timeout)
@@ -161,6 +181,19 @@ impl InboundSettings {
                 TcpProtocol::Http(users, tls, _) => {
                     let (stream, _) = accept_stream(client, tls.as_ref()).await?;
                     http::serve_with_auth(stream, users, connect).await
+                }
+                TcpProtocol::Mixed {
+                    users,
+                    socket,
+                    timeout,
+                    tls,
+                    ..
+                } => {
+                    let (client, _) = accept_stream(client, tls.as_ref()).await?;
+                    cheese_transport::mixed::serve(
+                        client, local, peer, users, handler, socket, *timeout,
+                    )
+                    .await
                 }
                 TcpProtocol::Trojan(trojan) => trojan.serve(client, peer, handler).await,
                 TcpProtocol::Shadowsocks(server, idle, mux) => {
@@ -171,6 +204,24 @@ impl InboundSettings {
             }
         })
     }
+}
+
+async fn forward_tcp<F: Future<Output = Result<Session, ConnectError>>>(
+    mut client: Session,
+    destination: tcp::Destination,
+    connect: impl FnOnce(ConnectRequest) -> F,
+) -> io::Result<()> {
+    let mut remote = match connect(ConnectRequest {
+        destination,
+        auth_user: None,
+    })
+    .await
+    {
+        Ok(stream) => stream,
+        Err(ConnectError::Dial(error)) => return Err(error),
+        Err(_) => return Ok(()),
+    };
+    tcp::relay(&mut client, &mut remote).await
 }
 
 struct TrojanTcp {
@@ -300,6 +351,15 @@ impl Handler for InboundHandler {
                 }
             }));
         }
+        if self
+            .state
+            .intercepts_dns(&self.inbound, &request.destination)
+        {
+            return Ok(self
+                .state
+                .outbounds
+                .dns_stream(&self.inbound, source, request.auth_user));
+        }
         self.state.connect(&self.inbound, source, request).await
     }
 
@@ -311,6 +371,176 @@ impl Handler for InboundHandler {
             ));
         }
         udp_forward::serve(&self.state, &self.inbound, association).await
+    }
+}
+
+impl cheese_tun::PacketHandler for InboundHandler {
+    fn bridges(&self) -> bool {
+        !self.state.bridges.is_empty()
+    }
+
+    async fn forward_packet(
+        &self,
+        packet: &[u8],
+        reply: tokio::sync::mpsc::Sender<Vec<u8>>,
+    ) -> bool {
+        let Some(endpoints) = cheese_tun::bridge::endpoints(packet) else {
+            return false;
+        };
+        let destination = tcp::Destination::Ip(endpoints.destination);
+        if self.state.intercepts_dns(&self.inbound, &destination) {
+            return false;
+        }
+        let network = match endpoints.network {
+            cheese_tun::PacketNetwork::Tcp => cheese_rules::Network::Tcp,
+            cheese_tun::PacketNetwork::Udp => cheese_rules::Network::Udp,
+            cheese_tun::PacketNetwork::Icmp => cheese_rules::Network::Icmp,
+        };
+        let snapshot = self.state.platform.snapshot(false);
+        let is_local = endpoints.destination.ip().is_loopback()
+            || snapshot.contains(endpoints.destination.ip());
+        let bridge_tags = self
+            .state
+            .bridges
+            .keys()
+            .map(String::as_str)
+            .filter(|_| !is_local)
+            .collect::<Vec<_>>();
+        let context = cheese_rules::MatchContext {
+            network: Some(network),
+            preferred_by: &bridge_tags,
+            ..Default::default()
+        };
+        let Ok(cheese_router::RouteDecision::Dial(selection)) = self
+            .state
+            .select(
+                &self.inbound,
+                endpoints.source,
+                &destination,
+                context,
+                &mut None,
+            )
+            .await
+        else {
+            return false;
+        };
+        let Some(bridge) = self.state.bridges.get(&selection.outbound) else {
+            return false;
+        };
+        if !is_local
+            && let Some(target) = selection.targets.iter().find_map(|target| match target {
+                tcp::Destination::Ip(address)
+                    if address.is_ipv4() == endpoints.destination.is_ipv4()
+                        && !address.ip().is_loopback()
+                        && !snapshot.contains(address.ip()) =>
+                {
+                    Some(*address)
+                }
+                _ => None,
+            })
+            && let Err(error) = bridge.forward(packet, target, reply).await
+        {
+            tracing::debug!(%error, "bridge packet ended");
+        }
+        true
+    }
+
+    async fn echo(&self, echo: cheese_tun::Echo) -> io::Result<()> {
+        use cheese_rules::{MatchContext, Network};
+        let source = SocketAddr::new(echo.source, 0);
+        let destination = tcp::Destination::Ip(SocketAddr::new(echo.destination, 0));
+        let decision = self
+            .state
+            .select(
+                &self.inbound,
+                source,
+                &destination,
+                MatchContext {
+                    network: Some(Network::Icmp),
+                    ..Default::default()
+                },
+                &mut None,
+            )
+            .await
+            .map_err(|error| io::Error::other(format!("ICMP route: {error:?}")))?;
+        let cheese_router::RouteDecision::Dial(selection) = decision else {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "DNS action cannot handle ICMP",
+            ));
+        };
+        let socket = self
+            .state
+            .outbounds
+            .echo_socket(&selection.outbound)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::Unsupported, "outbound cannot relay ICMP")
+            })?;
+        let upstream = selection
+            .targets
+            .into_iter()
+            .find_map(|target| match target {
+                tcp::Destination::Ip(target) => Some(target),
+                _ => None,
+            })
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "no resolved ICMP destination")
+            })?;
+        tokio::task::spawn_blocking(move || {
+            let send = || {
+                let source = socket.source_address(upstream);
+                cheese_platform::icmp::echo(
+                    upstream,
+                    (!source.ip().is_unspecified()).then_some(source),
+                    socket.interface.as_deref(),
+                    socket.egress.as_deref(),
+                    socket.routing_mark,
+                    &echo.payload,
+                    std::time::Duration::from_secs(3),
+                )
+            };
+            match socket.namespace_path()? {
+                Some(namespace) => cheese_platform::namespace::enter(&namespace, send),
+                None => send(),
+            }
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+
+    fn pre_match(&self, packet: cheese_tun::Packet<'_>) -> cheese_tun::PreMatch {
+        use cheese_rules::{ActionKind, MatchContext, Network, ProcessMetadata};
+        let mac = packet.mac.map(|bytes| {
+            bytes
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<Vec<_>>()
+                .join(":")
+        });
+        let context = MatchContext {
+            inbound: Some(&self.inbound),
+            network: Some(match packet.network {
+                cheese_tun::PacketNetwork::Tcp => Network::Tcp,
+                cheese_tun::PacketNetwork::Udp => Network::Udp,
+                cheese_tun::PacketNetwork::Icmp => Network::Icmp,
+            }),
+            source_ip: Some(packet.source.ip()),
+            source_port: packet.source.port(),
+            destination_ip: Some(packet.destination.ip()),
+            destination_port: packet.destination.port(),
+            process: ProcessMetadata {
+                user_id: packet.uid.and_then(|uid| i32::try_from(uid).ok()),
+                ..Default::default()
+            },
+            source_mac_address: mac.as_deref(),
+            auto_redirect: true,
+            ..Default::default()
+        };
+        match self.state.router.pre_match(&context) {
+            Some(ActionKind::Bypass) => cheese_tun::PreMatch::Bypass,
+            Some(ActionKind::Reject) => cheese_tun::PreMatch::Drop,
+            _ => cheese_tun::PreMatch::Intercept,
+        }
     }
 }
 
@@ -337,10 +567,25 @@ fn server_config(
     Ok(config)
 }
 
+fn listener_tls(
+    tls: Option<crate::config::InboundTlsConfig>,
+    clock: Option<Arc<dyn TimeProvider>>,
+    tag: &str,
+) -> io::Result<Option<Server>> {
+    tls.map(|tls| {
+        let timeout = tls.handshake_timeout;
+        server_config(tls, clock)
+            .map(|config| Server::new(config).with_handshake_timeout(timeout))
+            .map_err(|error| io::Error::new(error.kind(), format!("inbound {tag:?} TLS: {error}")))
+    })
+    .transpose()
+}
+
 impl Inbound {
     pub async fn bind(
         options: InboundConfig,
         clock: Option<Arc<dyn TimeProvider>>,
+        updates: Option<watch::Receiver<cheese_tun::RoutePrefixes>>,
     ) -> io::Result<Self> {
         let InboundConfig {
             listen,
@@ -370,18 +615,29 @@ impl Inbound {
                 tls,
                 set_system_proxy,
             } => {
-                let tls = tls
-                    .map(|tls| {
-                        let timeout = tls.handshake_timeout;
-                        server_config(*tls, clock)
-                            .map(|config| Server::new(config).with_handshake_timeout(timeout))
-                    })
-                    .transpose()
-                    .map_err(|e| {
-                        io::Error::new(e.kind(), format!("inbound {:?} TLS: {e}", common.tag))
-                    })?;
+                let tls = listener_tls(tls.map(|tls| *tls), clock, &common.tag)?;
                 TcpProtocol::Http(users, tls, set_system_proxy)
             }
+            InboundKind::Redirect => TcpProtocol::Redirect,
+            InboundKind::Tproxy {
+                network,
+                limit,
+                nat,
+            } => {
+                return Self::bind_tproxy(common, network, limit, nat);
+            }
+            InboundKind::Mixed {
+                users,
+                tls,
+                set_system_proxy,
+            } => TcpProtocol::Mixed {
+                users,
+                socket: Box::new(common.socket.clone()),
+                timeout: common.udp_timeout,
+                tls: listener_tls(tls.map(|tls| *tls), clock, &common.tag)?,
+                set_system_proxy,
+            },
+            InboundKind::Tun(options) => return Self::bind_tun(common, *options, updates),
             InboundKind::Shadowsocks(settings) => {
                 return Self::bind_shadowsocks(common, *settings, clock);
             }
@@ -411,6 +667,31 @@ impl Inbound {
         TcpInbound::bind(common.listen, common.tag, protocol, &common.socket).map(Self::Tcp)
     }
 
+    fn bind_tun(
+        common: Bind,
+        options: cheese_tun::Options,
+        updates: Option<watch::Receiver<cheese_tun::RoutePrefixes>>,
+    ) -> io::Result<Self> {
+        let namespace = common.socket.namespace_path()?;
+        let mut socket = common.socket;
+        socket.namespace = None;
+        socket.managed_namespace = None;
+        if socket != Default::default() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "TUN device cannot use listener socket options",
+            ));
+        }
+        let root = namespace.is_none();
+        let device = cheese_tun::Inbound::bind(options, namespace)?;
+        Ok(Self::Tun {
+            device: Box::new(device),
+            tag: common.tag.into(),
+            updates,
+            root,
+        })
+    }
+
     fn bind_dns(
         options: Bind,
         dns: crate::config::InboundDns,
@@ -429,6 +710,40 @@ impl Inbound {
             listener,
             tag: options.tag.into(),
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn bind_tproxy(
+        mut options: Bind,
+        network: Socks5Network,
+        limit: std::num::NonZeroUsize,
+        nat: cheese_transport::inbound::UdpNat,
+    ) -> io::Result<Self> {
+        options.socket.transparent = true;
+        let socket_options = options.socket.clone();
+        let idle = options.udp_timeout;
+        Self::bind_tcp_udp(options, network, TcpProtocol::Tproxy, |socket, _| {
+            UdpProtocol::Tproxy(cheese_transport::socket::tproxy::Association::new(
+                socket,
+                &socket_options,
+                idle,
+                limit,
+                nat,
+            ))
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn bind_tproxy(
+        _: Bind,
+        _: Socks5Network,
+        _: std::num::NonZeroUsize,
+        _: cheese_transport::inbound::UdpNat,
+    ) -> io::Result<Self> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "tproxy requires Linux",
+        ))
     }
 
     fn bind_direct(
@@ -559,12 +874,22 @@ impl Inbound {
         Some(inbound.settings.clone())
     }
 
+    pub(super) fn interface_name(&self) -> Option<&str> {
+        match self {
+            Self::Tun {
+                device, root: true, ..
+            } => Some(device.name()),
+            _ => None,
+        }
+    }
+
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         match self {
             Self::Tcp(inbound) => inbound.listener.local_addr(),
             Self::TcpUdp(inbound) => Ok(inbound.address),
             Self::Dns { listener, .. } => Ok(listener.local_addr()),
             Self::Quic(inbound) => inbound.local_addr(),
+            Self::Tun { device, .. } => device.local_addr(),
         }
     }
 
@@ -609,6 +934,19 @@ impl Inbound {
             }
 
             Self::Quic(inbound) => inbound.run(state, shutdown).await,
+            Self::Tun {
+                device,
+                tag,
+                updates,
+                ..
+            } => {
+                let handler = InboundHandler::new(state, tag).with_origin(device.local_addr()?);
+                device
+                    .serve(handler, updates, async {
+                        let _ = shutdown.changed().await;
+                    })
+                    .await
+            }
         }
     }
 }
@@ -636,6 +974,8 @@ impl TcpUdpInbound {
             };
             let name = match &udp {
                 UdpProtocol::Direct(_) => "direct",
+                #[cfg(target_os = "linux")]
+                UdpProtocol::Tproxy(_) => "tproxy",
                 UdpProtocol::Shadowsocks { .. } => "shadowsocks",
             };
             if has_tcp {
@@ -645,6 +985,11 @@ impl TcpUdpInbound {
             }
             let handler = InboundHandler::new(state, tag).with_origin(address);
             match udp {
+                #[cfg(target_os = "linux")]
+                UdpProtocol::Tproxy(udp) => tokio::select! {
+                    _ = shutdown.changed() => Ok(()),
+                    result = handler.relay_udp(udp) => result,
+                },
                 UdpProtocol::Direct(udp) => tokio::select! {
                     _ = shutdown.changed() => Ok(()),
                     result = handler.relay_udp(udp) => result,
@@ -768,6 +1113,16 @@ impl QuicInbound {
     }
 }
 
+fn enable_system_proxy(address: SocketAddr, socks: bool) -> io::Result<system_proxy::SystemProxy> {
+    #[cfg(windows)]
+    {
+        let _ = socks;
+        system_proxy::SystemProxy::enable(address)
+    }
+    #[cfg(not(windows))]
+    system_proxy::SystemProxy::enable(address, socks)
+}
+
 impl TcpInbound {
     fn bind(
         listen: SocketAddr,
@@ -797,12 +1152,15 @@ impl TcpInbound {
 
     async fn run(self, state: Arc<State>, mut shutdown: watch::Receiver<()>) -> io::Result<()> {
         tracing::info!(inbound = self.settings.protocol.name(), tag = %self.settings.tag, listen = %self.listener.local_addr()?, "proxy listener started");
-        let _system_proxy = if matches!(self.settings.protocol, TcpProtocol::Http(_, _, true)) {
-            Some(system_proxy::SystemProxy::enable(
-                self.listener.local_addr()?,
-            )?)
-        } else {
-            None
+        let _system_proxy = match self.settings.protocol {
+            TcpProtocol::Http(_, _, true) => {
+                Some(enable_system_proxy(self.listener.local_addr()?, false)?)
+            }
+            TcpProtocol::Mixed {
+                set_system_proxy: true,
+                ..
+            } => Some(enable_system_proxy(self.listener.local_addr()?, true)?),
+            _ => None,
         };
         let tag = self.settings.tag.clone();
         let settings = self.settings;
@@ -813,7 +1171,11 @@ impl TcpInbound {
                 let handler = InboundHandler::new(state.clone(), settings.tag.clone());
                 let settings = settings.clone();
                 async move {
-                    let local = client.local_addr()?;
+                    let local = if matches!(settings.protocol, TcpProtocol::Redirect) {
+                        cheese_transport::socket::redirect::destination(&client)?
+                    } else {
+                        client.local_addr()?
+                    };
                     let handler = handler.with_origin(local);
                     settings
                         .serve(Session::from_tcp_stream(client)?, local, peer, &handler)

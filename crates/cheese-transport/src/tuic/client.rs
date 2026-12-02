@@ -295,6 +295,9 @@ struct Relay {
 }
 
 impl Association for Relay {
+    fn supports_multiple_targets(&self) -> bool {
+        true
+    }
     fn send_to<'a>(&'a self, target: &'a Destination, data: &'a [u8]) -> Open<'a, ()> {
         Box::pin(self.sender.send(&self.link.conn, target, data))
     }

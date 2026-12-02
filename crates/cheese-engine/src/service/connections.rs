@@ -60,7 +60,7 @@ struct Metadata {
     destination_port: String,
     host: String,
     dns_mode: &'static str,
-    process_path: &'static str,
+    process_path: String,
 }
 
 struct Info {
@@ -146,7 +146,7 @@ impl Flow<'_> {
                 destination_port: port.to_string(),
                 host: host.to_owned(),
                 dns_mode: "normal",
-                process_path: "",
+                process_path: self.selection.process_path.clone().unwrap_or_default(),
             },
             start: time::OffsetDateTime::now_utc(),
             chains,

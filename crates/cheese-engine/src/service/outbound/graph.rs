@@ -11,6 +11,7 @@ pub(super) enum Access {
     Stream(Stream),
     Datagram(Datagram),
     Both(Stream, Datagram),
+    Bridge,
 }
 
 impl Access {
@@ -86,6 +87,10 @@ impl Carrier {
 }
 
 impl Outbound {
+    pub(super) fn direct_socket(&self) -> Option<Arc<cheese_transport::socket::Options>> {
+        self.direct.then(|| self.socket.clone())
+    }
+
     pub(super) fn stream(&self) -> io::Result<&Stream> {
         match &self.access {
             Access::Stream(s) | Access::Both(s, _) => Ok(s),
@@ -353,6 +358,7 @@ pub(super) struct Assembly {
     pub(super) dns: Option<Arc<DnsRuntime>>,
     pub(super) clock: Option<Arc<dyn TimeProvider>>,
     pub(super) default: usize,
+    pub(super) socket: cheese_transport::socket::Options,
     pub(super) store: Option<Arc<Store>>,
     pub(super) mode: Option<Mode>,
 }
@@ -369,6 +375,7 @@ pub(super) fn assemble<D: Dialer + 'static>(
         dns,
         clock,
         default,
+        socket,
         store,
         mode,
     } = assembly;
@@ -406,7 +413,7 @@ pub(super) fn assemble<D: Dialer + 'static>(
     }
     let direct = Arc::new(Direct {
         dialer,
-        socket: Arc::default(),
+        socket: Arc::new(socket),
         connect_timeout: None,
         policy: Policy {
             tag: None,
@@ -787,6 +794,7 @@ fn assemble_protocol<D: Dialer + 'static>(
     let display = config.kind.display_name();
     let access = match config.kind {
         OutboundKind::Direct => Access::Both(base.clone(), base),
+        OutboundKind::Bridge(_) => Access::Bridge,
         OutboundKind::Selector { .. } | OutboundKind::UrlTest { .. } => {
             unreachable!("groups already assembled")
         }

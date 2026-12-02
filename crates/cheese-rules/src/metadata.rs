@@ -96,6 +96,45 @@ pub(super) enum MetadataPredicate {
     Flag(Flag, bool),
 }
 
+/// Host metadata consulted by a compiled rule program.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PlatformNeeds {
+    /// Inspect the source socket's process and account.
+    pub process: bool,
+    /// Inspect the neighbor table and DHCP leases.
+    pub neighbor: bool,
+    /// Inspect host interfaces and their networks.
+    pub interfaces: bool,
+    /// Read the current wireless network.
+    pub wifi: bool,
+}
+
+impl MetadataPredicate {
+    pub(super) fn needs(&self, needs: &mut PlatformNeeds) {
+        match self {
+            Self::Text(
+                TextMatch::ProcessName
+                | TextMatch::ProcessPath
+                | TextMatch::PackageName
+                | TextMatch::User,
+                _,
+            )
+            | Self::Regex(RegexField::ProcessPath | RegexField::PackageName, _)
+            | Self::UserId(_) => needs.process = true,
+            Self::Text(TextMatch::SourceHostname | TextMatch::SourceMac, _) => {
+                needs.neighbor = true
+            }
+            Self::Text(TextMatch::WifiSsid | TextMatch::WifiBssid, _) => needs.wifi = true,
+            Self::InterfaceType(_)
+            | Self::NamedInterfaces(_)
+            | Self::InterfaceTypes(_)
+            | Self::DefaultAddresses(_)
+            | Self::Flag(Flag::Expensive | Flag::Constrained, _) => needs.interfaces = true,
+            _ => {}
+        }
+    }
+}
+
 impl MetadataPredicate {
     pub(super) fn compile(
         key: &str,
