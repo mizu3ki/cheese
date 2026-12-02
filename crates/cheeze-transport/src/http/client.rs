@@ -2,8 +2,14 @@ use std::io;
 
 use http_body_util::Empty;
 use hyper::{
-    Method, Request, StatusCode, Uri, body::Bytes, client::conn::http1, header,
-    http::uri::Authority,
+    Method, Request, StatusCode, Uri,
+    body::Bytes,
+    client::conn::http1,
+    header,
+    http::{
+        HeaderMap,
+        uri::{Authority, PathAndQuery},
+    },
 };
 use hyper_util::rt::TokioIo;
 
@@ -18,21 +24,28 @@ async fn connect_over_with_auth(
     session: Session,
     target: &Destination,
     credentials: Option<&Credentials>,
+    path: Option<&PathAndQuery>,
+    headers: &HeaderMap,
 ) -> io::Result<Session> {
     let authority = authority(target)?;
+    let uri = match path {
+        Some(path) => Uri::from(path.clone()),
+        None => Uri::from(authority.clone()),
+    };
     let mut request = Request::builder()
         .method(Method::CONNECT)
-        .uri(Uri::from(authority.clone()))
-        .header(header::HOST, authority.as_str());
+        .uri(uri)
+        .body(Empty::<Bytes>::new())
+        .map_err(io::Error::other)?;
+    *request.headers_mut() = headers.clone();
+    let host = header::HeaderValue::from_str(authority.as_str()).map_err(io::Error::other)?;
+    request.headers_mut().entry(header::HOST).or_insert(host);
     if let Some(credentials) = credentials {
-        request = request.header(
+        request.headers_mut().append(
             header::PROXY_AUTHORIZATION,
             basic::authorization(credentials)?,
         );
     }
-    let request = request
-        .body(Empty::<Bytes>::new())
-        .map_err(io::Error::other)?;
     let (mut sender, connection) = http1::handshake(TokioIo::new(session))
         .await
         .map_err(io::Error::other)?;
@@ -96,6 +109,10 @@ pub struct Connect {
     pub server: Destination,
     /// Optional HTTP Basic proxy credentials.
     pub credentials: Option<Credentials>,
+    /// Optional path and query to send as the CONNECT request target.
+    pub path: Option<PathAndQuery>,
+    /// Additional headers to send to the proxy.
+    pub headers: HeaderMap,
 }
 
 impl crate::stream::StreamDialer for Connect {
@@ -108,7 +125,13 @@ impl crate::stream::StreamDialer for Connect {
             let session = self.lower.open_stream(&self.server, opts).await?;
             tokio::time::timeout(
                 opts.handshake_timeout,
-                connect_over_with_auth(session, target, self.credentials.as_ref()),
+                connect_over_with_auth(
+                    session,
+                    target,
+                    self.credentials.as_ref(),
+                    self.path.as_ref(),
+                    &self.headers,
+                ),
             )
             .await?
         })

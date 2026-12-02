@@ -37,36 +37,60 @@ pub struct Listener {
 enum Socket {
     Udp(UdpSocket),
     Tcp(TcpListener, Protocol, Option<cheeze_tls::Server>),
-    Quic(Endpoint, Protocol),
+    Quic(Endpoint, Protocol, std::time::Duration),
 }
 
 impl Listener {
     /// Binds DNS listeners using one configured address. When both plain TCP
     /// and UDP use port zero, both sockets bind the same assigned port.
     pub async fn bind(
-        mut address: SocketAddr,
+        address: SocketAddr,
         protocols: &[Protocol],
         tls: Option<cheeze_tls::ServerConfig>,
         path: String,
     ) -> io::Result<Self> {
+        Self::bind_with_options(address, protocols, tls, path, &Default::default(), None)
+    }
+
+    /// Binds every DNS protocol with the shared listener socket settings.
+    pub fn bind_with_options(
+        mut address: SocketAddr,
+        protocols: &[Protocol],
+        tls: Option<cheeze_tls::ServerConfig>,
+        path: String,
+        options: &crate::socket::Options,
+        handshake_timeout: Option<std::time::Duration>,
+    ) -> io::Result<Self> {
         let mut sockets = Vec::new();
         for &protocol in protocols {
             let socket = match protocol {
-                Protocol::Udp => Socket::Udp(UdpSocket::bind(address).await?),
-                Protocol::Tcp => Socket::Tcp(TcpListener::bind(address).await?, protocol, None),
+                Protocol::Udp => Socket::Udp(options.bind_udp(address)?),
+                Protocol::Tcp => Socket::Tcp(options.listen_tcp(address)?, protocol, None),
                 Protocol::Tls | Protocol::Https => {
                     let config = configure_tls(tls.clone(), protocol)?;
                     Socket::Tcp(
-                        TcpListener::bind(address).await?,
+                        options.listen_tcp(address)?,
                         protocol,
-                        Some(cheeze_tls::Server::new(config)),
+                        Some(
+                            cheeze_tls::Server::new(config)
+                                .with_handshake_timeout(handshake_timeout),
+                        ),
                     )
                 }
                 Protocol::H3 | Protocol::Quic => {
                     let crypto = QuicServerConfig::try_from(configure_tls(tls.clone(), protocol)?)
                         .map_err(invalid)?;
                     let config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
-                    Socket::Quic(Endpoint::server(config, address)?, protocol)
+                    Socket::Quic(
+                        Endpoint::new(
+                            Default::default(),
+                            Some(config),
+                            options.bind_std_udp(address)?,
+                            Arc::new(quinn::TokioRuntime),
+                        )?,
+                        protocol,
+                        handshake_timeout.unwrap_or(IDLE_TIMEOUT),
+                    )
                 }
             };
             address = socket.local_addr()?;
@@ -192,12 +216,12 @@ impl Socket {
                 )
                 .await
             }
-            Self::Quic(endpoint, protocol) => {
+            Self::Quic(endpoint, protocol, handshake_timeout) => {
                 crate::quic::serve_until(
                     endpoint,
                     protocol.name(),
                     Some(MAX_TASKS),
-                    IDLE_TIMEOUT,
+                    handshake_timeout,
                     move |connection, peer| {
                         let (handler, path) = (handler.clone(), path.clone());
                         async move {
@@ -229,7 +253,13 @@ async fn serve_tcp<F: Future<Output = Reply> + Send + 'static>(
 ) -> io::Result<()> {
     let session = crate::tcp::Session::from_tcp_stream(stream)?;
     let (stream, alpn) = match tls {
-        Some(tls) => timeout(IDLE_TIMEOUT, crate::stream::accept_tls(session, tls)).await??,
+        Some(tls) => {
+            timeout(
+                tls.handshake_timeout().unwrap_or(IDLE_TIMEOUT),
+                crate::stream::accept_tls(session, tls),
+            )
+            .await??
+        }
         None => (session, None),
     };
     if protocol != Protocol::Https {

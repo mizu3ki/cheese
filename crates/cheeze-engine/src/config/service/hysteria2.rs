@@ -30,6 +30,8 @@ pub struct Hysteria2Outbound {
     pub obfs: Option<Obfuscation>,
     /// Optional rotation of the server's UDP destination port.
     pub hopping: Option<PortHopping>,
+    /// Connect via a Hysteria Realm service.
+    pub realm: Option<cheeze_transport::hysteria2::RealmOptions>,
     /// TLS settings for the QUIC handshake. Includes the peer name, trust
     /// roots or certificate pins, and controls for verification and SNI.
     pub tls: Hysteria2ClientTls,
@@ -53,6 +55,8 @@ pub struct Hysteria2Inbound {
     pub server: ServerOptions,
     /// Certificate chain and private key presented by the QUIC endpoint.
     pub tls: Hysteria2ServerTls,
+    /// Resolver for the STUN servers used by the Realm listener.
+    pub stun_resolver: Option<super::DomainResolverConfig>,
 }
 
 impl fmt::Debug for Hysteria2Inbound {
@@ -71,6 +75,10 @@ pub struct Hysteria2ServerTls {
     pub certificate: PemData,
     /// PEM private key corresponding to the leaf certificate.
     pub key: PemData,
+    /// TLS client authentication policy.
+    pub client_auth: super::proxy_tls::ClientAuth,
+    /// Allowed TLS cipher suites and key exchange groups.
+    pub crypto: cheeze_tls::CryptoOptions,
 }
 
 /// TLS settings for connecting to a Hysteria 2 QUIC endpoint.
@@ -78,8 +86,14 @@ pub struct Hysteria2ServerTls {
 pub struct Hysteria2ClientTls {
     /// TLS peer name. The proxy host is used when this is absent.
     pub server_name: Option<String>,
+    /// Optional deadline for the QUIC handshake.
+    pub handshake_timeout: Option<Duration>,
+    /// Allowed TLS cipher suites and key exchange groups.
+    pub crypto: cheeze_tls::CryptoOptions,
     /// Optional PEM trust roots to use in place of the system roots.
     pub certificate: Option<PemData>,
+    /// Optional TLS identity offered to the server.
+    pub client_identity: Option<super::proxy_tls::ClientIdentity>,
     /// Bypasses certificate chain and hostname validation. Pins still apply when set.
     pub insecure: bool,
     /// Suppresses the TLS Server Name Indication extension.
@@ -93,8 +107,8 @@ pub(super) struct InboundInput {
     users: Option<Vec<PasswordUser>>,
     tls: Option<ServerTlsInput>,
     ignore_client_bandwidth: Option<bool>,
-    udp_timeout: Option<String>,
     masquerade: Option<MasqueradeInput>,
+    realm: Option<RealmInput>,
     #[serde(flatten)]
     common: CommonInput,
     #[serde(flatten)]
@@ -112,6 +126,7 @@ pub(super) struct OutboundInput {
     hop_interval: Option<String>,
     hop_interval_max: Option<String>,
     disable_chrome_parrot: Option<bool>,
+    realm: Option<RealmInput>,
     #[serde(flatten)]
     common: CommonInput,
     #[serde(flatten)]
@@ -182,12 +197,22 @@ enum MasqueradeSettings {
 }
 
 impl InboundInput {
-    pub(super) fn build(self, path: &str) -> DecodeResult<Hysteria2Inbound> {
+    pub(super) fn build(
+        self,
+        path: &str,
+        udp_timeout: Option<Duration>,
+    ) -> DecodeResult<Hysteria2Inbound> {
         reject_extra(self.extra, path)?;
         let mut tls = self
             .tls
             .ok_or_else(|| invalid(format!("{path}.tls: Hysteria 2 requires TLS")))?;
-        validate_tls(tls.enabled, tls.alpn.take(), None, None, path)?;
+        validate_tls(
+            tls.enabled,
+            tls.alpn.take(),
+            tls.min_version.as_deref(),
+            tls.max_version.as_deref(),
+            path,
+        )?;
         let (certificate, key) = tls.identity(path)?;
         let users = self
             .users
@@ -208,17 +233,24 @@ impl InboundInput {
             .obfs
             .map(|options| options.build(path))
             .transpose()?;
+        let mut realm = self.realm;
+        let stun_resolver = super::resolver(
+            realm
+                .as_mut()
+                .and_then(|realm| realm.stun_domain_resolver.take()),
+            &format!("{path}.realm.stun_domain_resolver"),
+        )?;
         Ok(Hysteria2Inbound {
+            stun_resolver,
             server: ServerOptions {
                 users,
+                handshake_timeout: tls.handshake_timeout(path)?,
                 bandwidth,
                 ignore_client_bandwidth: self.ignore_client_bandwidth.unwrap_or_default(),
-                udp_timeout: Some(duration(
-                    self.udp_timeout.as_deref(),
-                    Duration::from_secs(300),
-                    path,
-                    "udp_timeout",
-                )?),
+                udp_timeout: Some(udp_timeout.unwrap_or(Duration::from_secs(300))),
+                realm: realm
+                    .map(|realm| realm.build(&format!("{path}.realm")))
+                    .transpose()?,
                 masquerade: self
                     .masquerade
                     .map(|options| options.build(path))
@@ -227,7 +259,12 @@ impl InboundInput {
                 quic,
                 obfs,
             },
-            tls: Hysteria2ServerTls { certificate, key },
+            tls: Hysteria2ServerTls {
+                certificate,
+                key,
+                client_auth: tls.client_auth(path)?,
+                crypto: tls.crypto(),
+            },
         })
     }
 }
@@ -249,6 +286,19 @@ impl OutboundInput {
         if self.disable_chrome_parrot == Some(false) {
             tracing::debug!("Hysteria 2 uses native Quinn Initial packets");
         }
+        let realm = self
+            .realm
+            .map(|realm| realm.build(&format!("{path}.realm")))
+            .transpose()?;
+        if realm.is_some()
+            && (self.server.server.is_some()
+                || self.server.server_port.is_some()
+                || self.server_ports.is_some())
+        {
+            return Err(invalid(format!(
+                "{path}.realm conflicts with server, server_port and server_ports"
+            )));
+        }
         let hopping = hopping(
             self.server_ports,
             self.hop_interval.as_deref(),
@@ -265,8 +315,19 @@ impl OutboundInput {
             .obfs
             .map(|options| options.build(path))
             .transpose()?;
+        let server = if let Some(realm) = &realm {
+            address(
+                realm
+                    .url
+                    .host_str()
+                    .ok_or_else(|| invalid("invalid Realm URL"))?,
+                realm.url.port_or_known_default().unwrap_or(443),
+            )?
+        } else {
+            self.server.destination(path, fallback_port)?
+        };
         Ok(OutboundKind::Hysteria2 {
-            server: self.server.destination(path, fallback_port)?,
+            server,
             options: Box::new(Hysteria2Outbound {
                 password: required(self.password, &format!("{path}.password"))?,
                 network: network_value(self.network),
@@ -274,9 +335,13 @@ impl OutboundInput {
                 quic,
                 obfs,
                 hopping,
+                realm,
                 tls: Hysteria2ClientTls {
-                    server_name: crate::config::input::present(tls.server_name),
+                    server_name: crate::config::input::present(tls.server_name.take()),
+                    handshake_timeout: tls.handshake_timeout(path)?,
+                    crypto: tls.crypto(path)?,
                     certificate,
+                    client_identity: tls.client_identity(path)?,
                     insecure: tls.insecure.unwrap_or_default(),
                     disable_sni: tls.disable_sni.unwrap_or_default(),
                     pins,
@@ -523,6 +588,133 @@ fn proxy(url: &str, rewrite_host: bool, path: &str) -> DecodeResult<Masquerade> 
         .ok_or_else(|| invalid(format!("{path}: expected an HTTP or HTTPS URL")))?;
     Ok(Masquerade::Proxy { url, rewrite_host })
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RealmInput {
+    server_url: String,
+    token: Option<String>,
+    realm_id: String,
+    stun_servers: OneOrMany<String>,
+    ip_version: Option<u8>,
+    port_mapping: Option<RealmPortMapping>,
+    http_client: Option<RealmHttp>,
+    stun_domain_resolver: Option<super::ResolverInput>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RealmPortMapping {
+    enabled: Option<bool>,
+    timeout: Option<String>,
+    lifetime: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RealmHttp {
+    tls: Option<RealmHttpTls>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RealmHttpTls {
+    enabled: Option<bool>,
+    certificate_path: Option<PathBuf>,
+}
+
+impl RealmInput {
+    fn build(self, path: &str) -> DecodeResult<cheeze_transport::hysteria2::RealmOptions> {
+        if self.stun_domain_resolver.is_some() {
+            return Err(invalid(format!(
+                "{path}.stun_domain_resolver is only available on inbounds"
+            )));
+        }
+        let url = self
+            .server_url
+            .parse::<url::Url>()
+            .map_err(|_| invalid(format!("{path}.server_url: invalid URL")))?;
+        if !matches!(url.scheme(), "http" | "https")
+            || url.host().is_none()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(invalid(format!(
+                "{path}.server_url: expected HTTP or HTTPS base URL"
+            )));
+        }
+        let ip_version = match self.ip_version {
+            Some(0) | None => None,
+            Some(version @ (4 | 6)) => Some(version),
+            Some(_) => return Err(invalid(format!("{path}.ip_version: expected 4 or 6"))),
+        };
+        let port_mapping = self
+            .port_mapping
+            .filter(|mapping| mapping.enabled == Some(true))
+            .map(|mapping| {
+                if ip_version == Some(6) {
+                    return Err(invalid(format!("{path}.port_mapping requires IPv4")));
+                }
+                let path = format!("{path}.port_mapping");
+                Ok(cheeze_transport::hysteria2::RealmPortMappingOptions {
+                    timeout: super::socket::duration(mapping.timeout.as_deref(), &path, "timeout")?
+                        .unwrap_or(Duration::from_secs(10)),
+                    lifetime: super::socket::duration(
+                        mapping.lifetime.as_deref(),
+                        &path,
+                        "lifetime",
+                    )?
+                    .unwrap_or(Duration::from_secs(600)),
+                })
+            })
+            .transpose()?;
+        let stun_servers = OneOrMany::into_vec(Some(self.stun_servers))
+            .into_iter()
+            .map(|server| {
+                if let Ok(ip) = server.parse::<std::net::IpAddr>() {
+                    return Ok(cheeze_transport::tcp::Destination::Ip((ip, 3478).into()));
+                }
+                let server = server
+                    .parse::<http::uri::Authority>()
+                    .map_err(|_| invalid(format!("{path}.stun_servers: invalid address")))?;
+                address(server.host(), server.port_u16().unwrap_or(3478))
+            })
+            .collect::<DecodeResult<Vec<_>>>()?;
+        if stun_servers.is_empty() || stun_servers.len() > 32 {
+            return Err(invalid(format!(
+                "{path}.stun_servers: expected 1 to 32 STUN servers"
+            )));
+        }
+        let certificate_path = self
+            .http_client
+            .and_then(|client| client.tls)
+            .filter(|tls| tls.enabled != Some(false))
+            .and_then(|tls| tls.certificate_path);
+        Ok(cheeze_transport::hysteria2::RealmOptions {
+            url,
+            token: self.token.unwrap_or_default(),
+            id: required(Some(self.realm_id), &format!("{path}.realm_id"))?,
+            stun_servers,
+            ip_version,
+            certificate_path,
+            port_mapping,
+        })
+    }
+}
+
+fn address(host: &str, port: u16) -> DecodeResult<cheeze_transport::tcp::Destination> {
+    use cheeze_transport::tcp::Destination;
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if host.is_empty() || host.contains('@') || port == 0 {
+        return Err(invalid("invalid Realm address"));
+    }
+    Ok(match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => Destination::Ip((ip, port).into()),
+        Err(_) => Destination::Domain(host.into(), port),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

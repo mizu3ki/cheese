@@ -37,6 +37,11 @@ pub trait DatagramSession: Send + Sync + 'static {
     /// Returns the authenticated username associated with this session, if any.
     fn auth_user(&self) -> Option<&str>;
 
+    /// Optional idle limit for each independent flow within this association.
+    fn idle_timeout(&self) -> Option<std::time::Duration> {
+        None
+    }
+
     /// Receives one complete packet from the client, including its destination.
     fn recv(&self) -> impl Future<Output = io::Result<Datagram>> + Send;
 

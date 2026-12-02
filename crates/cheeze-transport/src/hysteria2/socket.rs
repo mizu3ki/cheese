@@ -90,9 +90,7 @@ impl Hopper {
     }
 }
 
-pub(super) fn direct(address: SocketAddr) -> io::Result<Arc<dyn AsyncUdpSocket>> {
-    let socket = std::net::UdpSocket::bind(address)?;
-    socket.set_nonblocking(true)?;
+pub(super) fn direct(socket: std::net::UdpSocket) -> io::Result<Arc<dyn AsyncUdpSocket>> {
     TokioRuntime.wrap_udp_socket(socket)
 }
 

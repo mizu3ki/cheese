@@ -70,6 +70,13 @@ pub struct Session {
     stream: SessionStream,
     read_ahead: Bytes,
     bound_addr: SocketAddr,
+    pub(crate) tcp_control: Option<SocketControl>,
+}
+
+#[derive(Clone)]
+pub(crate) struct SocketControl {
+    #[cfg(target_os = "linux")]
+    pub(crate) fd: std::sync::Arc<std::os::fd::OwnedFd>,
 }
 
 enum SessionStream {
@@ -88,6 +95,7 @@ impl Session {
             stream: SessionStream::Tcp(socket),
             read_ahead: Bytes::new(),
             bound_addr,
+            tcp_control: None,
         })
     }
 
@@ -100,7 +108,24 @@ impl Session {
             stream: SessionStream::Wrapped(Box::new(stream)),
             read_ahead: Bytes::new(),
             bound_addr,
+            tcp_control: None,
         }
+    }
+
+    /// Retains control of the underlying Linux TCP socket while protocol
+    /// wrappers take ownership of this stream. Other platforms have no handle.
+    pub fn retain_tcp_control(&mut self) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        if self.tcp_control.is_none()
+            && let SessionStream::Tcp(socket) = &self.stream
+        {
+            use std::os::fd::AsFd;
+            let fd = socket.as_fd().try_clone_to_owned()?;
+            self.tcp_control = Some(SocketControl {
+                fd: std::sync::Arc::new(fd),
+            });
+        }
+        Ok(())
     }
 
     fn io_mut(&mut self) -> Pin<&mut dyn ByteStream> {

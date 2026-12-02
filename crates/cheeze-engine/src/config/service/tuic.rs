@@ -24,8 +24,10 @@ pub struct TuicInbound {
     pub server: tuic::ServerOptions,
     certificate: PemData,
     key: PemData,
+    client_auth: super::proxy_tls::ClientAuth,
     alpn: Vec<Vec<u8>>,
     versions: cheeze_tls::Versions,
+    crypto: cheeze_tls::CryptoOptions,
 }
 
 impl fmt::Debug for TuicInbound {
@@ -42,11 +44,13 @@ impl TuicInbound {
         &self,
         clock: Option<Arc<dyn cheeze_tls::TimeProvider>>,
     ) -> io::Result<cheeze_tls::ServerConfig> {
-        let mut config = cheeze_tls::server_config_with_versions(
+        let mut config = cheeze_tls::server_config_with_crypto(
             self.certificate.as_pem(),
             self.key.as_pem(),
             clock,
             self.versions,
+            self.client_auth.as_ref(),
+            &self.crypto,
         )?;
         config.alpn_protocols.clone_from(&self.alpn);
         Ok(config)
@@ -60,16 +64,21 @@ pub struct TuicOutbound {
     pub network: Socks5Network,
     /// Mode used to relay UDP packets.
     pub relay_mode: RelayMode,
+    /// Use the sing-box UDP-over-stream extension.
+    pub udp_over_stream: bool,
     /// QUIC and heartbeat settings.
     pub transport: tuic::Options,
     credential: Credential,
     server_name: Option<String>,
+    handshake_timeout: Option<Duration>,
     certificate: Option<PemData>,
+    client_identity: Option<super::proxy_tls::ClientIdentity>,
     insecure: bool,
     disable_sni: bool,
     pins: cheeze_tls::CertificatePins,
     alpn: Vec<Vec<u8>>,
     versions: cheeze_tls::Versions,
+    crypto: cheeze_tls::CryptoOptions,
 }
 
 impl fmt::Debug for TuicOutbound {
@@ -89,13 +98,17 @@ impl TuicOutbound {
         server: &Destination,
         clock: Option<Arc<dyn cheeze_tls::TimeProvider>>,
     ) -> io::Result<tuic::ClientOptions> {
-        let mut tls = cheeze_tls::client_config_with_versions(
+        let mut tls = cheeze_tls::client_config_with_crypto(
             self.certificate.as_ref().map(PemData::as_pem),
             clock,
             self.insecure,
             self.pins.clone(),
             self.versions,
+            &self.crypto,
         )?;
+        if let Some(identity) = &self.client_identity {
+            identity.apply(&mut tls)?;
+        }
         tls.enable_sni = !self.disable_sni;
         tls.alpn_protocols.clone_from(&self.alpn);
         let server_name = self.server_name.clone().unwrap_or_else(|| match server {
@@ -105,8 +118,10 @@ impl TuicOutbound {
         Ok(tuic::ClientOptions {
             tls,
             server_name,
+            handshake_timeout: self.handshake_timeout,
             credential: self.credential.clone(),
             relay_mode: self.relay_mode,
+            udp_over_stream: self.udp_over_stream,
             transport: self.transport.clone(),
         })
     }
@@ -117,7 +132,6 @@ pub(super) struct InboundInput {
     users: Vec<UserInput>,
     tls: Option<ServerTlsInput>,
     auth_timeout: Option<String>,
-    udp_timeout: Option<String>,
     #[serde(flatten)]
     common: CommonInput,
     #[serde(flatten)]
@@ -180,7 +194,11 @@ struct CommonInput {
 }
 
 impl InboundInput {
-    pub(super) fn build(self, path: &str) -> DecodeResult<TuicInbound> {
+    pub(super) fn build(
+        self,
+        path: &str,
+        udp_timeout: Option<Duration>,
+    ) -> DecodeResult<TuicInbound> {
         reject_extra(self.extra, path)?;
         let mut tls = self
             .tls
@@ -211,12 +229,14 @@ impl InboundInput {
                 users,
                 auth_timeout: duration(self.auth_timeout.as_deref(), path, "auth_timeout")?
                     .unwrap_or(Duration::from_secs(3)),
-                udp_timeout: duration(self.udp_timeout.as_deref(), path, "udp_timeout")?
-                    .unwrap_or(Duration::from_secs(300)),
+                handshake_timeout: tls.handshake_timeout(path)?,
+                udp_timeout: udp_timeout.unwrap_or(Duration::from_secs(300)),
                 transport: self.common.build(path)?,
             },
             certificate,
             key,
+            client_auth: tls.client_auth(path)?,
+            crypto: tls.crypto(),
             alpn: alpn(tls.alpn, path)?,
             versions,
         })
@@ -226,9 +246,10 @@ impl InboundInput {
 impl OutboundInput {
     pub(super) fn build(self, path: &str) -> DecodeResult<OutboundKind> {
         reject_extra(self.extra, path)?;
-        if self.udp_over_stream == Some(true) {
+        let udp_over_stream = self.udp_over_stream.unwrap_or(false);
+        if udp_over_stream && self.udp_relay_mode.is_some() {
             return Err(invalid(format!(
-                "{path}.udp_over_stream: TUIC UDP over stream extension is unsupported"
+                "{path}.udp_over_stream conflicts with udp_relay_mode"
             )));
         }
         let mut tls = self
@@ -241,14 +262,18 @@ impl OutboundInput {
             server: self.server.destination(path, None)?,
             options: Box::new(TuicOutbound {
                 network: network_value(self.network),
+                udp_over_stream,
                 relay_mode: match self.udp_relay_mode {
                     None | Some(RelayInput::Native) => RelayMode::Native,
                     Some(RelayInput::Quic) => RelayMode::Quic,
                 },
                 transport: self.common.build(path)?,
                 credential: credential(&self.uuid, self.password, path)?,
-                server_name: present(tls.server_name),
+                server_name: present(tls.server_name.take()),
+                handshake_timeout: tls.handshake_timeout(path)?,
                 certificate,
+                client_identity: tls.client_identity(path)?,
+                crypto: tls.crypto(path)?,
                 insecure: tls.insecure.unwrap_or_default(),
                 disable_sni: tls.disable_sni.unwrap_or_default(),
                 pins,
@@ -261,11 +286,6 @@ impl OutboundInput {
 
 impl CommonInput {
     fn build(self, path: &str) -> DecodeResult<tuic::Options> {
-        if self.zero_rtt_handshake == Some(true) {
-            return Err(invalid(format!(
-                "{path}.zero_rtt_handshake: TUIC early data is unsupported"
-            )));
-        }
         let initial_mtu = self.initial_packet_size.filter(|size| *size != 0);
         if initial_mtu.is_some_and(|size| size < 1200) {
             return Err(invalid(format!(
@@ -273,6 +293,7 @@ impl CommonInput {
             )));
         }
         Ok(tuic::Options {
+            zero_rtt_handshake: self.zero_rtt_handshake.unwrap_or(false),
             heartbeat: duration(self.heartbeat.as_deref(), path, "heartbeat")?
                 .unwrap_or(Duration::from_secs(10)),
             congestion: match self.congestion_control {

@@ -26,8 +26,8 @@ impl Access {
 pub(super) struct Outbound {
     pub(super) policy: Policy,
     pub(super) direct: bool,
+    socket: Arc<cheeze_transport::socket::Options>,
     access: Access,
-    native_udp_missing: bool,
 }
 
 impl Outbound {
@@ -40,13 +40,6 @@ impl Outbound {
     pub(super) fn datagram(&self) -> io::Result<&Datagram> {
         match &self.access {
             Access::Datagram(d) | Access::Both(_, d) => Ok(d),
-            _ if self.native_udp_missing => Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                format!(
-                    "outbound {:?} does not support UDP on this path: SOCKS5 UDP ASSOCIATE requires a native TCP control connection",
-                    self.policy.tag()
-                ),
-            )),
             _ => Err(unsupported_network(self.policy.tag(), "UDP")),
         }
     }
@@ -106,22 +99,22 @@ impl Policy {
 
 struct Direct<D> {
     dialer: Arc<D>,
+    socket: Arc<cheeze_transport::socket::Options>,
+    connect_timeout: Option<Duration>,
     policy: Policy,
 }
 
 impl<D: Dialer> StreamDialer for Direct<D> {
     fn open_stream<'a>(&'a self, target: &'a Destination, opts: DialOptions) -> Open<'a> {
         Box::pin(async move {
-            let result = if self.policy.resolve_domains && matches!(target, Destination::Domain(..))
-            {
+            let budget = self.connect_timeout.unwrap_or(opts.socket_timeout);
+            let result = if *self.socket != cheeze_transport::socket::Options::default() {
+                timeout(budget, self.open_native(target)).await
+            } else if self.policy.resolve_domains && matches!(target, Destination::Domain(..)) {
                 let addresses = self.policy.resolve(target, Network::Tcp).await?;
-                timeout(
-                    opts.socket_timeout,
-                    dial_addresses(self.dialer.as_ref(), addresses),
-                )
-                .await
+                timeout(budget, dial_addresses(self.dialer.as_ref(), addresses)).await
             } else {
-                timeout(opts.socket_timeout, self.dialer.connect(target)).await
+                timeout(budget, self.dialer.connect(target)).await
             };
             result
                 .map_err(io::Error::from)
@@ -130,6 +123,50 @@ impl<D: Dialer> StreamDialer for Direct<D> {
         })
     }
 }
+impl<D> Direct<D> {
+    async fn open_native(&self, target: &Destination) -> io::Result<Session> {
+        let addresses = match target {
+            Destination::Domain(host, port) if !self.policy.resolve_domains => {
+                tokio::net::lookup_host((host.as_str(), *port))
+                    .await?
+                    .collect()
+            }
+            _ => self.policy.resolve(target, Network::Tcp).await?,
+        };
+        if let Some(delay) = self.socket.fallback_delay {
+            let mut attempts = tokio::task::JoinSet::new();
+            for (index, address) in addresses.into_iter().enumerate() {
+                let options = self.socket.clone();
+                attempts.spawn(async move {
+                    if index > 0 {
+                        tokio::time::sleep(
+                            delay.saturating_mul(u32::try_from(index).unwrap_or(u32::MAX)),
+                        )
+                        .await;
+                    }
+                    Session::from_tcp_stream(options.connect_tcp(address).await?)
+                });
+            }
+            let mut error = invalid("no TCP destination");
+            while let Some(result) = attempts.join_next().await {
+                match result.map_err(io::Error::other)? {
+                    Ok(session) => return Ok(session),
+                    Err(failure) => error = failure,
+                }
+            }
+            return Err(error);
+        }
+        let mut error = invalid("no TCP destination");
+        for address in addresses {
+            match self.socket.connect_tcp(address).await {
+                Ok(stream) => return Session::from_tcp_stream(stream),
+                Err(failure) => error = failure,
+            }
+        }
+        Err(error)
+    }
+}
+
 impl<D: Dialer> DatagramDialer for Direct<D> {
     fn open_datagram<'a>(
         &'a self,
@@ -137,9 +174,14 @@ impl<D: Dialer> DatagramDialer for Direct<D> {
         _: DialOptions,
     ) -> Open<'a, DatagramPath> {
         Box::pin(async move {
-            Ok(DatagramPath::Direct(
-                self.policy.resolve(target, Network::Udp).await?,
-            ))
+            let addresses = self.policy.resolve(target, Network::Udp).await?;
+            Ok(
+                if *self.socket == cheeze_transport::socket::Options::default() {
+                    DatagramPath::Direct(addresses)
+                } else {
+                    DatagramPath::DirectWith(addresses, self.socket.clone())
+                },
+            )
         })
     }
 }
@@ -228,6 +270,9 @@ impl DatagramDialer for Resolved<dyn DatagramDialer> {
                     .await
                 {
                     Ok(DatagramPath::Direct(_)) => return Ok(DatagramPath::Direct(addresses)),
+                    Ok(DatagramPath::DirectWith(_, options)) => {
+                        return Ok(DatagramPath::DirectWith(addresses, options));
+                    }
                     Ok(path) => return Ok(path),
                     Err(e) => error = e,
                 }
@@ -275,6 +320,8 @@ pub(super) fn assemble<D: Dialer + 'static>(
     }
     let direct = Arc::new(Direct {
         dialer,
+        socket: Arc::default(),
+        connect_timeout: None,
         policy: Policy {
             tag: None,
             resolver: None,
@@ -315,6 +362,8 @@ fn prepare<D: Dialer + 'static>(
     };
     let base = Arc::new(Direct {
         dialer,
+        socket: Arc::new(config.socket.clone()),
+        connect_timeout: config.connect_timeout,
         policy: policy.clone(),
     });
     assemble_protocol(config, detour, base, policy, clock)
@@ -331,33 +380,111 @@ impl<D: Dialer + 'static> Layers<'_, D> {
         server: Destination,
         credentials: Option<cheeze_transport::auth::Credentials>,
         network: Socks5Network,
-        native_udp_missing: bool,
+        version: socks5::Version,
+        udp_over_tcp: Option<cheeze_transport::uot::Version>,
     ) -> io::Result<Access> {
-        if native_udp_missing && network == Socks5Network::Udp {
-            return Err(invalid(format!(
-                "outbound {:?} requires native TCP for SOCKS5 UDP ASSOCIATE via {:?}",
-                self.policy.tag(),
-                self.detour.map(|d| d.policy.tag())
-            )));
-        }
+        let native_udp = version == socks5::Version::V5 && udp_over_tcp.is_none();
+        let needs_datagram_path = native_udp && self.detour.is_some_and(|hop| !hop.direct);
+        let (udp_lower, network) = match (needs_datagram_path, network) {
+            (true, Socks5Network::Udp) => (Some(self.datagram()?), network),
+            (true, Socks5Network::Both) => match self.datagram() {
+                Ok(lower) => (Some(lower), network),
+                Err(_) => (None, Socks5Network::Tcp),
+            },
+            (_, Socks5Network::Both) if !native_udp && udp_over_tcp.is_none() => {
+                (None, Socks5Network::Tcp)
+            }
+            _ => (None, network),
+        };
         Ok(Access::dual(
             stage(
                 socks5::Client {
                     lower: self.stream()?,
                     server,
                     credentials,
+                    version,
+                    udp_over_tcp,
+                    udp_lower,
+                    udp_socket: self
+                        .detour
+                        .map_or_else(|| self.base.socket.clone(), |d| d.socket.clone()),
                     resolver: Arc::new(self.policy.clone()),
                 },
                 self.policy,
                 "SOCKS5",
             ),
-            if native_udp_missing {
-                Socks5Network::Tcp
-            } else {
-                network
-            },
+            network,
         ))
     }
+    fn trojan(
+        &self,
+        server: Destination,
+        mut options: crate::config::TrojanOutbound,
+        clock: Option<Arc<dyn TimeProvider>>,
+    ) -> io::Result<Access> {
+        let encrypted = options.tls.is_some();
+        let lower = if matches!(options.transport, Some(trojan::Transport::Quic)) {
+            let tls = options
+                .tls
+                .as_ref()
+                .ok_or_else(|| invalid("Trojan QUIC requires TLS"))?;
+            let name = tls_name(tls.server_name.as_deref(), &server).into_owned();
+            let timeout = tls.handshake_timeout;
+            let tls = trojan_tls_config(tls, clock)?;
+            let lower = trojan::QuicClient::new(self.datagram()?, tls, name)?
+                .with_handshake_timeout(timeout);
+            options.transport = None;
+            Arc::new(lower) as Stream
+        } else {
+            let tls = trojan_tls(&server, &options, clock)
+                .map_err(|e| hop_error(e, self.policy.tag(), "Trojan TLS"))?;
+            self.secure(
+                tls,
+                options.multiplex.is_some_and(|mux| mux.brutal.is_some()),
+            )?
+        };
+        let client = trojan::Client {
+            lower,
+            server,
+            key: options.key,
+            transport: options.transport,
+            encrypted,
+        };
+        Ok(if let Some(multiplex) = options.multiplex {
+            Access::dual(
+                stage(
+                    trojan::MultiplexClient::new(client, multiplex),
+                    self.policy,
+                    "Trojan multiplex",
+                ),
+                options.network,
+            )
+        } else {
+            Access::dual(stage(client, self.policy, "Trojan"), options.network)
+        })
+    }
+
+    fn hysteria2(
+        &self,
+        server: Destination,
+        options: crate::config::Hysteria2Outbound,
+        clock: Option<Arc<dyn TimeProvider>>,
+    ) -> io::Result<Access> {
+        let lower = self.datagram()?;
+        let client = hysteria_client_options(&server, &options, clock)
+            .and_then(|opts| hysteria2::Client::new(server, lower, opts))
+            .map_err(|error| hop_error(error, self.policy.tag(), "QUIC TLS"))?;
+        let client = if let Some(realm) = options.realm {
+            client.with_realm(realm, self.stream()?)?
+        } else {
+            client
+        };
+        Ok(Access::dual(
+            stage(client, self.policy, "Hysteria 2"),
+            options.network,
+        ))
+    }
+
     fn stream(&self) -> io::Result<Stream> {
         let Some(d) = self.detour else {
             return Ok(self.base.clone());
@@ -392,11 +519,15 @@ impl<D: Dialer + 'static> Layers<'_, D> {
             lower
         })
     }
-    fn secure(&self, tls: Option<Client>) -> io::Result<Stream> {
+    fn secure(&self, tls: Option<Client>, retain_tcp_control: bool) -> io::Result<Stream> {
         let lower = self.stream()?;
         Ok(match tls {
             Some(tls) => Arc::new(stage(
-                TlsDialer { lower, tls },
+                TlsDialer {
+                    lower,
+                    tls,
+                    retain_tcp_control,
+                },
                 self.policy,
                 "TLS handshake",
             )),
@@ -413,13 +544,12 @@ fn assemble_protocol<D: Dialer + 'static>(
     clock: Option<Arc<dyn TimeProvider>>,
 ) -> io::Result<Outbound> {
     let direct = matches!(config.kind, OutboundKind::Direct);
-    let native = detour.is_none_or(|d| d.direct);
     let layers = Layers {
         base: base.clone(),
         detour,
         policy: &policy,
     };
-    let mut native_udp_missing = false;
+    let socket = base.socket.clone();
     let access = match config.kind {
         OutboundKind::Direct => Access::Both(base.clone(), base),
         OutboundKind::Tuic { server, options } => {
@@ -430,59 +560,41 @@ fn assemble_protocol<D: Dialer + 'static>(
                 .map_err(|error| hop_error(error, policy.tag(), "QUIC TLS"))?;
             Access::dual(stage(client, &policy, "TUIC"), options.network)
         }
-        OutboundKind::Hysteria2 { server, options } => {
-            let lower = layers.datagram()?;
-            let client = hysteria_client_options(&server, &options, clock)
-                .and_then(|opts| hysteria2::Client::new(server, lower, opts))
-                .map_err(|e| hop_error(e, policy.tag(), "QUIC TLS"))?;
-            Access::dual(stage(client, &policy, "Hysteria 2"), options.network)
-        }
+        OutboundKind::Hysteria2 { server, options } => layers.hysteria2(server, *options, clock)?,
         OutboundKind::Http {
             tls,
             server,
             credentials,
+            path,
+            headers,
         } => {
             let tls = http_tls(&server, tls, clock)
                 .map_err(|e| hop_error(e, policy.tag(), "HTTP TLS"))?;
             Access::Stream(Arc::new(stage(
                 http::Connect {
-                    lower: layers.secure(tls)?,
+                    lower: layers.secure(tls, false)?,
                     server,
                     credentials,
+                    path,
+                    headers,
                 },
                 &policy,
                 "HTTP CONNECT",
             )))
         }
-        OutboundKind::Trojan { server, options } => {
-            let tls = trojan_tls(&server, &options, clock)
-                .map_err(|e| hop_error(e, policy.tag(), "Trojan TLS"))?;
-            Access::dual(
-                stage(
-                    trojan::Client {
-                        lower: layers.secure(tls)?,
-                        server,
-                        key: options.key,
-                    },
-                    &policy,
-                    "Trojan",
-                ),
-                options.network,
-            )
-        }
+        OutboundKind::Trojan { server, options } => layers.trojan(server, *options, clock)?,
         OutboundKind::Socks5 {
             server,
             credentials,
             network,
-        } => {
-            native_udp_missing = !native && network != Socks5Network::Tcp;
-            layers.socks(server, credentials, network, native_udp_missing)?
-        }
+            version,
+            udp_over_tcp,
+        } => layers.socks(server, credentials, network, version, udp_over_tcp)?,
     };
     Ok(Outbound {
         policy,
         direct,
+        socket,
         access,
-        native_udp_missing,
     })
 }

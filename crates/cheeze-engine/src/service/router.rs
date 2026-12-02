@@ -378,6 +378,8 @@ mod tests {
                             kind: OutboundKind::Direct,
                             detour: None,
                             domain_resolver: None,
+                            socket: Default::default(),
+                            connect_timeout: None,
                         })
                         .into(),
                     None,

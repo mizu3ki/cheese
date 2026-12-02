@@ -43,15 +43,21 @@ fn hysteria_client_options(
     clock: Option<Arc<dyn TimeProvider>>,
 ) -> io::Result<hysteria2::ClientOptions> {
     let name = tls_name(options.tls.server_name.as_deref(), server);
-    let mut tls = cheeze_tls::client_config_with_verification(
+    let mut tls = cheeze_tls::client_config_with_crypto(
         options.tls.certificate.as_ref().map(|pem| pem.as_pem()),
         clock,
         options.tls.insecure,
         options.tls.pins.clone(),
+        cheeze_tls::Versions::Tls13,
+        &options.tls.crypto,
     )?;
+    if let Some(identity) = &options.tls.client_identity {
+        identity.apply(&mut tls)?;
+    }
     tls.enable_sni = !options.tls.disable_sni;
     Ok(hysteria2::ClientOptions {
         tls,
+        handshake_timeout: options.tls.handshake_timeout,
         server_name: name.into_owned(),
         password: options.password.clone(),
         bandwidth: options.bandwidth,
@@ -62,15 +68,25 @@ fn hysteria_client_options(
 }
 fn http_tls(
     server: &Destination,
-    tls: Option<crate::config::OutboundTlsConfig>,
+    tls: Option<Box<crate::config::OutboundTlsConfig>>,
     clock: Option<Arc<dyn TimeProvider>>,
 ) -> io::Result<Option<Client>> {
     tls.map(|tls| {
-        http::client_tls_with_time(
-            &tls_name(tls.server_name.as_deref(), server),
-            tls.certificate_path.as_deref(),
+        let mut config = cheeze_tls::client_config_with_crypto(
+            tls.certificate.as_ref().map(|pem| pem.as_pem()),
             clock,
-        )
+            tls.insecure,
+            tls.pins,
+            tls.versions,
+            &tls.crypto,
+        )?;
+        if let Some(identity) = &tls.client_identity {
+            identity.apply(&mut config)?;
+        }
+        config.enable_sni = !tls.disable_sni;
+        config.alpn_protocols = tls.alpn;
+        Client::new(config, &tls_name(tls.server_name.as_deref(), server))
+            .map(|client| client.with_handshake_timeout(tls.handshake_timeout))
     })
     .transpose()
 }
@@ -84,19 +100,39 @@ fn trojan_tls(
         .tls
         .as_ref()
         .map(|tls| {
-            let name = tls_name(tls.server_name.as_deref(), server);
-            let mut config = cheeze_tls::client_config_with_versions(
-                tls.certificate.as_ref().map(|pem| pem.as_pem()),
-                clock,
-                tls.insecure,
-                tls.pins.clone(),
-                tls.versions,
-            )?;
-            config.enable_sni = !tls.disable_sni;
-            config.alpn_protocols.clone_from(&tls.alpn);
-            Client::new(config, &name)
+            let mut config = trojan_tls_config(tls, clock)?;
+            if config.alpn_protocols.is_empty()
+                && matches!(
+                    options.transport,
+                    Some(trojan::Transport::Http { .. } | trojan::Transport::Grpc { .. })
+                )
+            {
+                config.alpn_protocols.push(b"h2".to_vec());
+            }
+            Client::new(config, &tls_name(tls.server_name.as_deref(), server))
+                .map(|client| client.with_handshake_timeout(tls.handshake_timeout))
         })
         .transpose()
+}
+
+fn trojan_tls_config(
+    tls: &crate::config::OutboundTlsConfig,
+    clock: Option<Arc<dyn TimeProvider>>,
+) -> io::Result<cheeze_tls::ClientConfig> {
+    let mut config = cheeze_tls::client_config_with_crypto(
+        tls.certificate.as_ref().map(|pem| pem.as_pem()),
+        clock,
+        tls.insecure,
+        tls.pins.clone(),
+        tls.versions,
+        &tls.crypto,
+    )?;
+    if let Some(identity) = &tls.client_identity {
+        identity.apply(&mut config)?;
+    }
+    config.enable_sni = !tls.disable_sni;
+    config.alpn_protocols.clone_from(&tls.alpn);
+    Ok(config)
 }
 fn tls_name<'a>(name: Option<&'a str>, server: &'a Destination) -> Cow<'a, str> {
     match (name, server) {
@@ -160,6 +196,8 @@ impl Outbounds {
                 kind: OutboundKind::Direct,
                 detour: None,
                 domain_resolver: None,
+                socket: Default::default(),
+                connect_timeout: None,
             });
         }
         let mut tags = HashMap::new();
@@ -605,9 +643,13 @@ mod tests {
                 tls: None,
                 server: Destination::Domain("proxy.example".into(), 8080),
                 credentials: None,
+                path: None,
+                headers: Default::default(),
             },
             detour: detour.map(str::to_owned),
             domain_resolver: None,
+            socket: Default::default(),
+            connect_timeout: None,
         }
     }
 
@@ -700,12 +742,12 @@ mod tests {
 
         let target = Destination::Ip(([127, 0, 0, 1], 53).into());
         let Err(error) = outbounds.open_udp(exit, &target).await else {
-            panic!("expected UDP ASSOCIATE to require a native TCP control connection");
+            panic!("expected UDP ASSOCIATE to require a UDP-capable detour");
         };
         assert_eq!(error.kind(), io::ErrorKind::Unsupported);
         assert!(error.to_string().contains("outbound \"exit\""), "{error}");
         assert!(
-            error.to_string().contains("native TCP control connection"),
+            error.to_string().contains("does not support UDP"),
             "{error}"
         );
     }
@@ -725,15 +767,21 @@ mod tests {
                         server: Destination::Ip(entry),
                         credentials: None,
                         network: Socks5Network::Both,
+                        version: Default::default(),
+                        udp_over_tcp: None,
                     },
                     detour: None,
                     domain_resolver: None,
+                    socket: Default::default(),
+                    connect_timeout: None,
                 },
                 OutboundConfig {
                     tag: "direct".into(),
                     kind: OutboundKind::Direct,
                     detour: None,
                     domain_resolver: None,
+                    socket: Default::default(),
+                    connect_timeout: None,
                 },
             ],
             None,

@@ -37,10 +37,14 @@ pub struct ClientOptions {
     pub tls: cheeze_tls::ClientConfig,
     /// TLS server identity.
     pub server_name: String,
+    /// Optional deadline for the QUIC handshake.
+    pub handshake_timeout: Option<Duration>,
     /// TUIC authentication credential.
     pub credential: Credential,
     /// Mode used by outgoing UDP associations.
     pub relay_mode: RelayMode,
+    /// Carries UDP packets through the sing-box UDP-over-stream extension.
+    pub udp_over_stream: bool,
     /// QUIC and heartbeat settings.
     pub transport: Options,
 }
@@ -51,8 +55,11 @@ pub struct Client {
     lower: Arc<dyn DatagramDialer>,
     quic: quinn::ClientConfig,
     server_name: String,
+    handshake_timeout: Option<Duration>,
     credential: Credential,
     relay_mode: RelayMode,
+    udp_over_stream: bool,
+    zero_rtt_handshake: bool,
     heartbeat_interval: Duration,
     current: AsyncMutex<Option<Arc<Link>>>,
 }
@@ -73,8 +80,9 @@ impl Client {
     pub fn new(
         server: Destination,
         lower: Arc<dyn DatagramDialer>,
-        options: ClientOptions,
+        mut options: ClientOptions,
     ) -> io::Result<Self> {
+        options.tls.enable_early_data = options.transport.zero_rtt_handshake;
         let crypto = QuicClientConfig::try_from(options.tls).map_err(invalid)?;
         let mut quic = quinn::ClientConfig::new(Arc::new(crypto));
         quic.transport_config(options.transport.transport()?);
@@ -83,45 +91,59 @@ impl Client {
             lower,
             quic,
             server_name: options.server_name,
+            handshake_timeout: options.handshake_timeout,
             credential: options.credential,
             relay_mode: options.relay_mode,
+            udp_over_stream: options.udp_over_stream,
+            zero_rtt_handshake: options.transport.zero_rtt_handshake,
             heartbeat_interval: options.transport.heartbeat,
             current: AsyncMutex::default(),
         })
     }
 
-    async fn link(&self, opts: DialOptions) -> io::Result<Arc<Link>> {
+    async fn link(
+        &self,
+        opts: DialOptions,
+        opening: Option<&[u8]>,
+    ) -> io::Result<(Arc<Link>, Option<quic::EarlyStream>)> {
+        let opening = opening.filter(|_| self.zero_rtt_handshake);
         let mut current = self.current.lock().await;
         if let Some(link) = current
             .as_ref()
             .filter(|link| link.conn.close_reason().is_none())
         {
-            return Ok(link.clone());
+            return Ok((link.clone(), None));
         }
         let candidates = timeout(opts.socket_timeout, self.lower.targets(&self.server)).await??;
-        let link = timeout(
-            opts.handshake_timeout,
+        let (link, early_stream) = timeout(
+            opts.handshake_timeout
+                .max(self.handshake_timeout.unwrap_or_default()),
             quic::race(candidates, |server| async move {
                 let path =
                     timeout(opts.socket_timeout, self.lower.open_datagram(&server, opts)).await??;
-                let (endpoint, conn) = quic::connect(path, &self.quic, &self.server_name).await?;
+                let (endpoint, conn, early_stream) = quic::connect_with_opening(
+                    path,
+                    &self.quic,
+                    &self.server_name,
+                    opening,
+                    self.handshake_timeout,
+                )
+                .await?;
                 let mut auth = [0; 50];
                 auth[..2].copy_from_slice(&[wire::VERSION, wire::AUTHENTICATE]);
                 auth[2..18].copy_from_slice(&self.credential.uuid);
                 auth[18..].copy_from_slice(&token(&conn, &self.credential)?);
                 wire::send_uni(&conn, &auth).await?;
-                Ok(Link::new(
-                    endpoint,
-                    conn,
-                    self.relay_mode,
-                    self.heartbeat_interval,
+                Ok((
+                    Link::new(endpoint, conn, self.relay_mode, self.heartbeat_interval),
+                    early_stream,
                 ))
             }),
         )
         .await??;
         let link = Arc::new(link);
         *current = Some(link.clone());
-        Ok(link)
+        Ok((link, early_stream))
     }
 }
 
@@ -130,13 +152,18 @@ impl StreamDialer for Client {
         Box::pin(async move {
             let mut header = BytesMut::from(&[wire::VERSION, wire::CONNECT][..]);
             wire::write_address(&mut header, target)?;
-            let link = self.link(opts).await?;
-            let (mut send, recv) = timeout(opts.handshake_timeout, link.conn.open_bi())
-                .await?
-                .map_err(io::Error::other)?;
-            timeout(opts.handshake_timeout, send.write_all(&header))
-                .await?
-                .map_err(io::Error::other)?;
+            let (link, early_stream) = self.link(opts, Some(&header)).await?;
+            let (send, recv) = if let Some(stream) = early_stream {
+                stream
+            } else {
+                let (mut send, recv) = timeout(opts.handshake_timeout, link.conn.open_bi())
+                    .await?
+                    .map_err(io::Error::other)?;
+                timeout(opts.handshake_timeout, send.write_all(&header))
+                    .await?
+                    .map_err(io::Error::other)?;
+                (send, recv)
+            };
             Ok(Session::from_stream(
                 join(recv, send),
                 link.endpoint.local_addr()?,
@@ -152,8 +179,11 @@ impl DatagramDialer for Client {
         opts: DialOptions,
     ) -> Open<'a, DatagramPath> {
         Box::pin(async move {
+            if self.udp_over_stream {
+                return crate::uot::open(self, target, opts, crate::uot::Version::V2).await;
+            }
             wire::write_address(&mut BytesMut::new(), target)?;
-            let link = self.link(opts).await?;
+            let (link, _) = self.link(opts, None).await?;
             let relay = link.associate(self.relay_mode)?;
             Ok(DatagramPath::Proxy(Box::new(relay), target.clone()))
         })

@@ -11,7 +11,7 @@ mod session;
 mod sniff;
 mod udp_forward;
 
-use std::{future::Future, io, net::SocketAddr, sync::Arc};
+use std::{collections::HashMap, future::Future, io, net::SocketAddr, sync::Arc};
 
 use cheeze_rules::{ActionKind, Network, RuleKind};
 use cheeze_transport::tcp::{
@@ -63,6 +63,7 @@ pub struct Service {
 
 struct State {
     router: Router,
+    inbound_detours: HashMap<Arc<str>, Arc<inbound::InboundSettings>>,
 }
 
 impl Service {
@@ -71,6 +72,7 @@ impl Service {
         rule_sources::prepare(config).await?;
         config.compile_rules(RuleKind::Route).map_err(invalid)?;
         Outbounds::new(config.outbounds().to_vec(), Some(config))?;
+        inbound_detour_indexes(config.inbounds())?;
         Ok(())
     }
 
@@ -95,15 +97,26 @@ impl Service {
             ntp.bind(&outbounds)?;
         }
         let rules = config.compile_rules(RuleKind::Route).map_err(invalid)?;
+        let detours = inbound_detour_indexes(&options.inbounds)?;
         let mut inbounds = Vec::with_capacity(options.inbounds.len());
         for inbound in options.inbounds {
             inbounds.push(Inbound::bind(inbound, clock.clone()).await?);
         }
+        let inbound_detours = detours
+            .into_iter()
+            .map(|(source, target)| {
+                inbounds[target]
+                    .injectable()
+                    .map(|settings| (source, settings))
+                    .ok_or_else(|| invalid("target inbound does not accept injected TCP streams"))
+            })
+            .collect::<io::Result<HashMap<_, _>>>()?;
         Ok(Self {
             inbounds,
             ntp,
             rule_refresh: rule_sources::Refresh::new(config)?,
             state: Arc::new(State {
+                inbound_detours,
                 router: Router {
                     rules: std::sync::RwLock::new(Arc::new(rules)),
                     outbounds: Arc::new(outbounds),
@@ -175,6 +188,54 @@ impl Service {
         outbounds.shutdown_dns().await;
         result
     }
+}
+
+fn inbound_detour_indexes(
+    inbounds: &[crate::config::InboundConfig],
+) -> io::Result<Vec<(Arc<str>, usize)>> {
+    use crate::config::{InboundKind, Socks5Network};
+    let mut indexes = HashMap::new();
+    for (index, inbound) in inbounds.iter().enumerate() {
+        if indexes.insert(inbound.tag.as_str(), index).is_some() {
+            return Err(invalid(format!("duplicate inbound tag {:?}", inbound.tag)));
+        }
+    }
+    let mut detours = Vec::new();
+    for inbound in inbounds {
+        let Some(target) = inbound.detour.as_deref() else {
+            continue;
+        };
+        if matches!(inbound.kind, InboundKind::Dns(_)) {
+            return Err(invalid(format!(
+                "DNS inbound {:?} cannot use an inbound detour",
+                inbound.tag
+            )));
+        }
+        let index = *indexes
+            .get(target)
+            .ok_or_else(|| invalid(format!("inbound detour {target:?} not found")))?;
+        if target == inbound.tag {
+            return Err(invalid(format!(
+                "inbound detour {target:?} points to itself"
+            )));
+        }
+        let can_inject = match &inbounds[index].kind {
+            InboundKind::Socks(_) | InboundKind::Http { .. } => true,
+            InboundKind::Direct { network, .. } => *network != Socks5Network::Udp,
+            InboundKind::Trojan(settings) => !matches!(
+                settings.transport,
+                Some(cheeze_transport::trojan::Transport::Quic)
+            ),
+            _ => false,
+        };
+        if !can_inject {
+            return Err(invalid(format!(
+                "inbound detour {target:?} cannot accept injected TCP streams"
+            )));
+        }
+        detours.push((inbound.tag.as_str().into(), index));
+    }
+    Ok(detours)
 }
 
 impl State {

@@ -38,20 +38,32 @@ pub struct TlsDialer {
     pub lower: std::sync::Arc<dyn StreamDialer>,
     /// TLS settings, including the configured name of the peer to authenticate.
     pub tls: cheeze_tls::Client,
+    /// Retains the native TCP socket handle for Linux congestion control.
+    pub retain_tcp_control: bool,
 }
 
 impl StreamDialer for TlsDialer {
     fn open_stream<'a>(&'a self, peer: &'a Destination, opts: DialOptions) -> Open<'a> {
         Box::pin(async move {
-            let session = self.lower.open_stream(peer, opts).await?;
-            tokio::time::timeout(opts.handshake_timeout, connect_tls(session, &self.tls)).await?
+            let mut session = self.lower.open_stream(peer, opts).await?;
+            if self.retain_tcp_control {
+                session.retain_tcp_control()?;
+            }
+            let deadline = self
+                .tls
+                .handshake_timeout()
+                .unwrap_or(opts.handshake_timeout);
+            tokio::time::timeout(deadline, connect_tls(session, &self.tls)).await?
         })
     }
 }
 
 async fn connect_tls(session: Session, tls: &cheeze_tls::Client) -> io::Result<Session> {
     let bound = session.bound_addr();
-    Ok(Session::from_stream(tls.connect(session).await?, bound))
+    let control = session.tcp_control.clone();
+    let mut stream = Session::from_stream(tls.connect(session).await?, bound);
+    stream.tcp_control = control;
+    Ok(stream)
 }
 
 /// Performs a server-side TLS handshake on an accepted session.
@@ -62,7 +74,10 @@ pub async fn accept_tls(
     tls: &cheeze_tls::Server,
 ) -> io::Result<(Session, Option<Vec<u8>>)> {
     let bound = session.bound_addr();
+    let control = session.tcp_control.clone();
     let stream = tls.accept(session).await?;
     let alpn = stream.get_ref().1.alpn_protocol().map(<[u8]>::to_vec);
-    Ok((Session::from_stream(stream, bound), alpn))
+    let mut stream = Session::from_stream(stream, bound);
+    stream.tcp_control = control;
+    Ok((stream, alpn))
 }

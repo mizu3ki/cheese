@@ -29,6 +29,7 @@ use super::{
 pub struct Server {
     endpoint: Endpoint,
     options: Arc<ServerOptions>,
+    realm: Option<super::realm::Server>,
 }
 
 /// Password credential and routing identity for an accepted Hysteria 2 user.
@@ -62,10 +63,14 @@ pub struct ServerOptions {
     pub masquerade: Masquerade,
     /// QUIC connection and transport limits.
     pub quic: QuicOptions,
+    /// Optional deadline for an incoming QUIC handshake.
+    pub handshake_timeout: Option<std::time::Duration>,
     /// Optional packet obfuscation for all traffic on the listening socket.
     pub obfs: Option<super::Obfuscation>,
     /// Idle lifetime of a UDP session. Defaults to five minutes.
     pub udp_timeout: Option<std::time::Duration>,
+    /// Optional rendezvous registration and peer discovery.
+    pub realm: Option<super::RealmOptions>,
 }
 
 impl Server {
@@ -73,23 +78,44 @@ impl Server {
     /// Accepting and routing connections begins in [`Self::serve_until`].
     pub fn bind(
         address: SocketAddr,
+        tls: cheeze_tls::ServerConfig,
+        options: ServerOptions,
+    ) -> io::Result<Self> {
+        Self::bind_with_options(address, tls, options, &Default::default())
+    }
+
+    /// Binds the Hysteria 2 endpoint using the shared listener socket settings.
+    pub fn bind_with_options(
+        address: SocketAddr,
         mut tls: cheeze_tls::ServerConfig,
         options: ServerOptions,
+        socket: &crate::socket::Options,
     ) -> io::Result<Self> {
         tls.alpn_protocols = vec![ALPN.to_vec()];
         let crypto = QuicServerConfig::try_from(tls).map_err(invalid)?;
         let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
         config.transport_config(Arc::new(options.quic.transport()?));
-        let endpoint = super::socket::endpoint(
-            super::socket::direct(address)?,
-            Some(config),
-            options.obfs.clone(),
-            None,
-        )?;
+        let socket = socket.bind_std_udp(address)?;
+        let (realm, socket) = if let Some(options) = &options.realm {
+            let (realm, socket) = super::realm::Server::bind(socket, options.clone())?;
+            (Some(realm), socket)
+        } else {
+            (None, super::socket::direct(socket)?)
+        };
+        let endpoint = super::socket::endpoint(socket, Some(config), options.obfs.clone(), None)?;
         Ok(Self {
             endpoint,
             options: Arc::new(options),
+            realm,
         })
+    }
+
+    /// Selects a resolver for hostnames in the Realm listener's STUN configuration.
+    pub fn with_stun_resolver(mut self, resolver: Arc<dyn crate::socks5::RelayResolver>) -> Self {
+        if let Some(realm) = &mut self.realm {
+            realm.resolver = Some(resolver);
+        }
+        self
     }
 
     /// Returns the listener's actual bound UDP address, including any assigned port.
@@ -111,15 +137,27 @@ impl Server {
     ) -> io::Result<()> {
         let handler = Arc::new(handler);
         let options = self.options;
-        crate::quic::serve_until(
+        let realm_dialer = dialer.clone();
+        let accept = crate::quic::serve_until(
             self.endpoint,
             "hysteria2",
             None,
-            HANDSHAKE_TIMEOUT,
+            options.handshake_timeout.unwrap_or(HANDSHAKE_TIMEOUT),
             move |conn, _| serve(conn, options.clone(), handler.clone(), dialer.clone()),
             shutdown,
-        )
-        .await;
+        );
+        if let Some(realm) = self.realm {
+            let stop = tokio_util::sync::CancellationToken::new();
+            tokio::join!(
+                async {
+                    accept.await;
+                    stop.cancel();
+                },
+                realm.run(realm_dialer, stop.clone())
+            );
+        } else {
+            accept.await;
+        }
         Ok(())
     }
 }

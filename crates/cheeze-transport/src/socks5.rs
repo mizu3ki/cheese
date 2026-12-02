@@ -1,7 +1,8 @@
 //! SOCKS5 authentication, TCP CONNECT and UDP ASSOCIATE.
 
 mod client;
-pub use client::{Client, RelayResolver};
+mod v4;
+pub use client::{Client, RelayResolver, Version};
 use tokio::net::TcpStream;
 mod udp;
 
@@ -46,15 +47,58 @@ enum Failure {
 
 /// Serves TCP tunnels and bidirectional UDP associations through a common routing handler.
 pub async fn serve_with_handler(
-    mut client: TcpStream,
+    client: TcpStream,
     users: &[Credentials],
     handler: &impl Handler,
 ) -> io::Result<()> {
+    serve_with_options(client, users, handler, &Default::default(), None).await
+}
+
+/// Serves a SOCKS connection with configured UDP relay sockets and idle timeout.
+pub async fn serve_with_options(
+    client: TcpStream,
+    users: &[Credentials],
+    handler: &impl Handler,
+    socket: &crate::socket::Options,
+    udp_timeout: Option<Duration>,
+) -> io::Result<()> {
+    let local = client.local_addr()?;
     let peer = client.peer_addr()?;
-    let (command, request) = timeout(Duration::from_secs(10), async {
+    serve_stream(
+        Session::from_tcp_stream(client)?,
+        local,
+        peer,
+        users,
+        handler,
+        socket,
+        udp_timeout,
+    )
+    .await
+}
+
+/// Serves a SOCKS connection carried by an existing byte stream.
+pub async fn serve_stream(
+    mut client: Session,
+    local: SocketAddr,
+    peer: SocketAddr,
+    users: &[Credentials],
+    handler: &impl Handler,
+    socket: &crate::socket::Options,
+    udp_timeout: Option<Duration>,
+) -> io::Result<()> {
+    let (version, command, request) = timeout(Duration::from_secs(10), async {
+        let version = client.read_u8().await?;
+        if version == 4 {
+            let request = v4::read_request(&mut client, users).await?;
+            return Ok((version, 1, request));
+        }
+        if version != VERSION {
+            return Err(invalid("unknown SOCKS version"));
+        }
         let auth_user = negotiate_inbound(&mut client, users).await?;
         let (command, destination) = read_request(&mut client).await?;
         Ok::<_, io::Error>((
+            version,
             command,
             ConnectRequest {
                 destination,
@@ -64,22 +108,51 @@ pub async fn serve_with_handler(
     })
     .await??;
     if command == 3 {
-        return udp::serve_association(client, request, |association| {
-            handler.relay_udp(association)
-        })
+        return udp::serve_association(
+            client,
+            local,
+            peer,
+            request,
+            socket,
+            udp_timeout,
+            |association| handler.relay_udp(association),
+        )
         .await;
+    }
+    if let Some(uot) = crate::uot::Version::inbound(&request.destination) {
+        connect_reply(&mut client, version, Ok(([0; 4], 0).into())).await?;
+        let stream = client;
+        let inbound =
+            crate::uot::Inbound::accept(stream, uot, peer, request.auth_user, udp_timeout).await?;
+        return handler.relay_udp(inbound).await;
     }
     let mut upstream = match handler.connect_tcp(peer, request).await {
         Ok(stream) => stream,
-        Err(ConnectError::Rejected) => return reply(&mut client, Err(Failure::NotAllowed)).await,
-        Err(ConnectError::Unavailable) => return reply(&mut client, Err(Failure::General)).await,
+        Err(ConnectError::Rejected) => {
+            return connect_reply(&mut client, version, Err(Failure::NotAllowed)).await;
+        }
+        Err(ConnectError::Unavailable) => {
+            return connect_reply(&mut client, version, Err(Failure::General)).await;
+        }
         Err(ConnectError::Dial(error)) => {
-            reply(&mut client, Err(dial_failure(&error))).await?;
+            connect_reply(&mut client, version, Err(dial_failure(&error))).await?;
             return Err(error);
         }
     };
-    reply(&mut client, Ok(upstream.bound_addr())).await?;
+    connect_reply(&mut client, version, Ok(upstream.bound_addr())).await?;
     tcp::relay(&mut client, &mut upstream).await
+}
+
+async fn connect_reply(
+    client: &mut Session,
+    version: u8,
+    result: Result<SocketAddr, Failure>,
+) -> io::Result<()> {
+    if version == 4 {
+        v4::reply(client, result.is_ok()).await
+    } else {
+        reply(client, result).await
+    }
 }
 
 fn dial_failure(error: &io::Error) -> Failure {
@@ -193,13 +266,10 @@ fn connect_error(code: u8, command: &str) -> io::Error {
 }
 
 async fn negotiate_inbound<'a>(
-    stream: &mut TcpStream,
+    stream: &mut Session,
     users: &'a [Credentials],
 ) -> io::Result<Option<&'a str>> {
-    let [version, count] = read_array(stream).await?;
-    if version != VERSION {
-        return Err(invalid("expected SOCKS5 greeting"));
-    }
+    let count = stream.read_u8().await?;
     let mut methods = vec![0; usize::from(count)];
     stream.read_exact(&mut methods).await?;
     let method = if users.is_empty() {
@@ -224,7 +294,7 @@ async fn negotiate_inbound<'a>(
     }
     let username = read_counted(stream).await?;
     let password = read_counted(stream).await?;
-    let authenticated = if username.is_empty() || password.is_empty() {
+    let authenticated = if username.is_empty() {
         None
     } else {
         authenticate(users, &username, &password)
@@ -244,7 +314,7 @@ async fn read_counted(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Vec<u
     Ok(bytes)
 }
 
-async fn read_request(stream: &mut TcpStream) -> io::Result<(u8, Destination)> {
+async fn read_request(stream: &mut Session) -> io::Result<(u8, Destination)> {
     let [version, command, reserved, address_type] = read_array(stream).await?;
     if version != VERSION || reserved != 0 {
         return reject(stream, Failure::General, "invalid SOCKS5 request").await;
@@ -266,7 +336,7 @@ async fn read_request(stream: &mut TcpStream) -> io::Result<(u8, Destination)> {
     }
 }
 
-async fn reply(stream: &mut TcpStream, result: Result<SocketAddr, Failure>) -> io::Result<()> {
+async fn reply(stream: &mut Session, result: Result<SocketAddr, Failure>) -> io::Result<()> {
     let (code, address) = match result {
         Ok(address) => (0, address),
         Err(failure) => (failure as u8, SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))),
@@ -277,7 +347,7 @@ async fn reply(stream: &mut TcpStream, result: Result<SocketAddr, Failure>) -> i
     stream.write_all(&response).await
 }
 
-async fn reject<T>(stream: &mut TcpStream, failure: Failure, message: &str) -> io::Result<T> {
+async fn reject<T>(stream: &mut Session, failure: Failure, message: &str) -> io::Result<T> {
     reply(stream, Err(failure)).await?;
     Err(invalid(message))
 }

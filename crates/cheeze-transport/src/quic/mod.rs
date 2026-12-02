@@ -10,7 +10,7 @@ pub(crate) mod tunnel;
 
 /// Direct paths retain every address so the client can race connection attempts.
 pub(crate) enum ClientPath {
-    Direct(Vec<SocketAddr>),
+    Direct(Vec<SocketAddr>, Arc<crate::socket::Options>),
     Proxied {
         socket: Arc<dyn AsyncUdpSocket>,
         remote: SocketAddr,
@@ -20,7 +20,10 @@ pub(crate) enum ClientPath {
 impl ClientPath {
     pub(crate) fn from_outbound(path: DatagramPath, hopping: bool) -> io::Result<Self> {
         let (socket, remote) = match path {
-            DatagramPath::Direct(addresses) => return Ok(Self::Direct(addresses)),
+            DatagramPath::Direct(addresses) => return Ok(Self::Direct(addresses, Arc::default())),
+            DatagramPath::DirectWith(addresses, options) => {
+                return Ok(Self::Direct(addresses, options));
+            }
             DatagramPath::Proxy(relay, target) => relay.quic_socket(target, hopping)?,
         };
         Ok(Self::Proxied { socket, remote })
@@ -48,24 +51,44 @@ pub(crate) async fn connect(
     path: DatagramPath,
     config: &ClientConfig,
     name: &str,
+    handshake_timeout: Option<Duration>,
 ) -> io::Result<(Endpoint, Connection)> {
+    connect_with_opening(path, config, name, None, handshake_timeout)
+        .await
+        .map(|(endpoint, connection, _)| (endpoint, connection))
+}
+
+pub(crate) type EarlyStream = (quinn::SendStream, quinn::RecvStream);
+
+pub(crate) async fn connect_with_opening(
+    path: DatagramPath,
+    config: &ClientConfig,
+    name: &str,
+    opening: Option<&[u8]>,
+    handshake_timeout: Option<Duration>,
+) -> io::Result<(Endpoint, Connection, Option<EarlyStream>)> {
+    let handshake_timeout = handshake_timeout.unwrap_or(Duration::from_secs(10));
     match ClientPath::from_outbound(path, false)? {
-        ClientPath::Direct(addresses) => {
+        ClientPath::Direct(addresses, options) => {
             let attempts = addresses
                 .into_iter()
                 .map(crate::tcp::Destination::Ip)
                 .collect();
-            race(attempts, |target| async move {
-                let crate::tcp::Destination::Ip(remote) = target else {
-                    unreachable!()
-                };
-                let local = if remote.is_ipv4() {
-                    "0.0.0.0:0"
-                } else {
-                    "[::]:0"
-                };
-                let endpoint = Endpoint::client(local.parse().expect("valid wildcard address"))?;
-                handshake(endpoint, config, remote, name).await
+            race(attempts, |target| {
+                let options = &options;
+                async move {
+                    let crate::tcp::Destination::Ip(remote) = target else {
+                        unreachable!()
+                    };
+                    let socket = options.bind_std_udp_to(options.source_address(remote), remote)?;
+                    let endpoint =
+                        Endpoint::new(Default::default(), None, socket, Arc::new(TokioRuntime))?;
+                    timeout(
+                        handshake_timeout,
+                        handshake(endpoint, config, remote, name, opening),
+                    )
+                    .await?
+                }
             })
             .await
         }
@@ -76,7 +99,11 @@ pub(crate) async fn connect(
                 socket,
                 Arc::new(TokioRuntime),
             )?;
-            handshake(endpoint, config, remote, name).await
+            timeout(
+                handshake_timeout,
+                handshake(endpoint, config, remote, name, opening),
+            )
+            .await?
         }
     }
 }
@@ -86,14 +113,38 @@ async fn handshake(
     config: &ClientConfig,
     remote: SocketAddr,
     name: &str,
-) -> io::Result<(Endpoint, Connection)> {
+    opening: Option<&[u8]>,
+) -> io::Result<(Endpoint, Connection, Option<EarlyStream>)> {
     let connecting = endpoint
         .connect_with(config.clone(), remote, name)
         .map_err(io::Error::other)?;
-    let connection = tokio::time::timeout(std::time::Duration::from_secs(10), connecting)
-        .await?
+    let connecting = if let Some(opening) = opening {
+        match connecting.into_0rtt() {
+            Ok((connection, accepted)) => {
+                let open = async {
+                    let (mut send, recv) = connection.open_bi().await.map_err(io::Error::other)?;
+                    send.write_all(opening).await.map_err(io::Error::other)?;
+                    Ok::<_, io::Error>((send, recv))
+                };
+                let (stream, accepted) = tokio::join!(open, accepted);
+                if let Some(error) = connection.close_reason() {
+                    return Err(io::Error::other(error));
+                }
+                return Ok((
+                    endpoint,
+                    connection,
+                    if accepted { Some(stream?) } else { None },
+                ));
+            }
+            Err(connecting) => connecting,
+        }
+    } else {
+        connecting
+    };
+    let connection = connecting
+        .await
         .map_err(|error| io::Error::other(format!("QUIC handshake with {remote}: {error}")))?;
-    Ok((endpoint, connection))
+    Ok((endpoint, connection, None))
 }
 
 /// Owns QUIC handshake and connection tasks for one bound endpoint.
@@ -144,6 +195,66 @@ pub(crate) async fn serve_until<F>(
 mod tests {
     use super::*;
     use crate::tcp::Destination;
+
+    #[tokio::test]
+    async fn resumes_with_an_early_stream_and_falls_back_without_a_ticket() {
+        timeout(Duration::from_secs(5), async {
+            let fixture = |file: &str| {
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../cheeze-box/tests/support/tls")
+                    .join(file)
+            };
+            let mut tls =
+                cheeze_tls::server_config(&fixture("hop-a.pem"), &fixture("hop-a.key")).unwrap();
+            tls.max_early_data_size = u32::MAX;
+            let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
+            let listener = Endpoint::server(
+                quinn::ServerConfig::with_crypto(Arc::new(crypto)),
+                ([127, 0, 0, 1], 0).into(),
+            )
+            .unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let first = listener.accept().await.unwrap().await.unwrap();
+                let (mut reply, mut stream) = first.accept_bi().await.unwrap();
+                let mut head = [0; 3];
+                stream.read_exact(&mut head).await.unwrap();
+                assert_eq!(&head, b"one");
+                reply.write_all(b"ack").await.unwrap();
+                reply.finish().unwrap();
+
+                let second = listener.accept().await.unwrap().await.unwrap();
+                let (_reply, mut stream) = second.accept_bi().await.unwrap();
+                stream.read_exact(&mut head).await.unwrap();
+                assert_eq!(&head, b"two");
+            });
+            let mut tls = cheeze_tls::client_config(Some(&fixture("ca.pem"))).unwrap();
+            tls.enable_early_data = true;
+            let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
+            let config = ClientConfig::new(Arc::new(crypto));
+            let path = || DatagramPath::Direct(vec![addr]);
+
+            let (_endpoint, first, early) =
+                connect_with_opening(path(), &config, "hop-a.test", Some(b"one"), None)
+                    .await
+                    .unwrap();
+            assert!(early.is_none());
+            let (mut send, mut recv) = first.open_bi().await.unwrap();
+            send.write_all(b"one").await.unwrap();
+            assert_eq!(&recv.read_to_end(16).await.unwrap(), b"ack");
+
+            let (_endpoint, _second, early) =
+                connect_with_opening(path(), &config, "hop-a.test", Some(b"two"), None)
+                    .await
+                    .unwrap();
+            let (_send, recv) =
+                early.expect("server accepted 0-RTT after issuing a session ticket");
+            assert!(recv.is_0rtt());
+            server.await.unwrap();
+        })
+        .await
+        .expect("QUIC early-stream test timed out");
+    }
 
     #[tokio::test]
     async fn silent_proxy_candidate_does_not_block_a_reachable_peer() {

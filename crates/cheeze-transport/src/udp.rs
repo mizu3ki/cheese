@@ -57,6 +57,8 @@ pub trait Association: Send + Sync + 'static {
 pub enum DatagramPath {
     /// Ordered candidate socket addresses for a direct path.
     Direct(Vec<SocketAddr>),
+    /// Direct candidates that must use the supplied local socket options.
+    DirectWith(Vec<SocketAddr>, Arc<crate::socket::Options>),
     /// An established proxy association and the destination for this path.
     Proxy(Box<dyn Association>, Destination),
 }
@@ -94,16 +96,8 @@ impl DatagramPath {
     pub async fn connect(self) -> io::Result<Session> {
         match self {
             Self::Proxy(relay, target) => Ok(Session(Path::Proxy(relay, target))),
-            Self::Direct(addresses) => {
-                let mut error = io::Error::new(io::ErrorKind::NotFound, "no UDP destination");
-                for address in addresses {
-                    match connect_direct(address).await {
-                        Ok(socket) => return Ok(Session(Path::Direct(socket))),
-                        Err(failure) => error = failure,
-                    }
-                }
-                Err(error)
-            }
+            Self::Direct(addresses) => connect_direct(addresses, &Default::default()).await,
+            Self::DirectWith(addresses, options) => connect_direct(addresses, &options).await,
         }
     }
 }
@@ -139,15 +133,24 @@ pub(crate) fn copy_packet(data: &[u8], packet: &mut [u8]) -> io::Result<usize> {
     Ok(data.len())
 }
 
-async fn connect_direct(address: SocketAddr) -> io::Result<UdpSocket> {
-    let local: SocketAddr = if address.is_ipv4() {
-        ([0; 4], 0).into()
-    } else {
-        ([0; 8], 0).into()
-    };
-    let socket = UdpSocket::bind(local).await?;
-    socket.connect(address).await?;
-    Ok(socket)
+async fn connect_direct(
+    addresses: Vec<SocketAddr>,
+    options: &crate::socket::Options,
+) -> io::Result<Session> {
+    let mut error = io::Error::new(io::ErrorKind::NotFound, "no UDP destination");
+    for address in addresses {
+        let result = async {
+            let socket = options.bind_udp_to(options.source_address(address), address)?;
+            socket.connect(address).await?;
+            Ok(Session(Path::Direct(socket)))
+        }
+        .await;
+        match result {
+            Ok(socket) => return Ok(socket),
+            Err(failure) => error = failure,
+        }
+    }
+    Err(error)
 }
 
 /// Checks whether a packet source matches the expected destination.

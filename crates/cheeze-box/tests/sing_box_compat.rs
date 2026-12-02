@@ -314,9 +314,318 @@ async fn tuic_tcp_and_both_udp_modes_interoperate_in_both_directions() {
         for mode in ["native", "quic"] {
             let mut outbound = quic_outbound("tuic", server.address("quic-in"));
             outbound["udp_relay_mode"] = json!(mode);
-            assert_quic_traffic(client_bin, work.path(), &format!("{case}-{mode}"), outbound).await;
+            assert_proxy_traffic(client_bin, work.path(), &format!("{case}-{mode}"), outbound)
+                .await;
         }
         server.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn socks_legacy_and_udp_over_tcp_interoperate_in_both_directions() {
+    let reference = sing_box();
+    let work = tempfile::tempdir().unwrap();
+    for (direction, client, server) in quic_directions(&reference) {
+        let remote = Server::start(
+            server,
+            work.path(),
+            direction,
+            &[json!({"type":"socks","tag":"remote","listen":"127.0.0.1","listen_port":0})],
+        )
+        .await;
+        let remote_addr = remote.address("remote");
+        let origin = Origin::start().await;
+        let config = json!({"outbounds":[{"type":"socks","tag":"out","version":"4",
+            "server":remote_addr.ip(),"server_port":remote_addr.port()}]});
+        let response = fetch(
+            Command::new(client),
+            work.path(),
+            &format!("socks4-{direction}"),
+            &config,
+            Some("out"),
+            &origin.url("127.0.0.1"),
+        )
+        .await;
+        assert!(
+            response.status.success(),
+            "{direction}: {}",
+            String::from_utf8_lossy(&response.stderr)
+        );
+        assert_eq!(response.stdout, BODY);
+        origin.served().await;
+
+        for version in ["4a", "5"] {
+            for framing in [1, 2] {
+                let label = format!("socks-{direction}-{version}-uot-{framing}");
+                let outbound = json!({
+                    "type":"socks","tag":"out","version":version,
+                    "server":remote_addr.ip(),"server_port":remote_addr.port(),
+                    "udp_over_tcp":{"enabled":true,"version":framing}
+                });
+                assert_proxy_traffic(client, work.path(), &label, outbound).await;
+            }
+        }
+        remote.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn http_connect_path_and_headers_match_sing_box() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let reference = sing_box();
+    let work = tempfile::tempdir().unwrap();
+    for client in [Path::new(CHEEZE_BOX), reference.as_path()] {
+        let listener = tokio::net::TcpListener::bind(LOOPBACK).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut line = String::new();
+            socket.read_line(&mut line).await.unwrap();
+            assert_eq!(line, "CONNECT /connect%3Ftest=1 HTTP/1.1\r\n");
+            let mut headers = Vec::new();
+            loop {
+                line.clear();
+                assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                headers.push(line.to_ascii_lowercase());
+            }
+            assert!(headers.iter().any(|line| line == "x-fixture: blep\r\n"));
+            socket
+                .get_mut()
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .unwrap();
+            line.clear();
+            socket.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with("GET /probe HTTP/1.1"));
+            loop {
+                line.clear();
+                assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                BODY.len()
+            );
+            socket.get_mut().write_all(head.as_bytes()).await.unwrap();
+            socket.get_mut().write_all(BODY).await.unwrap();
+        });
+        let config = json!({"outbounds":[{"type":"http","server":address.ip(),"server_port":address.port(),
+            "path":"/connect?test=1","headers":{"x-fixture":"blep"}}]});
+        let output = fetch(
+            Command::new(client),
+            work.path(),
+            "connect-header",
+            &config,
+            None,
+            "http://127.0.0.1:12345/probe",
+        )
+        .await;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, BODY);
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn trojan_carriers_interoperate_in_both_directions() {
+    let reference = sing_box();
+    let work = tempfile::tempdir().unwrap();
+    let carriers = [
+        ("ws", true, json!({"type":"ws","path":"/socket"})),
+        (
+            "ws-early",
+            true,
+            json!({"type":"ws","path":"/socket","max_early_data":128,"early_data_header_name":"X-Stream-Data"}),
+        ),
+        (
+            "httpupgrade",
+            true,
+            json!({"type":"httpupgrade","path":"/upgrade","host":"front.test"}),
+        ),
+        (
+            "http1",
+            false,
+            json!({"type":"http","path":"/io","host":"front.test","method":"POST"}),
+        ),
+        (
+            "http2",
+            true,
+            json!({"type":"http","path":"/io","host":"front.test","method":"POST"}),
+        ),
+        (
+            "grpc",
+            true,
+            json!({"type":"grpc","service_name":"fixture-stream"}),
+        ),
+        ("quic", true, json!({"type":"quic"})),
+    ];
+    for (carrier, tls, transport) in carriers {
+        for (direction, client, server) in quic_directions(&reference) {
+            let name = format!("trojan-{carrier}-{direction}");
+            let mut inbound = trojan_inbound("hop-a");
+            inbound["transport"] = transport.clone();
+            if !tls {
+                inbound.as_object_mut().unwrap().remove("tls");
+            }
+            let remote = Server::start(server, work.path(), &name, &[inbound]).await;
+            let mut outbound = trojan_outbound("hop-a", remote.address("hop-a"));
+            outbound["transport"] = transport.clone();
+            if !tls {
+                outbound.as_object_mut().unwrap().remove("tls");
+            }
+            assert_proxy_traffic(client, work.path(), &name, outbound).await;
+            remote.stop().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn trojan_multiplex_interoperates_in_both_directions() {
+    let reference = sing_box();
+    let work = tempfile::tempdir().unwrap();
+    for (protocol, pad) in [
+        ("h2mux", false),
+        ("h2mux", true),
+        ("smux", false),
+        ("yamux", false),
+    ] {
+        for (direction, client, server) in quic_directions(&reference) {
+            let name = format!("trojan-multiplex-{protocol}-{pad}-{direction}");
+            let mut inbound = trojan_inbound("hop-a");
+            inbound["multiplex"] = json!({"enabled":true,"padding":pad});
+            let remote = Server::start(server, work.path(), &name, &[inbound]).await;
+            let mut outbound = trojan_outbound("hop-a", remote.address("hop-a"));
+            outbound["multiplex"] = json!({"enabled":true,"protocol":protocol,"padding":pad,"max_connections":1,"min_streams":8});
+            assert_proxy_traffic(client, work.path(), &name, outbound).await;
+            remote.stop().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn trojan_mutual_tls_interoperates_in_both_directions() {
+    let reference = sing_box();
+    let work = tempfile::tempdir().unwrap();
+    let client_identity = trojan_inbound("hop-b");
+    for curve in ["P256", "P521"] {
+        for (direction, client, server) in quic_directions(&reference) {
+            let name = format!("trojan-mtls-{curve}-{direction}");
+            let mut inbound = trojan_inbound("hop-a");
+            inbound["tls"]["client_authentication"] = json!("require-any");
+            restrict_tls(&mut inbound["tls"], curve);
+            let remote = Server::start(server, work.path(), &name, &[inbound]).await;
+            let mut outbound = trojan_outbound("hop-a", remote.address("hop-a"));
+            outbound["tls"]["client_certificate_path"] =
+                client_identity["tls"]["certificate_path"].clone();
+            outbound["tls"]["client_key_path"] = client_identity["tls"]["key_path"].clone();
+            restrict_tls(&mut outbound["tls"], curve);
+            assert_proxy_traffic(client, work.path(), &name, outbound).await;
+            remote.stop().await;
+        }
+    }
+}
+
+fn restrict_tls(tls: &mut Value, curve: &str) {
+    tls["min_version"] = json!("1.2");
+    tls["max_version"] = json!("1.2");
+    tls["curve_preferences"] = json!([curve]);
+    tls["cipher_suites"] = json!(["TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256"]);
+    tls["handshake_timeout"] = json!("3s");
+}
+
+#[tokio::test]
+async fn trojan_ech_client_connects_to_sing_box() {
+    let reference = sing_box();
+    let work = tempfile::tempdir().unwrap();
+    let generated = Command::new(&reference)
+        .args(["generate", "ech-keypair", "outer.test"])
+        .output()
+        .await
+        .unwrap();
+    assert!(generated.status.success());
+    let pem = String::from_utf8(generated.stdout).unwrap();
+    let key_offset = pem.find("-----BEGIN ECH KEYS-----").unwrap();
+    let (config, key) = pem.split_at(key_offset);
+    let config_file = work.path().join("ech.pem");
+    std::fs::write(&config_file, config).unwrap();
+
+    for carrier in ["tcp", "quic"] {
+        let name = format!("trojan-ech-{carrier}");
+        let mut inbound = trojan_inbound("hop-a");
+        inbound["tls"]["ech"] = json!({"enabled":true,"key":key.lines().collect::<Vec<_>>()});
+        if carrier == "quic" {
+            inbound["transport"] = json!({"type":"quic"});
+        }
+        let remote = Server::start(&reference, work.path(), &name, &[inbound]).await;
+        let mut outbound = trojan_outbound("hop-a", remote.address("hop-a"));
+        outbound["tls"]["ech"] = if carrier == "quic" {
+            outbound["transport"] = json!({"type":"quic"});
+            json!({"enabled":true,"config_path":config_file})
+        } else {
+            json!({"enabled":true,"config":config.trim().lines().collect::<Vec<_>>()})
+        };
+        assert_proxy_traffic(Path::new(CHEEZE_BOX), work.path(), &name, outbound).await;
+        remote.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn native_socks_udp_can_use_a_trojan_detour() {
+    let reference = sing_box();
+    let work = tempfile::tempdir().unwrap();
+    for (direction, client, server) in quic_directions(&reference) {
+        let remote = Server::start(
+            server,
+            work.path(),
+            direction,
+            &[
+                trojan_inbound("hop-a"),
+                json!({"type":"socks","tag":"inner","listen":"127.0.0.1","listen_port":0}),
+            ],
+        )
+        .await;
+        let target = remote.address("inner");
+        let outer = Server::start_config(
+            client,
+            work.path(),
+            &format!("{direction}-detour"),
+            &json!({
+                "inbounds":[{"type":"socks","tag":"entry","listen":"127.0.0.1","listen_port":0}],
+                "outbounds":[
+                    {"type":"socks","tag":"chained","server":target.ip(),"server_port":target.port(),"detour":"hop-a"},
+                    trojan_outbound("hop-a", remote.address("hop-a")),
+                ]
+            }),
+        )
+        .await;
+        udp_echo_through_socks(outer.address("entry"), 0x37).await;
+        outer.stop().await;
+        remote.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn tuic_udp_over_stream_interoperates_in_both_directions() {
+    let reference = sing_box();
+    let work = tempfile::tempdir().unwrap();
+    for (direction, client, server) in quic_directions(&reference) {
+        let label = format!("tuic-uot-{direction}");
+        let remote = Server::start(server, work.path(), &label, &[quic_inbound("tuic")]).await;
+        let mut outbound = quic_outbound("tuic", remote.address("quic-in"));
+        outbound["udp_over_stream"] = json!(true);
+        assert_proxy_traffic(client, work.path(), &label, outbound).await;
+        remote.stop().await;
     }
 }
 
@@ -332,8 +641,94 @@ async fn hysteria2_tcp_and_udp_interoperate_in_both_directions() {
         let server = Server::start(server_bin, work.path(), &case, &[inbound]).await;
         let mut outbound = quic_outbound("hysteria2", server.address("quic-in"));
         outbound["obfs"] = obfs.clone();
-        assert_quic_traffic(client_bin, work.path(), &case, outbound).await;
+        assert_proxy_traffic(client_bin, work.path(), &case, outbound).await;
         server.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn hysteria2_realm_interoperates_in_both_directions() {
+    let reference = sing_box();
+    let work = tempfile::tempdir().unwrap();
+    let stun = UdpSocket::bind(LOOPBACK).await.unwrap();
+    let stun_address = stun.local_addr().unwrap();
+    let stun_task = tokio::spawn(stun_loopback(stun));
+    let listener = tokio::net::TcpListener::bind(LOOPBACK).await.unwrap();
+    let control_address = listener.local_addr().unwrap();
+    drop(listener);
+    let relay = Server::start_config(
+        &reference,
+        work.path(),
+        "realm-service",
+        &json!({
+            "inbounds": [],
+            "services": [{"type":"hysteria-realm","tag":"realm-service",
+                "listen":"127.0.0.1","listen_port":control_address.port(),
+                "users":[{"name":"fixture","token":"loopback-realm-token"}]}]
+        }),
+    )
+    .await;
+    tokio::time::timeout(support::DEADLINE, async {
+        while tokio::net::TcpStream::connect(control_address)
+            .await
+            .is_err()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("realm service did not listen");
+
+    for (direction, client, server) in quic_directions(&reference) {
+        let name = format!("realm-{direction}");
+        let realm = json!({"server_url":format!("http://{control_address}"),
+            "realm_id":name,"token":"loopback-realm-token","stun_servers":[stun_address.to_string()],
+            "ip_version":4});
+        let mut inbound = quic_inbound("hysteria2");
+        inbound["realm"] = realm.clone();
+        let remote = Server::start(server, work.path(), &name, &[inbound]).await;
+        let registered = format!("registered realm={name}");
+        tokio::time::timeout(support::DEADLINE, async {
+            while !relay.logs().contains(&registered) {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("Hysteria2 inbound did not register its Realm");
+
+        let mut outbound = quic_outbound("hysteria2", remote.address("quic-in"));
+        let object = outbound.as_object_mut().unwrap();
+        object.remove("server");
+        object.remove("server_port");
+        object.insert("realm".into(), realm);
+        object.insert("disable_chrome_parrot".into(), json!(true));
+        assert_proxy_traffic(client, work.path(), &name, outbound).await;
+        remote.stop().await;
+    }
+    relay.stop().await;
+    stun_task.abort();
+}
+
+async fn stun_loopback(stun: UdpSocket) {
+    let mut packet = [0u8; 256];
+    loop {
+        let (size, peer) = stun.recv_from(&mut packet).await.unwrap();
+        let SocketAddr::V4(peer) = peer else { continue };
+        if size < 20 || packet[..2] != [0, 1] || packet[4..8] != [0x21, 0x12, 0xa4, 0x42] {
+            continue;
+        }
+        let mut reply = vec![1, 1, 0, 12];
+        reply.extend_from_slice(&packet[4..20]);
+        reply.extend_from_slice(&[0, 0x20, 0, 8, 0, 1]);
+        reply.extend_from_slice(&(peer.port() ^ 0x2112).to_be_bytes());
+        reply.extend(
+            peer.ip()
+                .octets()
+                .into_iter()
+                .zip([0x21, 0x12, 0xa4, 0x42])
+                .map(|(value, mask)| value ^ mask),
+        );
+        stun.send_to(&reply, peer).await.unwrap();
     }
 }
 
@@ -345,7 +740,7 @@ fn quic_directions(reference: &Path) -> [(&'static str, &Path, &Path); 2] {
     ]
 }
 
-async fn assert_quic_traffic(client_bin: &Path, work: &Path, case: &str, outbound: Value) {
+async fn assert_proxy_traffic(client_bin: &Path, work: &Path, case: &str, outbound: Value) {
     let socks = Server::start_config(
         client_bin,
         work,
@@ -406,7 +801,7 @@ async fn udp_echo_through_socks(entry: SocketAddr, marker: u8) {
         echo.await.unwrap();
     })
     .await
-    .expect("TUIC UDP echo through the SOCKS5 frontend timed out");
+    .expect("UDP echo through the SOCKS5 frontend timed out");
 }
 
 #[tokio::test]

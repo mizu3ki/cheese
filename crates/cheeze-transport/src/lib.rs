@@ -13,6 +13,7 @@ pub mod hysteria2;
 mod quic;
 
 pub mod inbound;
+pub mod socket;
 pub mod socks5;
 pub mod stream;
 /// Destinations, TCP dialing, and connected byte-stream sessions.
@@ -21,3 +22,4 @@ pub mod trojan;
 
 pub mod tuic;
 pub mod udp;
+pub mod uot;

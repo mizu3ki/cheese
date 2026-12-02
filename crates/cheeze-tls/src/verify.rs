@@ -82,3 +82,62 @@ impl ServerCertVerifier for Custom {
             .supported_schemes()
     }
 }
+
+#[derive(Debug)]
+pub(super) struct PeerClient {
+    pub custom: Custom,
+    pub required: bool,
+}
+
+impl rustls::server::danger::ClientCertVerifier for PeerClient {
+    fn client_auth_mandatory(&self) -> bool {
+        self.required
+    }
+
+    fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+        &[]
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: UnixTime,
+    ) -> Result<rustls::server::danger::ClientCertVerified, Error> {
+        let cert = rustls::server::ParsedCertificate::try_from(end_entity)?;
+        if self.custom.pins.public_key.is_empty()
+            || self
+                .custom
+                .pins
+                .public_key
+                .contains(&Sha256::digest(cert.subject_public_key_info().as_ref()).into())
+        {
+            return Ok(rustls::server::danger::ClientCertVerified::assertion());
+        }
+        Err(Error::InvalidCertificate(
+            rustls::CertificateError::ApplicationVerificationFailure,
+        ))
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        self.custom.verify_tls12_signature(message, cert, signature)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        self.custom.verify_tls13_signature(message, cert, signature)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.custom.supported_verify_schemes()
+    }
+}

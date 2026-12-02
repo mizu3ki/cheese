@@ -4,7 +4,9 @@ mod client;
 mod congestion;
 mod obfs;
 mod packet;
+mod realm;
 mod server;
+pub use realm::{Options as RealmOptions, PortMappingOptions as RealmPortMappingOptions};
 mod socket;
 mod wire;
 

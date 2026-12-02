@@ -34,6 +34,10 @@ struct ServerOptions {
     server: ServerInput,
     detour: Option<String>,
     domain_resolver: Option<ResolverInput>,
+    #[serde(flatten)]
+    dial: super::service::socket::DialInput,
+    #[serde(flatten)]
+    socket: super::service::socket::SocketInput,
     inet4_range: Option<String>,
     inet6_range: Option<String>,
     tls: Option<ClientInput>,
@@ -118,15 +122,20 @@ pub(crate) struct RemoteDns {
     pub detour: Option<String>,
     pub bootstrap: Option<DomainResolverConfig>,
     pub secure: Option<SecureDns>,
+    pub socket: cheeze_transport::socket::Options,
+    pub connect_timeout: Option<std::time::Duration>,
 }
 
 pub(crate) struct SecureDns {
     certificate: Option<PemData>,
+    client_identity: Option<super::service::proxy_tls::ClientIdentity>,
     pins: cheeze_tls::CertificatePins,
     insecure: bool,
     disable_sni: bool,
     versions: cheeze_tls::Versions,
+    crypto: cheeze_tls::CryptoOptions,
     name: String,
+    handshake_timeout: Option<std::time::Duration>,
     uri: http::Uri,
     method: http::Method,
     headers: http::HeaderMap,
@@ -137,17 +146,22 @@ impl SecureDns {
         &self,
         clock: Option<Arc<dyn cheeze_tls::TimeProvider>>,
     ) -> std::io::Result<cheeze_transport::dns::SecureOptions> {
-        let mut tls = cheeze_tls::client_config_with_versions(
+        let mut tls = cheeze_tls::client_config_with_crypto(
             self.certificate.as_ref().map(PemData::as_pem),
             clock,
             self.insecure,
             self.pins.clone(),
             self.versions,
+            &self.crypto,
         )?;
+        if let Some(identity) = &self.client_identity {
+            identity.apply(&mut tls)?;
+        }
         tls.enable_sni = !self.disable_sni;
         Ok(cheeze_transport::dns::SecureOptions {
             tls,
             server_name: self.name.clone(),
+            handshake_timeout: self.handshake_timeout,
             uri: self.uri.clone(),
             method: self.method.clone(),
             headers: self.headers.clone(),
@@ -194,7 +208,9 @@ pub struct InboundDns {
     pub protocols: Vec<Protocol>,
     /// URI path accepted by HTTPS and HTTP/3 listeners.
     pub path: String,
-    tls: Option<(PemData, PemData, cheeze_tls::Versions)>,
+    /// Optional deadline for encrypted connections to this listener.
+    pub handshake_timeout: Option<std::time::Duration>,
+    tls: Option<super::InboundTlsConfig>,
 }
 
 impl fmt::Debug for InboundDns {
@@ -229,6 +245,12 @@ impl InboundDnsInput {
         let needs_tls = protocols
             .iter()
             .any(|protocol| !matches!(protocol, Protocol::Tcp | Protocol::Udp));
+        let handshake_timeout = self
+            .tls
+            .as_ref()
+            .map(|tls| tls.handshake_timeout(path))
+            .transpose()?
+            .flatten();
         let tls = if needs_tls {
             let mut tls = self
                 .tls
@@ -238,7 +260,15 @@ impl InboundDnsInput {
                 })?;
             let (certificate, key) = tls.identity(path)?;
             let versions = versions(tls.min_version.as_deref(), tls.max_version.as_deref(), path)?;
-            Some((certificate, key, versions))
+            Some(super::InboundTlsConfig {
+                certificate,
+                key,
+                versions,
+                client_auth: tls.client_auth(path)?,
+                crypto: tls.crypto(),
+                handshake_timeout,
+                alpn: Vec::new(),
+            })
         } else {
             None
         };
@@ -252,6 +282,7 @@ impl InboundDnsInput {
             protocols,
             tls,
             path: uri_path,
+            handshake_timeout,
         })
     }
 }
@@ -263,12 +294,14 @@ impl InboundDns {
     ) -> std::io::Result<Option<cheeze_tls::ServerConfig>> {
         self.tls
             .as_ref()
-            .map(|(certificate, key, versions)| {
-                cheeze_tls::server_config_with_versions(
-                    certificate.as_pem(),
-                    key.as_pem(),
+            .map(|tls| {
+                cheeze_tls::server_config_with_crypto(
+                    tls.certificate.as_pem(),
+                    tls.key.as_pem(),
                     clock,
-                    *versions,
+                    tls.versions,
+                    tls.client_auth.as_ref(),
+                    &tls.crypto,
                 )
             })
             .transpose()
@@ -449,6 +482,8 @@ impl ServerOptions {
 
     fn remote(mut self, protocol: Protocol, tag: &str) -> DecodeResult<DnsServer> {
         let path = format!("DNS server {tag:?}");
+        let (socket, connect_timeout) =
+            std::mem::take(&mut self.dial).build(std::mem::take(&mut self.socket), &path)?;
         let target = std::mem::take(&mut self.server).destination(&path, Some(protocol.port()))?;
         let bootstrap = resolver(
             self.domain_resolver.take(),
@@ -471,6 +506,8 @@ impl ServerOptions {
             detour,
             bootstrap,
             secure,
+            socket,
+            connect_timeout,
         })))
     }
 
@@ -484,6 +521,9 @@ impl ServerOptions {
             return Err(invalid(format!("{context}.tls: secure DNS requires TLS")));
         }
         let (certificate, pins) = tls.trust(context)?;
+        let client_identity = tls.client_identity(context)?;
+        let handshake_timeout = tls.handshake_timeout(context)?;
+        let crypto = tls.crypto(context)?;
         let name = present(tls.server_name).unwrap_or(host);
         let path = OneOrMany::into_vec(self.path)
             .into_iter()
@@ -520,7 +560,10 @@ impl ServerOptions {
             uri,
             method,
             headers,
+            handshake_timeout,
             certificate,
+            client_identity,
+            crypto,
             pins,
             insecure: tls.insecure.unwrap_or_default(),
             disable_sni: tls.disable_sni.unwrap_or_default(),

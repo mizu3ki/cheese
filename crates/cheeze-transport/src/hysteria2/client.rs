@@ -8,6 +8,7 @@ use std::{
         atomic::{AtomicU16, AtomicU32, Ordering},
     },
     task::{Context, Poll},
+    time::Duration,
 };
 
 use bytes::Bytes;
@@ -39,6 +40,8 @@ pub struct ClientOptions {
     pub tls: cheeze_tls::ClientConfig,
     /// TLS server name used for the QUIC handshake.
     pub server_name: String,
+    /// Optional deadline for the QUIC handshake.
+    pub handshake_timeout: Option<Duration>,
     /// Password sent in the HTTP/3 authentication request.
     pub password: String,
     /// Local bandwidth parameters for congestion negotiation.
@@ -59,11 +62,13 @@ pub struct Client {
     lower: Arc<dyn DatagramDialer>,
     config: quinn::ClientConfig,
     server_name: String,
+    handshake_timeout: Option<Duration>,
     password: HeaderValue,
     bandwidth: Bandwidth,
     obfs: Option<Obfuscation>,
     hopping: Option<PortHopping>,
     link: AsyncMutex<Option<Arc<Link>>>,
+    realm: Option<super::realm::Client>,
 }
 
 type SendRequest = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
@@ -83,6 +88,7 @@ struct Link {
     udp_supported: bool,
     sessions: UdpChannels,
     next_session: AtomicU32,
+    _realm_mapping: Option<port_control_client::PortMapping>,
 }
 
 impl Client {
@@ -97,6 +103,7 @@ impl Client {
         let ClientOptions {
             mut tls,
             server_name,
+            handshake_timeout,
             password,
             bandwidth,
             quic,
@@ -114,12 +121,62 @@ impl Client {
             lower,
             config,
             server_name,
+            handshake_timeout,
             password,
             bandwidth,
             obfs,
             hopping,
             link: AsyncMutex::new(None),
+            realm: None,
         })
+    }
+}
+
+impl Client {
+    /// Uses a Realm rendezvous service to obtain the server's QUIC address.
+    pub fn with_realm(
+        mut self,
+        options: super::RealmOptions,
+        control: Arc<dyn StreamDialer>,
+    ) -> io::Result<Self> {
+        self.realm = Some(super::realm::Client::new(options, control)?);
+        Ok(self)
+    }
+
+    async fn realm_link(
+        &self,
+        realm: &super::realm::Client,
+        opts: DialOptions,
+    ) -> io::Result<Arc<Link>> {
+        let mut slot = timeout(opts.handshake_timeout, self.link.lock()).await?;
+        if let Some(link) = slot
+            .as_ref()
+            .filter(|link| link.conn.close_reason().is_none())
+        {
+            return Ok(link.clone());
+        }
+        let budget = opts
+            .handshake_timeout
+            .max(self.handshake_timeout.unwrap_or_default());
+        let link = timeout(budget, async {
+            let (socket, peer, mapping) = realm.connect(&*self.lower, opts).await?;
+            let endpoint = super::socket::endpoint(socket, None, self.obfs.clone(), None)?;
+            let pair = connect(
+                endpoint,
+                self.config.clone(),
+                peer,
+                &self.server_name,
+                self.handshake_timeout,
+            )
+            .await?;
+            let mut link = self.authenticate(Carrier::Connected(pair)).await?;
+            link._realm_mapping = mapping;
+            Ok::<_, io::Error>(link)
+        })
+        .await??;
+        let link = Arc::new(link);
+        *slot = Some(link.clone());
+        Ok(link)
     }
 }
 
@@ -184,7 +241,13 @@ impl DatagramDialer for Client {
 
 impl Client {
     async fn link(&self, opts: DialOptions) -> io::Result<Arc<Link>> {
-        if let Some(link) = timeout(opts.handshake_timeout, self.link.lock())
+        if let Some(realm) = &self.realm {
+            return self.realm_link(realm, opts).await;
+        }
+        let budget = opts
+            .handshake_timeout
+            .max(self.handshake_timeout.unwrap_or_default());
+        if let Some(link) = timeout(budget, self.link.lock())
             .await?
             .as_ref()
             .filter(|link| link.conn.close_reason().is_none())
@@ -198,13 +261,13 @@ impl Client {
             _ => {
                 let connected = crate::quic::race(candidates, |target| async move {
                     let path = self.lower.open_datagram(&target, opts).await?;
-                    timeout(opts.handshake_timeout, self.connect(path)).await?
+                    timeout(budget, self.connect(path)).await?
                 })
                 .await?;
                 Carrier::Connected(connected)
             }
         };
-        let deadline = tokio::time::Instant::now() + opts.handshake_timeout;
+        let deadline = tokio::time::Instant::now() + budget;
         let mut slot = tokio::time::timeout_at(deadline, self.link.lock()).await?;
         if let Some(link) = slot
             .as_ref()
@@ -281,16 +344,24 @@ impl Client {
             udp_supported,
             sessions,
             next_session: AtomicU32::new(1),
+            _realm_mapping: None,
         })
     }
 
     async fn connect(&self, path: udp::DatagramPath) -> io::Result<(Endpoint, Connection)> {
         match ClientPath::from_outbound(path, self.hopping.is_some())? {
-            ClientPath::Direct(addresses) => self.connect_direct(addresses).await,
+            ClientPath::Direct(addresses, options) => self.connect_direct(addresses, options).await,
             ClientPath::Proxied { socket, remote } => {
                 let hopping = self.hopping.clone().map(|ports| (remote, ports));
                 let endpoint = super::socket::endpoint(socket, None, self.obfs.clone(), hopping)?;
-                connect(endpoint, self.config.clone(), remote, &self.server_name).await
+                connect(
+                    endpoint,
+                    self.config.clone(),
+                    remote,
+                    &self.server_name,
+                    self.handshake_timeout,
+                )
+                .await
             }
         }
     }
@@ -298,6 +369,7 @@ impl Client {
     async fn connect_direct(
         &self,
         addresses: Vec<SocketAddr>,
+        options: Arc<crate::socket::Options>,
     ) -> io::Result<(Endpoint, Connection)> {
         let mut attempts = JoinSet::new();
         for remote in addresses {
@@ -305,15 +377,14 @@ impl Client {
             let name = self.server_name.clone();
             let obfs = self.obfs.clone();
             let hopping = self.hopping.clone().map(|ports| (remote, ports));
+            let options = options.clone();
+            let handshake_timeout = self.handshake_timeout;
             attempts.spawn(async move {
-                let bind = if remote.is_ipv4() {
-                    ([0; 4], 0).into()
-                } else {
-                    ([0; 8], 0).into()
-                };
-                let socket = super::socket::direct(bind)?;
+                let socket = super::socket::direct(
+                    options.bind_std_udp_to(options.source_address(remote), remote)?,
+                )?;
                 let endpoint = super::socket::endpoint(socket, None, obfs, hopping)?;
-                connect(endpoint, config, remote, &name).await
+                connect(endpoint, config, remote, &name, handshake_timeout).await
             });
         }
         let mut error = io::Error::new(
@@ -335,12 +406,16 @@ async fn connect(
     config: quinn::ClientConfig,
     remote: SocketAddr,
     server_name: &str,
+    handshake_timeout: Option<Duration>,
 ) -> io::Result<(Endpoint, Connection)> {
-    let conn = endpoint
+    let connecting = endpoint
         .connect_with(config, remote, server_name)
-        .map_err(io::Error::other)?
-        .await
         .map_err(io::Error::other)?;
+    let conn = match handshake_timeout {
+        Some(duration) => timeout(duration, connecting).await?,
+        None => connecting.await,
+    }
+    .map_err(io::Error::other)?;
     Ok((endpoint, conn))
 }
 

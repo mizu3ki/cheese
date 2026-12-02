@@ -179,3 +179,92 @@ async fn relays_socks5_udp_to_two_targets_and_releases_the_association() {
         .await
         .expect("UDP lifecycle timed out");
 }
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn direct_tcp_and_udp_use_configured_socket_options() {
+    LocalSet::new()
+        .run_until(timeout(DEADLINE, async {
+            let origin = TcpListener::bind(LOOPBACK).await.unwrap();
+            let target = origin.local_addr().unwrap();
+            let udp = UdpSocket::bind(target).await.unwrap();
+            let iface = if cfg!(target_os = "macos") {
+                "lo0"
+            } else {
+                "lo"
+            };
+            let config = Config::parse(serde_json::json!({
+            "inbounds":[{"type":"direct","listen":"127.0.0.1","listen_port":0,
+                "bind_interface":iface,"udp_timeout":3,"override_address":"127.0.0.1",
+                "override_port":target.port()}],
+            "outbounds":[{"type":"direct","inet4_bind_address":"127.0.0.1","connect_timeout":"1s",
+                "network_strategy":null}]
+        }).to_string()).unwrap();
+            let service = Service::bind(&config).await.unwrap();
+            let listen = service.local_addr().unwrap();
+            let (stop, signal) = oneshot::channel();
+            let proxy = spawn_local(service.run_until(async {
+                let _ = signal.await;
+                Ok(())
+            }));
+            let mut client = TcpStream::connect(listen).await.unwrap();
+            let (mut tcp, source) = origin.accept().await.unwrap();
+            assert!(source.ip().is_loopback());
+            client.write_all(b"tcp").await.unwrap();
+            let mut buf = [0; 3];
+            tcp.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"tcp");
+
+            let client = UdpSocket::bind(LOOPBACK).await.unwrap();
+            client.send_to(b"udp", listen).await.unwrap();
+            let (size, source) = udp.recv_from(&mut buf).await.unwrap();
+            assert!(source.ip().is_loopback());
+            assert_eq!(&buf[..size], b"udp");
+            udp.send_to(b"ack", source).await.unwrap();
+            assert_eq!(client.recv_from(&mut buf).await.unwrap(), (3, listen));
+            assert_eq!(&buf, b"ack");
+            stop.send(()).unwrap();
+            proxy.await.unwrap().unwrap();
+        }))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn injects_the_accepted_tcp_stream_into_the_selected_inbound() {
+    LocalSet::new().run_until(timeout(DEADLINE, async {
+        let origin = TcpListener::bind(LOOPBACK).await.unwrap();
+        let target = origin.local_addr().unwrap();
+        let config = Config::parse(r#"{
+            "inbounds":[
+                {"type":"socks","tag":"outer","detour":"inner","listen":"127.0.0.1","listen_port":0},
+                {"type":"http","tag":"inner","listen":"127.0.0.1","listen_port":0}
+            ],
+            "outbounds":[{"type":"direct","tag":"pass"}],
+            "route":{"rules":[{"inbound":"inner","action":"route","outbound":"pass"},{"action":"reject"}]}
+        }"#).unwrap();
+        let service = Service::bind(&config).await.unwrap();
+        let listen = service.local_addr().unwrap();
+        let (stop, signal) = oneshot::channel();
+        let proxy = spawn_local(service.run_until(async { let _ = signal.await; Ok(()) }));
+        let (mut client, _) = socks_command(listen, 1, ipv4(target)).await;
+        client.write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes()).await.unwrap();
+        let (mut target, _) = origin.accept().await.unwrap();
+        let mut reader = tokio::io::BufReader::new(&mut client);
+        let mut head = String::new();
+        use tokio::io::AsyncBufReadExt as _;
+        reader.read_line(&mut head).await.unwrap();
+        assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+        loop {
+            head.clear();
+            assert_ne!(reader.read_line(&mut head).await.unwrap(), 0);
+            if head == "\r\n" { break; }
+        }
+        target.write_all(b"injected").await.unwrap();
+        let mut buf = [0; 8];
+        reader.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"injected");
+        stop.send(()).unwrap();
+        proxy.await.unwrap().unwrap();
+    })).await.unwrap();
+}

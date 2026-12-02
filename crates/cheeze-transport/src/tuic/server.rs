@@ -19,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     inbound::{Datagram, DatagramSession, Handler},
-    tcp::{self, ConnectRequest, Destination},
+    tcp::{self, ConnectRequest, Destination, Session},
 };
 
 use super::{
@@ -36,6 +36,8 @@ pub struct ServerOptions {
     pub users: Vec<User>,
     /// Maximum time between QUIC handshake and TUIC authentication.
     pub auth_timeout: Duration,
+    /// Optional deadline for the QUIC handshake before TUIC authentication.
+    pub handshake_timeout: Option<Duration>,
     /// Maximum inactivity of a UDP association.
     pub udp_timeout: Duration,
     /// QUIC and heartbeat settings.
@@ -55,10 +57,28 @@ impl Server {
         tls: cheeze_tls::ServerConfig,
         options: ServerOptions,
     ) -> io::Result<Self> {
+        Self::bind_with_options(address, tls, options, &Default::default())
+    }
+
+    /// Binds the TUIC endpoint using the shared listener socket settings.
+    pub fn bind_with_options(
+        address: SocketAddr,
+        mut tls: cheeze_tls::ServerConfig,
+        options: ServerOptions,
+        socket: &crate::socket::Options,
+    ) -> io::Result<Self> {
+        if options.transport.zero_rtt_handshake {
+            tls.max_early_data_size = u32::MAX;
+        }
         let crypto = QuicServerConfig::try_from(tls).map_err(invalid)?;
         let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
         config.transport_config(options.transport.transport()?);
-        let endpoint = Endpoint::server(config, address)?;
+        let endpoint = Endpoint::new(
+            Default::default(),
+            Some(config),
+            socket.bind_std_udp(address)?,
+            Arc::new(quinn::TokioRuntime),
+        )?;
         Ok(Self {
             endpoint,
             options: Arc::new(options),
@@ -82,7 +102,7 @@ impl Server {
             self.endpoint,
             "tuic",
             Some(512),
-            wire::COMMAND_TIMEOUT,
+            options.handshake_timeout.unwrap_or(wire::COMMAND_TIMEOUT),
             move |conn, _| {
                 let options = options.clone();
                 let handler = handler.clone();
@@ -109,7 +129,7 @@ async fn serve_connection(
         .await??;
         let mut packets = RelayTable::new(&conn, user, options.udp_timeout, handler.clone());
         tokio::try_join!(
-            serve_tcp(&conn, user, &handler),
+            serve_tcp(&conn, user, options.udp_timeout, &handler),
             packets.serve(reader, pending),
             heartbeat(&conn, options.transport.heartbeat)
         )?;
@@ -150,6 +170,7 @@ async fn authenticate<'a>(
 async fn serve_tcp(
     conn: &Connection,
     user: &str,
+    udp_timeout: Duration,
     handler: &Arc<impl Handler + 'static>,
 ) -> io::Result<()> {
     let mut tasks = JoinSet::new();
@@ -167,9 +188,16 @@ async fn serve_tcp(
                         }
                         wire::read_address(&mut recv).await?.ok_or_else(|| invalid("missing TUIC target"))
                     }).await;
-                    if let Ok(Ok(destination)) = target
-                        && let Ok(mut upstream) = handler.connect_tcp(peer, ConnectRequest { destination, auth_user: user }).await
-                    {
+                    let Ok(Ok(destination)) = target else {
+                        let _ = send.reset(0u32.into());
+                        return;
+                    };
+                    if let Some(version) = crate::uot::Version::inbound(&destination) {
+                        let stream = Session::from_stream(join(recv, send), peer);
+                        if let Ok(inbound) = crate::uot::Inbound::accept(stream, version, peer, user, Some(udp_timeout)).await {
+                            let _ = handler.relay_udp(inbound).await;
+                        }
+                    } else if let Ok(mut upstream) = handler.connect_tcp(peer, ConnectRequest { destination, auth_user: user }).await {
                         let _ = tcp::relay(&mut join(recv, send), &mut upstream).await;
                     } else {
                         let _ = send.reset(0u32.into());

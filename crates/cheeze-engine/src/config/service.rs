@@ -3,7 +3,6 @@ use std::{
     error::Error,
     fmt,
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    path::PathBuf,
 };
 
 pub use cheeze_dns::Strategy as DomainStrategy;
@@ -16,6 +15,7 @@ mod hysteria2;
 mod ntp;
 pub(super) mod proxy_tls;
 mod quic;
+pub(super) mod socket;
 mod trojan;
 mod tuic;
 pub use hysteria2::{Hysteria2Inbound, Hysteria2Outbound};
@@ -38,6 +38,12 @@ pub struct ServiceConfig {
 pub struct InboundConfig {
     /// Local socket address to bind. Port zero requests a system-assigned port.
     pub listen: SocketAddr,
+    /// Socket options applied before binding the listener.
+    pub socket: cheeze_transport::socket::Options,
+    /// Idle timeout for incoming datagram associations.
+    pub udp_timeout: Option<std::time::Duration>,
+    /// Inbound that receives the established TCP stream after initial protocol handling.
+    pub detour: Option<String>,
     /// Protocol and its listener-specific settings.
     pub kind: InboundKind,
     /// Inbound tag attached to client traffic for routing.
@@ -47,6 +53,15 @@ pub struct InboundConfig {
 /// Supported protocols for accepting proxy traffic.
 #[derive(Clone, Debug)]
 pub enum InboundKind {
+    /// Forward TCP or UDP received at a local listener.
+    Direct {
+        /// Networks on which the listener accepts traffic.
+        network: Socks5Network,
+        /// Optional address override. The original address is retained when absent.
+        override_address: Option<String>,
+        /// Optional port override. The listening port is retained when absent.
+        override_port: Option<u16>,
+    },
     /// SOCKS5 proxy with the supplied users. An empty list permits anonymous clients.
     Socks(Vec<Credentials>),
     /// HTTP proxy with optional TLS and Basic authentication.
@@ -54,14 +69,16 @@ pub enum InboundKind {
         /// Accepted users. An empty list permits anonymous clients.
         users: Vec<Credentials>,
         /// Server TLS settings. When absent, the listener accepts plain HTTP.
-        tls: Option<InboundTlsConfig>,
+        tls: Option<Box<InboundTlsConfig>>,
+        /// Direct the local desktop system proxy to this listener while running.
+        set_system_proxy: bool,
     },
     /// Hysteria 2 over QUIC with its required TLS and server settings.
     Hysteria2(Box<Hysteria2Inbound>),
     /// TUIC v5 over QUIC with TLS and per-user credentials.
     Tuic(Box<TuicInbound>),
     /// Trojan over TCP, with optional TLS on the carrier.
-    Trojan(TrojanInbound),
+    Trojan(Box<TrojanInbound>),
     /// Standalone DNS listener over plain or encrypted transports.
     Dns(Box<super::dns::InboundDns>),
 }
@@ -69,6 +86,7 @@ impl InboundKind {
     /// Returns the protocol name used in the configuration.
     pub const fn name(&self) -> &'static str {
         match self {
+            Self::Direct { .. } => "direct",
             Self::Socks(_) => "socks",
             Self::Http { .. } => "http",
             Self::Hysteria2(_) => "hysteria2",
@@ -90,6 +108,10 @@ pub struct OutboundConfig {
     pub detour: Option<String>,
     /// Optional resolver policy for domain targets dialed by this outbound.
     pub domain_resolver: Option<DomainResolverConfig>,
+    /// Socket options for this outbound when it opens a native path.
+    pub socket: cheeze_transport::socket::Options,
+    /// Time budget for TCP socket establishment.
+    pub connect_timeout: Option<std::time::Duration>,
 }
 
 /// Selects a configured DNS upstream and query options for a domain lookup.
@@ -103,30 +125,18 @@ pub struct DomainResolverConfig {
     pub exchange: cheeze_dns::ExchangeOptions,
 }
 
-/// PEM files used to terminate TLS on an HTTP proxy listener.
-#[derive(Clone, Debug)]
-pub struct InboundTlsConfig {
-    /// Path to the PEM-encoded certificate chain.
-    pub certificate_path: PathBuf,
-    /// Path to the PEM-encoded private key for the certificate.
-    pub key_path: PathBuf,
-}
+/// TLS identity and protocol versions for an HTTP proxy listener.
+pub type InboundTlsConfig = trojan::ServerTls;
 
-/// Settings for TLS on an outbound HTTP proxy connection.
-#[derive(Clone, Debug)]
-pub struct OutboundTlsConfig {
-    /// TLS peer name. The proxy host is used when this is absent.
-    pub server_name: Option<String>,
-    /// Optional path to a PEM bundle that supplies the trusted roots.
-    pub certificate_path: Option<PathBuf>,
-}
+/// TLS trust policy and peer identity for an HTTP proxy connection.
+pub type OutboundTlsConfig = trojan::ClientTls;
 
 /// Supported ways to reach a routed destination.
 #[derive(Clone, Debug)]
 pub enum OutboundKind {
     /// Open a system-backed path to the destination without a proxy hop.
     Direct,
-    /// Reach the destination through a SOCKS5 proxy.
+    /// Reach the destination through a SOCKS proxy.
     Socks5 {
         /// Address of the SOCKS5 proxy server.
         server: Destination,
@@ -134,11 +144,19 @@ pub enum OutboundKind {
         credentials: Option<Credentials>,
         /// Requested TCP and UDP capabilities. UDP also requires a native control socket.
         network: Socks5Network,
+        /// SOCKS handshake version for outbound connections.
+        version: cheeze_transport::socks5::Version,
+        /// Optional UDP-over-TCP protocol extension.
+        udp_over_tcp: Option<cheeze_transport::uot::Version>,
     },
     /// Reach the destination through an HTTP CONNECT proxy.
     Http {
         /// Optional TLS for the carrier stream to the HTTP proxy.
-        tls: Option<OutboundTlsConfig>,
+        tls: Option<Box<OutboundTlsConfig>>,
+        /// Optional custom CONNECT request target.
+        path: Option<http::uri::PathAndQuery>,
+        /// Additional headers for the CONNECT request.
+        headers: http::HeaderMap,
         /// Address of the HTTP proxy server.
         server: Destination,
         /// Optional HTTP Basic proxy credentials.
@@ -196,7 +214,11 @@ pub(super) type DecodeResult<T> = Result<T, ServiceConfigError>;
 pub(super) struct InboundInput {
     tag: Option<String>,
     listen: Option<IpAddr>,
-    listen_port: u16,
+    listen_port: Option<u16>,
+    #[serde(flatten)]
+    socket: socket::SocketInput,
+    udp_timeout: Option<socket::UdpTimeout>,
+    detour: Option<String>,
     #[serde(flatten)]
     protocol: InboundProtocol,
 }
@@ -204,12 +226,22 @@ pub(super) struct InboundInput {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 enum InboundProtocol {
+    Direct {
+        network: Option<OneOrMany<NetworkInput>>,
+        override_address: Option<String>,
+        override_port: Option<u16>,
+    },
     Socks {
         users: Option<Vec<AuthInput>>,
+        #[serde(rename = "domain_resolver")]
+        _domain_resolver: Option<ResolverInput>,
     },
     Http {
         users: Option<Vec<AuthInput>>,
-        tls: Option<HttpServerTls>,
+        tls: Option<Box<proxy_tls::ServerTlsInput>>,
+        set_system_proxy: Option<bool>,
+        #[serde(rename = "domain_resolver")]
+        _domain_resolver: Option<ResolverInput>,
     },
     Hysteria2(Box<hysteria2::InboundInput>),
     Tuic(Box<tuic::InboundInput>),
@@ -220,19 +252,55 @@ enum InboundProtocol {
 impl InboundInput {
     pub(super) fn build(self, index: usize) -> DecodeResult<InboundConfig> {
         let path = format!("inbounds[{index}]");
+        let udp_timeout = self
+            .udp_timeout
+            .map(|timeout| timeout.build(&path))
+            .transpose()?
+            .flatten();
         let kind = match self.protocol {
-            InboundProtocol::Socks { users } => {
+            InboundProtocol::Direct {
+                network,
+                override_address,
+                override_port,
+            } => {
+                let override_address = present(override_address);
+                if override_address
+                    .as_ref()
+                    .is_some_and(|host| host.contains('\0'))
+                {
+                    return Err(invalid(format!("{path}.override_address: invalid host")));
+                }
+                InboundKind::Direct {
+                    network: network_value(network),
+                    override_address,
+                    override_port: override_port.filter(|port| *port != 0),
+                }
+            }
+            InboundProtocol::Socks { users, .. } => {
                 InboundKind::Socks(auth_users(users, &path, Credentials::validate_socks5)?)
             }
-            InboundProtocol::Http { users, tls } => InboundKind::Http {
+            InboundProtocol::Http {
+                users,
+                tls,
+                set_system_proxy,
+                ..
+            } => InboundKind::Http {
+                set_system_proxy: set_system_proxy.unwrap_or(false),
                 users: auth_users(users, &path, Credentials::validate_http_basic)?,
-                tls: tls.map(|tls| tls.build(&path)).transpose()?.flatten(),
+                tls: tls
+                    .filter(|tls| tls.enabled == Some(true))
+                    .map(|tls| http_inbound_tls(*tls, &path).map(Box::new))
+                    .transpose()?,
             },
             InboundProtocol::Hysteria2(options) => {
-                InboundKind::Hysteria2(Box::new(options.build(&path)?))
+                InboundKind::Hysteria2(Box::new(options.build(&path, udp_timeout)?))
             }
-            InboundProtocol::Tuic(options) => InboundKind::Tuic(Box::new(options.build(&path)?)),
-            InboundProtocol::Trojan(options) => InboundKind::Trojan(options.build(&path)?),
+            InboundProtocol::Tuic(options) => {
+                InboundKind::Tuic(Box::new(options.build(&path, udp_timeout)?))
+            }
+            InboundProtocol::Trojan(options) => {
+                InboundKind::Trojan(Box::new(options.build(&path)?))
+            }
             InboundProtocol::Dns(options) => InboundKind::Dns(Box::new(options.build(&path)?)),
         };
         Ok(InboundConfig {
@@ -240,8 +308,11 @@ impl InboundInput {
             tag: present(self.tag).unwrap_or_else(|| index.to_string()),
             listen: SocketAddr::new(
                 self.listen.unwrap_or(Ipv4Addr::LOCALHOST.into()),
-                self.listen_port,
+                self.listen_port.unwrap_or_default(),
             ),
+            socket: self.socket.build(&path)?,
+            udp_timeout,
+            detour: present(self.detour),
         })
     }
 }
@@ -251,6 +322,10 @@ pub(super) struct OutboundInput {
     tag: Option<String>,
     detour: Option<String>,
     domain_resolver: Option<ResolverInput>,
+    #[serde(flatten)]
+    dial: socket::DialInput,
+    #[serde(flatten)]
+    socket: socket::SocketInput,
     #[serde(flatten)]
     protocol: OutboundProtocol,
 }
@@ -268,6 +343,7 @@ enum OutboundProtocol {
         username: Option<String>,
         password: Option<String>,
         version: Option<String>,
+        udp_over_tcp: Option<UdpOverTcpInput>,
         network: Option<OneOrMany<NetworkInput>>,
         #[serde(flatten)]
         extra: Unsupported,
@@ -277,7 +353,9 @@ enum OutboundProtocol {
         server: ServerInput,
         username: Option<String>,
         password: Option<String>,
-        tls: Option<HttpClientTls>,
+        tls: Option<Box<proxy_tls::ClientInput>>,
+        path: Option<String>,
+        headers: Option<indexmap::IndexMap<String, OneOrMany<String>>>,
         #[serde(flatten)]
         extra: Unsupported,
     },
@@ -299,18 +377,34 @@ impl OutboundInput {
                 username,
                 password,
                 version,
+                udp_over_tcp,
                 network,
                 extra,
             } => {
                 reject_extra(extra, &path)?;
-                if !matches!(version.as_deref(), None | Some("" | "5")) {
-                    return Err(invalid(format!("{path}.version: expected SOCKS version 5")));
+                use cheeze_transport::socks5::Version;
+                let version = match version.as_deref() {
+                    None | Some("" | "5") => Version::V5,
+                    Some("4") => Version::V4,
+                    Some("4a") => Version::V4a,
+                    _ => return Err(invalid(format!("{path}.version: expected 4, 4a, or 5"))),
+                };
+                let udp_over_tcp = udp_over_tcp
+                    .map(|options| options.build(&path))
+                    .transpose()?
+                    .flatten();
+                let network = network_value(network);
+                if network == Socks5Network::Udp && version != Version::V5 && udp_over_tcp.is_none()
+                {
+                    return Err(invalid(format!("{path}: SOCKS4 native UDP is unavailable")));
                 }
                 OutboundKind::Socks5 {
                     server: server.destination(&path, None)?,
                     credentials: AuthInput { username, password }
                         .build(&path, Credentials::validate_socks5)?,
-                    network: network_value(network),
+                    network,
+                    version,
+                    udp_over_tcp,
                 }
             }
             OutboundProtocol::Http {
@@ -318,24 +412,36 @@ impl OutboundInput {
                 username,
                 password,
                 tls,
+                path: request_path,
+                headers,
                 extra,
             } => {
                 reject_extra(extra, &path)?;
+                let headers = http_headers(headers, &path)?;
+                let request_path = connect_path(request_path, &headers, &path)?;
                 OutboundKind::Http {
                     server: server.destination(&path, None)?,
                     credentials: AuthInput { username, password }
                         .build(&path, Credentials::validate_http_basic)?,
-                    tls: tls.and_then(HttpClientTls::build),
+                    tls: tls
+                        .filter(|tls| tls.enabled == Some(true))
+                        .map(|tls| http_outbound_tls(*tls, &path).map(Box::new))
+                        .transpose()?,
+                    path: request_path,
+                    headers,
                 }
             }
             OutboundProtocol::Trojan(options) => options.build(&path)?,
             OutboundProtocol::Hysteria2(options) => options.build(&path)?,
             OutboundProtocol::Tuic(options) => options.build(&path)?,
         };
+        let (socket, connect_timeout) = self.dial.build(self.socket, &path)?;
         Ok(OutboundConfig {
             kind,
             tag: present(self.tag).unwrap_or_else(|| index.to_string()),
             detour: present(self.detour),
+            socket,
+            connect_timeout,
             domain_resolver: resolver(self.domain_resolver, &format!("{path}.domain_resolver"))?,
         })
     }
@@ -443,46 +549,112 @@ fn network_value(network: Option<OneOrMany<NetworkInput>>) -> Socks5Network {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct HttpServerTls {
-    enabled: Option<bool>,
-    certificate_path: Option<String>,
-    key_path: Option<String>,
+fn http_inbound_tls(
+    mut tls: proxy_tls::ServerTlsInput,
+    path: &str,
+) -> DecodeResult<InboundTlsConfig> {
+    let (certificate, key) = tls.identity(path)?;
+    let versions =
+        proxy_tls::versions(tls.min_version.as_deref(), tls.max_version.as_deref(), path)?;
+    let alpn = http_alpn(tls.alpn.take(), path)?;
+    Ok(InboundTlsConfig {
+        certificate,
+        key,
+        client_auth: tls.client_auth(path)?,
+        handshake_timeout: tls.handshake_timeout(path)?,
+        crypto: tls.crypto(),
+        versions,
+        alpn,
+    })
 }
 
-impl HttpServerTls {
-    fn build(self, path: &str) -> DecodeResult<Option<InboundTlsConfig>> {
-        if !self.enabled.unwrap_or_default() {
-            return Ok(None);
-        }
-        let pem_path = |value, name| {
-            present(value)
-                .map(PathBuf::from)
-                .ok_or_else(|| invalid(format!("{path}.tls.{name}: expected a PEM file path")))
-        };
-        Ok(Some(InboundTlsConfig {
-            certificate_path: pem_path(self.certificate_path, "certificate_path")?,
-            key_path: pem_path(self.key_path, "key_path")?,
-        }))
-    }
+fn http_outbound_tls(
+    mut tls: proxy_tls::ClientInput,
+    path: &str,
+) -> DecodeResult<OutboundTlsConfig> {
+    let (certificate, pins) = tls.trust(path)?;
+    let versions =
+        proxy_tls::versions(tls.min_version.as_deref(), tls.max_version.as_deref(), path)?;
+    let alpn = http_alpn(tls.alpn.take(), path)?;
+    Ok(OutboundTlsConfig {
+        server_name: present(tls.server_name.take()),
+        certificate,
+        client_identity: tls.client_identity(path)?,
+        insecure: tls.insecure.unwrap_or_default(),
+        disable_sni: tls.disable_sni.unwrap_or_default(),
+        handshake_timeout: tls.handshake_timeout(path)?,
+        crypto: tls.crypto(path)?,
+        pins,
+        versions,
+        alpn,
+    })
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct HttpClientTls {
-    enabled: Option<bool>,
-    server_name: Option<String>,
-    certificate_path: Option<String>,
-}
-
-impl HttpClientTls {
-    fn build(self) -> Option<OutboundTlsConfig> {
-        self.enabled.unwrap_or_default().then(|| OutboundTlsConfig {
-            server_name: present(self.server_name),
-            certificate_path: present(self.certificate_path).map(PathBuf::from),
+fn connect_path(
+    input: Option<String>,
+    headers: &http::HeaderMap,
+    path: &str,
+) -> DecodeResult<Option<http::uri::PathAndQuery>> {
+    let parsed = present(input)
+        .map(|value| {
+            let encoded = encode_connect_path(&value)
+                .ok_or_else(|| invalid(format!("{path}.path: invalid percent encoding")))?;
+            encoded
+                .parse::<http::uri::PathAndQuery>()
+                .map_err(|_| invalid(format!("{path}.path: invalid CONNECT request path")))
         })
+        .transpose()?;
+    if parsed.is_some() && headers.contains_key(http::header::HOST) {
+        return Err(invalid(format!("{path}: cannot set both path and Host")));
     }
+    Ok(parsed)
+}
+
+fn encode_connect_path(path: &str) -> Option<String> {
+    use std::fmt::Write as _;
+    let mut result = String::with_capacity(path.len());
+    for (index, byte) in path.bytes().enumerate() {
+        if byte == b'%' {
+            if !path
+                .as_bytes()
+                .get(index + 1..index + 3)?
+                .iter()
+                .all(u8::is_ascii_hexdigit)
+            {
+                return None;
+            }
+            result.push('%');
+        } else if byte.is_ascii_alphanumeric() || b"/-_.~$&+,;=:@".contains(&byte) {
+            result.push(char::from(byte));
+        } else {
+            write!(result, "%{byte:02X}").expect("writing to String");
+        }
+    }
+    Some(result)
+}
+
+fn http_alpn(input: Option<OneOrMany<String>>, path: &str) -> DecodeResult<Vec<Vec<u8>>> {
+    match input {
+        None => Ok(vec![b"http/1.1".to_vec()]),
+        Some(values) => proxy_tls::alpn(Some(values), path),
+    }
+}
+
+fn http_headers(
+    input: Option<indexmap::IndexMap<String, OneOrMany<String>>>,
+    path: &str,
+) -> DecodeResult<http::HeaderMap> {
+    let mut headers = http::HeaderMap::new();
+    for (name, values) in input.unwrap_or_default() {
+        let name = http::HeaderName::try_from(name)
+            .map_err(|_| invalid(format!("{path}: invalid HTTP header name")))?;
+        for value in OneOrMany::into_vec(Some(values)) {
+            let value = http::HeaderValue::try_from(value)
+                .map_err(|_| invalid(format!("{path}.headers.{name}: invalid header value")))?;
+            headers.append(name.clone(), value);
+        }
+    }
+    Ok(headers)
 }
 
 #[derive(Deserialize)]
@@ -490,6 +662,43 @@ impl HttpClientTls {
 struct PasswordUser {
     name: Option<String>,
     password: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum UdpOverTcpInput {
+    Enabled(bool),
+    Options(UdpOverTcpOptions),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UdpOverTcpOptions {
+    enabled: Option<bool>,
+    version: Option<u8>,
+}
+
+impl UdpOverTcpInput {
+    fn build(self, path: &str) -> DecodeResult<Option<cheeze_transport::uot::Version>> {
+        use cheeze_transport::uot::Version;
+        let (enabled, version) = match self {
+            Self::Enabled(enabled) => (enabled, 0),
+            Self::Options(options) => (
+                options.enabled.unwrap_or(false),
+                options.version.unwrap_or(0),
+            ),
+        };
+        let version = match version {
+            0 | 2 => Version::V2,
+            1 => Version::Legacy,
+            _ => {
+                return Err(invalid(format!(
+                    "{path}.udp_over_tcp.version: expected 1 or 2"
+                )));
+            }
+        };
+        Ok(enabled.then_some(version))
+    }
 }
 
 #[derive(Deserialize)]
@@ -680,8 +889,14 @@ mod tests {
         assert!(matches!(&config.outbounds[0].kind,
             OutboundKind::Http { credentials: Some(user), .. } if user.username == "bob" && user.password.is_empty()
         ));
+        let overlong = "x".repeat(256);
         for (proxy, username, password, error) in [
-            ("socks", "alice", "", "password must be 1 to 255 bytes"),
+            (
+                "socks",
+                "alice",
+                overlong.as_str(),
+                "password must be at most 255 bytes",
+            ),
             (
                 "http",
                 "alice:other",
@@ -724,8 +939,12 @@ mod tests {
         else {
             panic!("expected HTTPS inbound")
         };
-        assert_eq!(inbound.certificate_path.to_str(), Some("proxy.pem"));
-        assert_eq!(inbound.key_path.to_str(), Some("proxy-key.pem"));
+        assert!(
+            matches!(&inbound.certificate, proxy_tls::PemData::File(path) if path == std::path::Path::new("proxy.pem"))
+        );
+        assert!(
+            matches!(&inbound.key, proxy_tls::PemData::File(path) if path == std::path::Path::new("proxy-key.pem"))
+        );
         let OutboundKind::Http {
             tls: Some(outbound),
             ..
@@ -734,9 +953,8 @@ mod tests {
             panic!("expected HTTPS outbound")
         };
         assert_eq!(outbound.server_name.as_deref(), Some("proxy.example"));
-        assert_eq!(
-            outbound.certificate_path.as_deref(),
-            Some(std::path::Path::new("root.pem"))
+        assert!(
+            matches!(&outbound.certificate, Some(proxy_tls::PemData::File(path)) if path == std::path::Path::new("root.pem"))
         );
     }
 
@@ -756,10 +974,7 @@ mod tests {
             r#"{"inbounds":[{"type":"http","listen_port":8080,"tls":{"enabled":true}}]}"#,
         )
         .unwrap_err();
-        assert!(
-            missing.to_string().contains("tls.certificate_path"),
-            "{missing}"
-        );
+        assert!(missing.to_string().contains("tls.certificate"), "{missing}");
         let socks = Config::parse(
             r#"{"inbounds":[{"type":"socks","listen_port":1080,"tls":{"enabled":true}}]}"#,
         )

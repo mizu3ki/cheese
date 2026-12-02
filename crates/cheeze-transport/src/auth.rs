@@ -23,13 +23,14 @@ impl fmt::Debug for Credentials {
 }
 
 impl Credentials {
-    /// Requires both credentials to be between 1 and 255 bytes, inclusive.
-    /// Returns [`io::ErrorKind::InvalidInput`] when either length is out of range.
+    /// Validates the SOCKS username and password lengths.
+    /// An empty password allows authentication through SOCKS4 and SOCKS4a.
     pub fn validate_socks5(&self) -> io::Result<()> {
-        for (name, value) in [("username", &self.username), ("password", &self.password)] {
-            if !(1..=255).contains(&value.len()) {
-                return Err(invalid(format!("{name} must be 1 to 255 bytes for SOCKS5")));
-            }
+        if self.username.is_empty() || self.username.len() > 255 {
+            return Err(invalid("SOCKS username must be 1 to 255 bytes"));
+        }
+        if self.password.len() > 255 {
+            return Err(invalid("SOCKS password must be at most 255 bytes"));
         }
         Ok(())
     }

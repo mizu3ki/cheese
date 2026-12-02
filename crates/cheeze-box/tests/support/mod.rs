@@ -89,7 +89,7 @@ impl Server {
         server
     }
 
-    fn logs(&self) -> String {
+    pub fn logs(&self) -> String {
         fs::read_to_string(&self.log).unwrap_or_default()
     }
 

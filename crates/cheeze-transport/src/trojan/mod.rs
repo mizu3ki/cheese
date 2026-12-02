@@ -1,6 +1,19 @@
 //! Trojan streams and framed datagrams over a TLS or TCP carrier.
 
+mod brutal;
+mod carrier;
+mod http2;
+mod mux;
+mod mux_padding;
+mod mux_session;
 mod packet;
+pub use brutal::Bandwidth as BrutalBandwidth;
+pub use mux::{
+    Client as MultiplexClient, Options as MultiplexOptions, Protocol as MultiplexProtocol,
+};
+mod quic;
+pub use carrier::Transport;
+pub use quic::{Client as QuicClient, Server as QuicServer};
 mod stream;
 
 use std::{collections::HashMap, fmt, io, net::SocketAddr, time::Duration};
@@ -83,18 +96,15 @@ pub struct Client {
     pub server: Destination,
     /// Credential sent in the Trojan request header.
     pub key: Key,
+    /// Optional transport wrapping the native Trojan stream.
+    pub transport: Option<Transport>,
+    /// Whether the lower byte-stream carrier runs TLS.
+    pub encrypted: bool,
 }
 
 impl StreamDialer for Client {
     fn open_stream<'a>(&'a self, target: &'a Destination, opts: DialOptions) -> Open<'a> {
-        Box::pin(async move {
-            let header = request(&self.key, CONNECT, target)?;
-            let carrier = self.lower.open_stream(&self.server, opts).await?;
-            Ok(Session::from_stream(
-                stream::PendingRequest::new(carrier, header),
-                ([0; 4], 0).into(),
-            ))
-        })
+        Box::pin(self.connect(target, opts, false))
     }
 }
 
@@ -106,9 +116,53 @@ impl crate::udp::DatagramDialer for Client {
     ) -> Open<'a, crate::udp::DatagramPath> {
         Box::pin(async move {
             let header = request(&self.key, UDP_ASSOCIATE, target)?;
-            let carrier = self.lower.open_stream(&self.server, opts).await?;
+            let (carrier, header) = self.carrier(header, opts, false).await?;
             Ok(packet::outbound(carrier, target.clone(), header))
         })
+    }
+}
+
+impl Client {
+    async fn connect(
+        &self,
+        target: &Destination,
+        opts: DialOptions,
+        brutal: bool,
+    ) -> io::Result<Session> {
+        let header = request(&self.key, CONNECT, target)?;
+        let (carrier, header) = self.carrier(header, opts, brutal).await?;
+        let control = carrier.tcp_control.clone();
+        let mut session = Session::from_stream(
+            stream::PendingRequest::new(carrier, header),
+            ([0; 4], 0).into(),
+        );
+        session.tcp_control = control;
+        Ok(session)
+    }
+
+    async fn carrier(
+        &self,
+        header: Bytes,
+        opts: DialOptions,
+        brutal: bool,
+    ) -> io::Result<(Session, Bytes)> {
+        let mut carrier = self.lower.open_stream(&self.server, opts).await?;
+        if brutal {
+            carrier.retain_tcp_control()?;
+        }
+        match &self.transport {
+            Some(transport) => {
+                let control = carrier.tcp_control.clone();
+                let (mut session, header) = timeout(
+                    opts.handshake_timeout,
+                    transport.connect(carrier, &self.server, header, self.encrypted),
+                )
+                .await??;
+                session.tcp_control = control;
+                Ok((session, header))
+            }
+            None => Ok((carrier, header)),
+        }
     }
 }
 
@@ -128,12 +182,61 @@ fn request(key: &Key, command: u8, destination: &Destination) -> io::Result<Byte
 /// bytes already consumed during authentication. The future runs through the
 /// end of the tunnel or datagram association.
 pub async fn serve_stream(
+    session: Session,
+    peer: SocketAddr,
+    alpn: Option<&[u8]>,
+    users: &[User],
+    fallback: &Fallback,
+    handler: &impl Handler,
+) -> io::Result<()> {
+    serve_inner(
+        session,
+        peer,
+        alpn,
+        users,
+        fallback,
+        handler,
+        async |_, _| Err(invalid("Trojan multiplex is disabled")),
+    )
+    .await
+}
+
+/// Handles one inbound Trojan stream and optionally accepts multiplex sessions.
+pub async fn serve_stream_with_mux(
+    session: Session,
+    peer: SocketAddr,
+    alpn: Option<&[u8]>,
+    users: &[User],
+    fallback: &Fallback,
+    handler: &(impl Handler + Clone + 'static),
+    multiplex: Option<MultiplexOptions>,
+) -> io::Result<()> {
+    serve_inner(
+        session,
+        peer,
+        alpn,
+        users,
+        fallback,
+        handler,
+        async |stream, user| {
+            if let Some(options) = multiplex {
+                mux::serve(stream, peer, user, handler.clone(), options).await
+            } else {
+                Err(invalid("Trojan multiplex is disabled"))
+            }
+        },
+    )
+    .await
+}
+
+async fn serve_inner(
     mut session: Session,
     peer: SocketAddr,
     alpn: Option<&[u8]>,
     users: &[User],
     fallback: &Fallback,
     handler: &impl Handler,
+    multiplex: impl AsyncFnOnce(Session, Option<String>) -> io::Result<()>,
 ) -> io::Result<()> {
     let mut prefix = [0; 56];
     let (size, auth) = timeout(
@@ -156,6 +259,7 @@ pub async fn serve_stream(
     let user = (!user.name.is_empty()).then(|| user.name.clone());
     tracing::debug!(%peer, command, ?destination, "Trojan request accepted");
     match command {
+        CONNECT if mux::is_target(&destination) => multiplex(session, user).await,
         CONNECT => relay(session, peer, destination, user, handler).await,
         UDP_ASSOCIATE => {
             handler
@@ -281,6 +385,8 @@ mod tests {
         };
         let key = Key::new("test");
         let client = Client {
+            transport: None,
+            encrypted: false,
             lower: std::sync::Arc::new(lower),
             server,
             key: key.clone(),
@@ -315,6 +421,8 @@ mod tests {
             }
         }
         let client = Client {
+            transport: None,
+            encrypted: false,
             lower: std::sync::Arc::new(UnexpectedDial),
             server: Destination::Domain("proxy.test".into(), 443),
             key: Key::new("test"),

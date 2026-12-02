@@ -10,7 +10,11 @@ mod merge;
 mod service;
 
 use serde::{Deserialize, de::IgnoredAny};
-use std::{borrow::Borrow, path::Path};
+use std::{
+    borrow::Borrow,
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 
 pub use cheeze_rules::config_json::ParseError;
 use cheeze_rules::config_json::section_field;
@@ -36,11 +40,69 @@ struct ConfigInput {
     inbounds: Option<Vec<service::InboundInput>>,
     outbounds: Option<Vec<service::OutboundInput>>,
     endpoints: Option<Vec<IgnoredAny>>,
+    network_namespaces: Option<Vec<NamespaceInput>>,
     dns: Option<dns::DnsInput>,
     route: Option<RouteInput>,
     ntp: Option<service::NtpInput>,
     experimental: Option<dns::ExperimentalInput>,
     services: Option<Vec<dns::ServiceInput>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NamespaceInput {
+    tag: String,
+    #[serde(rename = "type", default)]
+    kind: NamespaceKind,
+    path: Option<PathBuf>,
+    pid_file: Option<PathBuf>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum NamespaceKind {
+    #[default]
+    Default,
+    Unshare,
+}
+
+fn namespace_paths(
+    input: Vec<NamespaceInput>,
+) -> Result<HashMap<PathBuf, PathBuf>, ServiceConfigError> {
+    let mut paths = HashMap::new();
+    for (index, namespace) in input.into_iter().enumerate() {
+        let path = format!("network_namespaces[{index}]");
+        let tag = input::present(Some(namespace.tag))
+            .ok_or_else(|| service::invalid(format!("{path}.tag: expected a nonempty tag")))?;
+        if matches!(namespace.kind, NamespaceKind::Unshare) || namespace.pid_file.is_some() {
+            return Err(service::invalid(format!(
+                "{path}: managed network namespaces are unavailable"
+            )));
+        }
+        let target = namespace
+            .path
+            .filter(|path| !path.as_os_str().is_empty())
+            .ok_or_else(|| {
+                service::invalid(format!("{path}.path: expected a namespace name or path"))
+            })?;
+        if paths.insert(PathBuf::from(&tag), target).is_some() {
+            return Err(service::invalid(format!(
+                "{path}.tag: duplicate network namespace {tag:?}"
+            )));
+        }
+    }
+    Ok(paths)
+}
+
+fn resolve_namespace(
+    socket: &mut cheeze_transport::socket::Options,
+    paths: &HashMap<PathBuf, PathBuf>,
+) {
+    if let Some(path) = socket.namespace.as_mut()
+        && let Some(resolved) = paths.get(path)
+    {
+        path.clone_from(resolved);
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -135,7 +197,8 @@ impl Config {
         {
             return Err(invalid("endpoints are not supported by the proxy service"));
         }
-        let inbounds = input
+        let namespaces = namespace_paths(input.network_namespaces.unwrap_or_default())?;
+        let mut inbounds = input
             .inbounds
             .unwrap_or_default()
             .into_iter()
@@ -143,7 +206,8 @@ impl Config {
             .map(|(index, input)| input.build(index))
             .collect::<Result<Vec<_>, _>>()?;
         let mut tags = std::collections::HashSet::new();
-        for (index, inbound) in inbounds.iter().enumerate() {
+        for (index, inbound) in inbounds.iter_mut().enumerate() {
+            resolve_namespace(&mut inbound.socket, &namespaces);
             if !tags.insert(&inbound.tag) {
                 return Err(invalid(format!(
                     "inbounds[{index}].tag: duplicate inbound tag {:?}",
@@ -151,15 +215,23 @@ impl Config {
                 )));
             }
         }
-        let outbounds = input
+        let mut outbounds = input
             .outbounds
             .unwrap_or_default()
             .into_iter()
             .enumerate()
             .map(|(index, input)| input.build(index))
-            .collect::<Result<_, _>>()?;
+            .collect::<Result<Vec<_>, _>>()?;
+        for outbound in &mut outbounds {
+            resolve_namespace(&mut outbound.socket, &namespaces);
+        }
         let route = input.route.unwrap_or_default();
-        let dns = input.dns.unwrap_or_default().build()?;
+        let mut dns = input.dns.unwrap_or_default().build()?;
+        for (_, server) in &mut dns.servers {
+            if let DnsServer::Remote(server) = server {
+                resolve_namespace(&mut server.socket, &namespaces);
+            }
+        }
         let cache_file = build_cache_file(input.experimental, &document)?;
         Ok(Self {
             source,
@@ -211,6 +283,9 @@ impl Config {
             return Err(service::invalid("expected at least one inbound"));
         }
         Ok(self.service.clone())
+    }
+    pub(crate) fn inbounds(&self) -> &[InboundConfig] {
+        &self.service.inbounds
     }
     pub(crate) fn outbounds(&self) -> &[OutboundConfig] {
         &self.service.outbounds

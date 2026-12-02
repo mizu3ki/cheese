@@ -7,7 +7,6 @@ use std::{
     sync::{Mutex, OnceLock},
     task::{Context, Poll, ready},
 };
-use tokio::net::TcpStream;
 
 use tokio::{
     io::{AsyncReadExt, ReadBuf},
@@ -22,6 +21,7 @@ use crate::{
     auth::Credentials,
     inbound::{Datagram, DatagramSession},
     tcp::{ConnectRequest, Destination, Session},
+    udp::{self, DatagramDialer},
 };
 
 const MAX_DATAGRAM: usize = u16::MAX as usize;
@@ -33,21 +33,26 @@ pub(super) struct InboundAssociation {
     source_port: u16,
     client: OnceLock<SocketAddr>,
     auth_user: Option<String>,
+    udp_timeout: Option<std::time::Duration>,
     buffer: tokio::sync::Mutex<Vec<u8>>,
 }
 
 pub(super) async fn serve_association<F>(
-    mut control: TcpStream,
+    mut control: Session,
+    local: SocketAddr,
+    peer: SocketAddr,
     request: ConnectRequest,
+    options: &crate::socket::Options,
+    udp_timeout: Option<std::time::Duration>,
     handler: impl FnOnce(InboundAssociation) -> F,
 ) -> io::Result<()>
 where
     F: Future<Output = io::Result<()>>,
 {
-    let peer = canonical(control.peer_addr()?);
-    let mut local = canonical(control.local_addr()?);
+    let peer = canonical(peer);
+    let mut local = canonical(local);
     local.set_port(0);
-    let socket = UdpSocket::bind(local).await?;
+    let socket = options.bind_udp(local)?;
     reply(&mut control, Ok(socket.local_addr()?)).await?;
     let source_port = match request.destination {
         Destination::Ip(address) => address.port(),
@@ -59,6 +64,7 @@ where
         source_port,
         client: OnceLock::new(),
         auth_user: request.auth_user,
+        udp_timeout,
         buffer: tokio::sync::Mutex::new(vec![0; MAX_DATAGRAM]),
     };
     tokio::select! {
@@ -83,6 +89,24 @@ impl DatagramSession for InboundAssociation {
     }
 
     async fn recv(&self) -> io::Result<Datagram> {
+        match self.udp_timeout {
+            Some(duration) => tokio::time::timeout(duration, self.receive()).await?,
+            None => self.receive().await,
+        }
+    }
+
+    async fn send(
+        &self,
+        client: SocketAddr,
+        source: &Destination,
+        payload: &[u8],
+    ) -> io::Result<()> {
+        self.send_packet(client, source, payload).await
+    }
+}
+
+impl InboundAssociation {
+    async fn receive(&self) -> io::Result<Datagram> {
         let mut buffer = self.buffer.lock().await;
         loop {
             let (len, source) = self.socket.recv_from(&mut buffer).await?;
@@ -104,7 +128,7 @@ impl DatagramSession for InboundAssociation {
         }
     }
 
-    async fn send(
+    async fn send_packet(
         &self,
         client: SocketAddr,
         source: &Destination,
@@ -164,23 +188,12 @@ impl fmt::Debug for UdpAssociation {
 pub async fn udp_associate_with(
     mut control: Session,
     credentials: Option<&Credentials>,
+    options: &crate::socket::Options,
     resolve: impl AsyncFnOnce(&str, u16) -> io::Result<Vec<SocketAddr>> + Send,
 ) -> io::Result<UdpAssociation> {
     let (local, peer) = control.socket_addresses()?;
     // We cannot know the public UDP address or port before talking to the relay.
-    let unspecified = if local.is_ipv4() {
-        SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
-    } else {
-        SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
-    };
-    let bound = send_command(
-        &mut control,
-        3,
-        "UDP ASSOCIATE",
-        &Destination::Ip(unspecified),
-        credentials,
-    )
-    .await?;
+    let bound = associate(&mut control, credentials, local.is_ipv6()).await?;
     let relay = relay_address(bound, peer, resolve).await?;
     let local = if local.is_ipv4() == relay.is_ipv4() {
         let mut local = local;
@@ -191,16 +204,10 @@ pub async fn udp_associate_with(
     } else {
         SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
     };
-    let socket = UdpSocket::bind(local).await?;
+    let socket = options.bind_udp_to(local, relay)?;
     socket.connect(relay).await?;
     tracing::debug!(%peer, %relay, "SOCKS5 UDP association established");
-    let closed = CancellationToken::new();
-    let signal = closed.clone();
-    let control = tokio::spawn(async move {
-        // A closed control stream or unexpected control data ends the association.
-        let _ = control.read_u8().await;
-        signal.cancel();
-    });
+    let (closed, control) = watch_control(control);
     let receive = Mutex::new(Receive {
         packet: vec![0; MAX_DATAGRAM].into_boxed_slice(),
         cancelled: Box::pin(closed.clone().cancelled_owned()),
@@ -211,6 +218,120 @@ pub async fn udp_associate_with(
         control,
         receive,
     })
+}
+
+async fn associate(
+    control: &mut Session,
+    credentials: Option<&Credentials>,
+    ipv6: bool,
+) -> io::Result<Destination> {
+    let unspecified = if ipv6 {
+        SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
+    } else {
+        SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
+    };
+    send_command(
+        control,
+        3,
+        "UDP ASSOCIATE",
+        &Destination::Ip(unspecified),
+        credentials,
+    )
+    .await
+}
+
+fn watch_control(mut control: Session) -> (CancellationToken, JoinHandle<()>) {
+    let closed = CancellationToken::new();
+    let signal = closed.clone();
+    let task = tokio::spawn(async move {
+        // A closed control stream or unexpected control data ends the association.
+        let _ = control.read_u8().await;
+        signal.cancel();
+    });
+    (closed, task)
+}
+
+pub(super) async fn associate_via(
+    mut control: Session,
+    server: &Destination,
+    credentials: Option<&Credentials>,
+    lower: &dyn DatagramDialer,
+    options: crate::stream::DialOptions,
+) -> io::Result<impl udp::Association + use<>> {
+    let ipv6 = matches!(server, Destination::Ip(address) if address.is_ipv6());
+    let relay = associate(&mut control, credentials, ipv6).await?;
+    let relay = match relay {
+        Destination::Ip(address) if address.ip().is_unspecified() => match server {
+            Destination::Ip(server) => {
+                Destination::Ip(SocketAddr::new(server.ip(), address.port()))
+            }
+            Destination::Domain(host, _) => Destination::Domain(host.clone(), address.port()),
+        },
+        address => address,
+    };
+    if matches!(&relay, Destination::Ip(address) if address.port() == 0)
+        || matches!(&relay, Destination::Domain(_, 0))
+    {
+        return Err(invalid("SOCKS5 UDP relay returned port zero"));
+    }
+    let carrier = lower
+        .open_datagram(&relay, options)
+        .await?
+        .connect()
+        .await?;
+    let (closed, control) = watch_control(control);
+    Ok(TunneledAssociation {
+        carrier,
+        closed,
+        control,
+        receive: tokio::sync::Mutex::new(vec![0; MAX_DATAGRAM]),
+    })
+}
+
+struct TunneledAssociation {
+    carrier: udp::Session,
+    closed: CancellationToken,
+    control: JoinHandle<()>,
+    receive: tokio::sync::Mutex<Vec<u8>>,
+}
+
+impl udp::Association for TunneledAssociation {
+    fn send_to<'a>(
+        &'a self,
+        target: &'a Destination,
+        data: &'a [u8],
+    ) -> crate::stream::Open<'a, ()> {
+        Box::pin(async move {
+            let encoded = encode_packet(target, data)?;
+            tokio::select! {
+                biased;
+                () = self.closed.cancelled() => Err(closed()),
+                result = self.carrier.send(&encoded) => result,
+            }
+        })
+    }
+
+    fn recv_packet(&self) -> crate::stream::Open<'_, (Destination, bytes::Bytes)> {
+        Box::pin(async move {
+            let mut buffer = self.receive.lock().await;
+            loop {
+                let len = tokio::select! {
+                    biased;
+                    () = self.closed.cancelled() => return Err(closed()),
+                    result = self.carrier.recv(&mut buffer) => result?,
+                };
+                if let Some((source, payload)) = decode(&buffer[..len]) {
+                    return Ok((source, bytes::Bytes::copy_from_slice(payload)));
+                }
+            }
+        })
+    }
+}
+
+impl Drop for TunneledAssociation {
+    fn drop(&mut self) {
+        self.control.abort();
+    }
 }
 
 impl UdpAssociation {
@@ -247,16 +368,7 @@ impl UdpAssociation {
         if self.closed.is_cancelled() {
             return Err(closed());
         }
-        let mut packet = Vec::with_capacity(22);
-        packet.extend([0, 0, 0]);
-        encode_address(&mut packet, target)?;
-        if data.len() > MAX_DATAGRAM - packet.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "SOCKS5 UDP datagram is too large",
-            ));
-        }
-        packet.extend_from_slice(data);
+        let packet = encode_packet(target, data)?;
         if self.socket.try_send(&packet)? != packet.len() {
             return Err(io::Error::new(
                 io::ErrorKind::WriteZero,
@@ -299,6 +411,20 @@ impl UdpAssociation {
         cx.waker().wake_by_ref();
         Poll::Pending
     }
+}
+
+fn encode_packet(target: &Destination, data: &[u8]) -> io::Result<Vec<u8>> {
+    let mut packet = Vec::with_capacity(22);
+    packet.extend([0, 0, 0]);
+    encode_address(&mut packet, target)?;
+    if data.len() > MAX_DATAGRAM - packet.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "SOCKS5 UDP datagram is too large",
+        ));
+    }
+    packet.extend_from_slice(data);
+    Ok(packet)
 }
 
 impl Drop for UdpAssociation {

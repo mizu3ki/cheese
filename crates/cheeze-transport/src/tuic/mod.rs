@@ -64,6 +64,8 @@ pub struct User {
 pub struct Options {
     /// TUIC heartbeat interval.
     pub heartbeat: Duration,
+    /// Enable TLS resumption with early QUIC stream data.
+    pub zero_rtt_handshake: bool,
     /// Congestion controller to use for each QUIC connection.
     pub congestion: Congestion,
     /// Maximum duration of QUIC inactivity.
@@ -86,6 +88,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             heartbeat: Duration::from_secs(10),
+            zero_rtt_handshake: false,
             congestion: Congestion::Cubic,
             idle_timeout: None,
             keep_alive: None,

@@ -29,6 +29,8 @@ pub(super) struct Remote {
     pub detour: Option<String>,
     pub outbound: Option<usize>,
     pub bootstrap: Option<DomainResolverConfig>,
+    socket: Arc<cheeze_transport::socket::Options>,
+    connect_timeout: Option<std::time::Duration>,
 }
 
 impl Server {
@@ -58,6 +60,8 @@ impl Server {
                 detour: remote.detour.clone(),
                 outbound: None,
                 bootstrap: remote.bootstrap.clone(),
+                socket: Arc::new(remote.socket.clone()),
+                connect_timeout: remote.connect_timeout,
                 secure: remote
                     .secure
                     .as_ref()
@@ -153,31 +157,30 @@ impl Remote {
         query: &Message,
         deadline: Instant,
     ) -> io::Result<Message> {
+        let path = RemotePath {
+            outbounds,
+            index: self.outbound,
+            socket: Some(self.socket.clone()),
+            connect_timeout: self.connect_timeout,
+        };
         if let Some(secure) = &self.secure {
-            let path = RemotePath {
-                outbounds,
-                index: self.outbound,
-            };
             let packet = query.to_vec().map_err(io::Error::other)?;
             let answer = secure.exchange(target, &packet, &path, &path).await?;
             return cheeze_dns::validate_response(query, &answer);
         }
         if self.protocol == Protocol::Udp {
-            let answer = if let Some(index) = self.outbound {
-                exchange_udp_path(outbounds.open_udp(index, target).await?, query, deadline).await?
-            } else if let Destination::Ip(address) = target {
-                exchange_udp_addresses(&[*address], query, deadline).await?
-            } else {
-                return Err(invalid("DNS server hostname has not been resolved"));
-            };
+            let datagram = path.open_datagram(target, DialOptions::FETCH).await?;
+            let answer = exchange_udp_path(datagram, query, deadline).await?;
             if !answer.metadata.truncation {
                 return Ok(answer);
             }
         }
         let stream = if let Some(index) = self.outbound {
             outbounds.connect_tcp(index, target).await?
-        } else {
+        } else if *self.socket == Default::default() && self.connect_timeout.is_none() {
             outbounds.open_dns_socket(target).await?
+        } else {
+            path.open_stream(target, DialOptions::FETCH).await?
         };
         exchange_over_tcp(stream, query).await
     }
@@ -197,6 +200,8 @@ pub(super) async fn classic_exchange(
         detour: None,
         outbound: index,
         bootstrap: None,
+        socket: Arc::default(),
+        connect_timeout: None,
     }
     .exchange(outbounds, query, deadline)
     .await
@@ -211,6 +216,7 @@ pub(super) async fn resolved_tls(
     let client = SecureClient::new(
         Protocol::Tls,
         cheeze_transport::dns::SecureOptions {
+            handshake_timeout: None,
             tls: cheeze_tls::client_config(None)?,
             server_name: name,
             uri: http::Uri::from_static("https://localhost/dns-query"),
@@ -221,6 +227,8 @@ pub(super) async fn resolved_tls(
     let path = RemotePath {
         outbounds,
         index: None,
+        socket: None,
+        connect_timeout: None,
     };
     let packet = query.to_vec().map_err(io::Error::other)?;
     let answer = client
@@ -232,6 +240,8 @@ pub(super) async fn resolved_tls(
 struct RemotePath<'a> {
     outbounds: &'a Outbounds,
     index: Option<usize>,
+    socket: Option<Arc<cheeze_transport::socket::Options>>,
+    connect_timeout: Option<std::time::Duration>,
 }
 
 impl StreamDialer for RemotePath<'_> {
@@ -240,7 +250,19 @@ impl StreamDialer for RemotePath<'_> {
             if let Some(index) = self.index {
                 self.outbounds.open_stream(index, target, options).await
             } else {
-                self.outbounds.direct().open_stream(target, options).await
+                let mut options = options;
+                options.socket_timeout = self.connect_timeout.unwrap_or(options.socket_timeout);
+                match (&self.socket, target) {
+                    (Some(socket), Destination::Ip(address)) if **socket != Default::default() => {
+                        let stream = tokio::time::timeout(
+                            options.socket_timeout,
+                            socket.connect_tcp(*address),
+                        )
+                        .await??;
+                        cheeze_transport::tcp::Session::from_tcp_stream(stream)
+                    }
+                    _ => self.outbounds.direct().open_stream(target, options).await,
+                }
             }
         })
     }
@@ -255,7 +277,12 @@ impl DatagramDialer for RemotePath<'_> {
         Box::pin(async move {
             match (self.index, target) {
                 (Some(index), _) => self.outbounds.open_datagram(index, target, options).await,
-                (None, Destination::Ip(ip)) => Ok(DatagramPath::Direct(vec![*ip])),
+                (None, Destination::Ip(ip)) => Ok(match &self.socket {
+                    Some(socket) if **socket != Default::default() => {
+                        DatagramPath::DirectWith(vec![*ip], socket.clone())
+                    }
+                    _ => DatagramPath::Direct(vec![*ip]),
+                }),
                 _ => Err(invalid("unresolved secure DNS destination")),
             }
         })
@@ -270,6 +297,16 @@ async fn exchange_udp_path(
     match path {
         udp::DatagramPath::Direct(addresses) => {
             exchange_udp_addresses(&addresses, query, deadline).await
+        }
+        udp::DatagramPath::DirectWith(addresses, options) => {
+            try_candidates(&addresses, deadline, |address| {
+                let options = options.clone();
+                async move {
+                    let path = DatagramPath::DirectWith(vec![*address], options);
+                    exchange_over_udp(&ProxyDatagram(path.connect().await?), query).await
+                }
+            })
+            .await
         }
         path => exchange_over_udp(&ProxyDatagram(path.connect().await?), query).await,
     }

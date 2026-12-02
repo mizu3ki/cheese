@@ -21,6 +21,8 @@ pub struct SecureOptions {
     pub tls: cheeze_tls::ClientConfig,
     /// Name used to authenticate the endpoint.
     pub server_name: String,
+    /// Optional deadline for a TLS or QUIC handshake.
+    pub handshake_timeout: Option<std::time::Duration>,
     /// HTTPS URI carrying the original authority and path.
     pub uri: Uri,
     /// HTTP method used for DoH queries.
@@ -90,10 +92,10 @@ impl SecureClient {
             (None, Some(quinn::ClientConfig::new(Arc::new(crypto))))
         } else {
             (
-                Some(cheeze_tls::Client::new(
-                    options.tls.clone(),
-                    &options.server_name,
-                )?),
+                Some(
+                    cheeze_tls::Client::new(options.tls.clone(), &options.server_name)?
+                        .with_handshake_timeout(options.handshake_timeout),
+                ),
                 None,
             )
         };
@@ -186,9 +188,13 @@ impl SecureClient {
             return Ok(link.clone());
         }
         let path = dialer.open_datagram(target, DialOptions::FETCH).await?;
-        let (endpoint, connection) =
-            crate::quic::connect(path, self.quic.as_ref().unwrap(), &self.options.server_name)
-                .await?;
+        let (endpoint, connection) = crate::quic::connect(
+            path,
+            self.quic.as_ref().unwrap(),
+            &self.options.server_name,
+            self.options.handshake_timeout,
+        )
+        .await?;
         let http = if self.protocol == Protocol::H3 {
             let (mut driver, sender) =
                 h3::client::new(h3_quinn::Connection::new(connection.clone()))

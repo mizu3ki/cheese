@@ -125,7 +125,9 @@ impl Client {
                 })
                 .await?;
             match ClientPath::from_outbound(path, false)? {
-                ClientPath::Direct(addresses) => connect(config, addresses, server_name).await,
+                ClientPath::Direct(addresses, options) => {
+                    connect(config, addresses, server_name, options).await
+                }
                 ClientPath::Proxied { socket, remote } => {
                     let endpoint = Endpoint::new_with_abstract_socket(
                         Default::default(),
@@ -166,13 +168,15 @@ async fn connect(
     config: &ClientConfig,
     addresses: Vec<SocketAddr>,
     server_name: &str,
+    options: Arc<crate::socket::Options>,
 ) -> io::Result<(Endpoint, Connection)> {
     let mut attempts = JoinSet::new();
     // Try both address families so a missing UDP path on one does not block the other.
     for remote in addresses {
         let config = config.clone();
         let server_name = server_name.to_owned();
-        attempts.spawn(async move { connect_addr(config, remote, &server_name).await });
+        let options = options.clone();
+        attempts.spawn(async move { connect_addr(config, remote, &server_name, &options).await });
     }
     let mut error = io::Error::new(io::ErrorKind::NotFound, "host resolved to no addresses");
     while let Some(result) = attempts.join_next().await {
@@ -188,12 +192,11 @@ async fn connect_addr(
     config: ClientConfig,
     remote: SocketAddr,
     server_name: &str,
+    options: &crate::socket::Options,
 ) -> io::Result<(Endpoint, Connection)> {
-    let local = match remote {
-        SocketAddr::V4(_) => ([0, 0, 0, 0], 0).into(),
-        SocketAddr::V6(_) => ([0; 8], 0).into(),
-    };
-    connect_endpoint(config, Endpoint::client(local)?, remote, server_name).await
+    let socket = options.bind_std_udp_to(options.source_address(remote), remote)?;
+    let endpoint = Endpoint::new(Default::default(), None, socket, Arc::new(TokioRuntime))?;
+    connect_endpoint(config, endpoint, remote, server_name).await
 }
 
 async fn connect_endpoint(

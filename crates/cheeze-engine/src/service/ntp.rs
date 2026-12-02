@@ -139,6 +139,16 @@ impl Service {
                 })
                 .await
             }
+            udp::DatagramPath::DirectWith(addresses, options) => {
+                query_candidates(&addresses, deadline, PEER_TIMEOUT, async |address| {
+                    query_path(udp::DatagramPath::DirectWith(
+                        vec![address],
+                        options.clone(),
+                    ))
+                    .await
+                })
+                .await
+            }
             path => query_path(path).await,
         }
     }

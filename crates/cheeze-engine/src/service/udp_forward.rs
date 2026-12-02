@@ -198,7 +198,8 @@ impl<S: DatagramSession> Flow<S> {
         upstream: udp::Session,
         mut queue: mpsc::Receiver<Vec<u8>>,
     ) -> io::Result<()> {
-        let idle = sleep(FLOW_IDLE);
+        let duration = self.association.idle_timeout().unwrap_or(FLOW_IDLE);
+        let idle = sleep(duration);
         tokio::pin!(idle);
         let mut buffer = vec![0; usize::from(u16::MAX)];
         loop {
@@ -212,7 +213,7 @@ impl<S: DatagramSession> Flow<S> {
                 }
                 () = &mut idle => return Ok(()),
             }
-            idle.as_mut().reset(Instant::now() + FLOW_IDLE);
+            idle.as_mut().reset(Instant::now() + duration);
         }
     }
 
@@ -226,14 +227,15 @@ impl<S: DatagramSession> Flow<S> {
         for packet in pending {
             self.start_exchange(outbounds, packet, &mut exchanges);
         }
-        let idle = sleep(FLOW_IDLE);
+        let duration = self.association.idle_timeout().unwrap_or(FLOW_IDLE);
+        let idle = sleep(duration);
         tokio::pin!(idle);
         loop {
             tokio::select! {
                 packet = queue.recv(), if exchanges.len() < DNS_CONCURRENCY => {
                     let Some(packet) = packet else { return Ok(()) };
                     self.start_exchange(outbounds, packet, &mut exchanges);
-                    idle.as_mut().reset(Instant::now() + FLOW_IDLE);
+                    idle.as_mut().reset(Instant::now() + duration);
                 }
                 _ = exchanges.join_next(), if !exchanges.is_empty() => {}
                 () = &mut idle => return Ok(()),
