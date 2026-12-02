@@ -1,4 +1,5 @@
 use super::*;
+use crate::config::ShadowsocksPlugin;
 use cheese_rules::Network;
 use cheese_transport::udp::{DatagramDialer, DatagramPath};
 use std::sync::{OnceLock, Weak};
@@ -37,14 +38,45 @@ pub(super) struct Outbound {
 pub(super) enum Carrier {
     Stream,
     Datagram,
+    SameNetwork,
     Socks { native_udp: bool },
 }
 
 impl Carrier {
+    fn for_protocol(kind: &OutboundKind) -> Self {
+        match kind {
+            OutboundKind::Hysteria2 { .. } | OutboundKind::Tuic { .. } => Self::Datagram,
+            OutboundKind::Trojan { options, .. }
+                if matches!(options.transport, Some(cheese_v2ray::Transport::Quic)) =>
+            {
+                Self::Datagram
+            }
+            OutboundKind::Shadowsocks { options, .. }
+                if matches!(options.plugin, Some(ShadowsocksPlugin::Quic(_))) =>
+            {
+                Self::Datagram
+            }
+            OutboundKind::Shadowsocks { options, .. }
+                if options.udp_over_tcp.is_none() && options.multiplex.is_none() =>
+            {
+                Self::SameNetwork
+            }
+            OutboundKind::Socks5 {
+                version,
+                udp_over_tcp,
+                ..
+            } => Self::Socks {
+                native_udp: *version == socks5::Version::V5 && udp_over_tcp.is_none(),
+            },
+            _ => Self::Stream,
+        }
+    }
+
     pub(super) fn networks(&self, network: Network) -> (Network, Option<Network>) {
         match self {
             Self::Stream => (Network::Tcp, None),
             Self::Datagram => (Network::Udp, None),
+            Self::SameNetwork => (network, None),
             Self::Socks { native_udp } if *native_udp && network == Network::Udp => {
                 (Network::Udp, Some(Network::Tcp))
             }
@@ -512,6 +544,111 @@ impl<D: Dialer + 'static> Layers<'_, D> {
             network,
         ))
     }
+    fn shadowsocks(
+        &self,
+        server: Destination,
+        config: crate::config::ShadowsocksOutbound,
+        clock: Option<Arc<dyn TimeProvider>>,
+    ) -> io::Result<Access> {
+        let through_stream = config.udp_over_tcp.is_some() || config.multiplex.is_some();
+        let brutal = config.multiplex.is_some_and(|mux| mux.brutal.is_some());
+        let tcp = (config.network != Socks5Network::Udp || through_stream)
+            .then(|| self.shadowsocks_stream(&server, config.plugin, brutal, clock.clone()))
+            .transpose();
+        let udp = (config.network != Socks5Network::Tcp && !through_stream)
+            .then(|| self.datagram())
+            .transpose();
+        // Both is the implicit default. A single-capability detour can still
+        // carry the matching Shadowsocks network on its own.
+        let (tcp, udp, network) = match (tcp, udp, config.network) {
+            (Ok(Some(tcp)), Err(error), Socks5Network::Both)
+                if error.kind() == io::ErrorKind::Unsupported =>
+            {
+                (Some(tcp), None, Socks5Network::Tcp)
+            }
+            (Err(error), Ok(Some(udp)), Socks5Network::Both)
+                if error.kind() == io::ErrorKind::Unsupported =>
+            {
+                (None, Some(udp), Socks5Network::Udp)
+            }
+            (tcp, udp, network) => (tcp?, udp?, network),
+        };
+        let client = cheese_transport::shadowsocks::Client {
+            server,
+            keys: config.keys,
+            tcp,
+            udp,
+            udp_over_tcp: config.udp_over_tcp,
+            clock,
+        };
+        Ok(match config.multiplex {
+            Some(options) => Access::dual(
+                stage(
+                    cheese_transport::multiplex::Client::new(client, options),
+                    self.policy,
+                    "Shadowsocks multiplex",
+                ),
+                network,
+            ),
+            None => Access::dual(stage(client, self.policy, "Shadowsocks"), network),
+        })
+    }
+
+    fn shadowsocks_stream(
+        &self,
+        server: &Destination,
+        plugin: Option<ShadowsocksPlugin>,
+        retain_tcp_control: bool,
+        clock: Option<Arc<dyn TimeProvider>>,
+    ) -> io::Result<Stream> {
+        use cheese_transport::shadowsocks::plugin;
+        let tls_config = |tls: &crate::config::ShadowsocksPluginTls| {
+            cheese_tls::client_config_with_pem(
+                tls.certificate.as_ref().map(|pem| pem.as_pem()),
+                clock.clone(),
+                false,
+            )
+        };
+        Ok(match plugin {
+            None => return self.stream(),
+            Some(ShadowsocksPlugin::Obfs { mode, host }) => Arc::new(plugin::Obfs {
+                lower: self.stream()?,
+                host,
+                mode,
+                retain_tcp_control,
+            }),
+            Some(ShadowsocksPlugin::WebSocket {
+                host,
+                path,
+                tls,
+                mux,
+            }) => {
+                let tls = tls
+                    .map(|tls| {
+                        Client::new(
+                            tls_config(&tls)?,
+                            &tls_name(tls.server_name.as_deref(), server),
+                        )
+                    })
+                    .transpose()?;
+                let encrypted = tls.is_some();
+                let lower = self.secure(tls, retain_tcp_control)?;
+                Arc::new(
+                    plugin::WebSocket::new(lower, host, path, encrypted, mux)
+                        .with_tcp_control(retain_tcp_control),
+                )
+            }
+            Some(ShadowsocksPlugin::Quic(tls)) => {
+                let name = tls_name(tls.server_name.as_deref(), server).into_owned();
+                Arc::new(cheese_transport::v2ray::QuicDialer::new(
+                    self.datagram()?,
+                    tls_config(&tls)?,
+                    name,
+                )?)
+            }
+        })
+    }
+
     fn trojan(
         &self,
         server: Destination,
@@ -646,22 +783,7 @@ fn assemble_protocol<D: Dialer + 'static>(
         policy: &policy,
     };
     let socket = base.socket.clone();
-    let carrier = match &config.kind {
-        OutboundKind::Hysteria2 { .. } | OutboundKind::Tuic { .. } => Carrier::Datagram,
-        OutboundKind::Trojan { options, .. }
-            if matches!(options.transport, Some(cheese_v2ray::Transport::Quic)) =>
-        {
-            Carrier::Datagram
-        }
-        OutboundKind::Socks5 {
-            version,
-            udp_over_tcp,
-            ..
-        } => Carrier::Socks {
-            native_udp: *version == socks5::Version::V5 && udp_over_tcp.is_none(),
-        },
-        _ => Carrier::Stream,
-    };
+    let carrier = Carrier::for_protocol(&config.kind);
     let display = config.kind.display_name();
     let access = match config.kind {
         OutboundKind::Direct => Access::Both(base.clone(), base),
@@ -699,6 +821,9 @@ fn assemble_protocol<D: Dialer + 'static>(
             )))
         }
         OutboundKind::Trojan { server, options } => layers.trojan(server, *options, clock)?,
+        OutboundKind::Shadowsocks { server, options } => {
+            layers.shadowsocks(server, *options, clock)?
+        }
         OutboundKind::Socks5 {
             server,
             credentials,

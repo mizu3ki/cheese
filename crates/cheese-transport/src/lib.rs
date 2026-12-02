@@ -13,6 +13,8 @@ pub mod hysteria2;
 mod quic;
 
 pub mod inbound;
+pub mod multiplex;
+pub mod shadowsocks;
 pub mod socket;
 pub mod socks5;
 pub mod stream;
@@ -23,3 +25,4 @@ pub mod trojan;
 pub mod tuic;
 pub mod udp;
 pub mod uot;
+pub mod v2ray;

@@ -13,9 +13,12 @@ use super::input::{OneOrMany, Unsupported, present, reject_extra};
 
 mod group;
 mod hysteria2;
+mod multiplex;
 mod ntp;
 pub(super) mod proxy_tls;
 mod quic;
+mod shadowsocks;
+mod sip003;
 pub(super) mod socket;
 mod trojan;
 mod tuic;
@@ -23,6 +26,8 @@ pub use group::{GroupConfig, UrlTestConfig};
 pub use hysteria2::{Hysteria2Inbound, Hysteria2Outbound};
 pub(crate) use ntp::NtpConfig;
 pub(super) use ntp::NtpInput;
+pub use shadowsocks::{ShadowsocksInbound, ShadowsocksOutbound};
+pub use sip003::{ShadowsocksPlugin, ShadowsocksPluginTls};
 pub use trojan::{TrojanInbound, TrojanOutbound};
 pub use tuic::{TuicInbound, TuicOutbound};
 
@@ -81,6 +86,8 @@ pub enum InboundKind {
     Tuic(Box<TuicInbound>),
     /// Trojan over TCP, with optional TLS on the carrier.
     Trojan(Box<TrojanInbound>),
+    /// Shadowsocks AEAD or Shadowsocks 2022 over TCP and UDP.
+    Shadowsocks(Box<ShadowsocksInbound>),
     /// Standalone DNS listener over plain or encrypted transports.
     Dns(Box<super::dns::InboundDns>),
 }
@@ -94,6 +101,7 @@ impl InboundKind {
             Self::Hysteria2(_) => "hysteria2",
             Self::Tuic(_) => "tuic",
             Self::Trojan(_) => "trojan",
+            Self::Shadowsocks(_) => "shadowsocks",
             Self::Dns(_) => "dns",
         }
     }
@@ -181,6 +189,13 @@ pub enum OutboundKind {
         /// TUIC authentication, network, and TLS settings.
         options: Box<TuicOutbound>,
     },
+    /// Reach a destination through a Shadowsocks server.
+    Shadowsocks {
+        /// Address of the Shadowsocks server.
+        server: Destination,
+        /// Credentials and carrier settings.
+        options: Box<ShadowsocksOutbound>,
+    },
     /// Reach the destination through a Trojan proxy over a byte stream.
     Trojan {
         /// Address of the Trojan proxy server.
@@ -209,11 +224,12 @@ impl OutboundKind {
             Self::Hysteria2 { .. } => "Hysteria2",
             Self::Tuic { .. } => "TUIC",
             Self::Trojan { .. } => "Trojan",
+            Self::Shadowsocks { .. } => "Shadowsocks",
         }
     }
 }
 
-/// Traffic types requested for a SOCKS5, Trojan, Hysteria 2, or TUIC outbound.
+/// TCP and UDP traffic types requested for a proxy.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Socks5Network {
     /// Enable only TCP streams.
@@ -274,6 +290,7 @@ enum InboundProtocol {
     Hysteria2(Box<hysteria2::InboundInput>),
     Tuic(Box<tuic::InboundInput>),
     Trojan(Box<trojan::InboundInput>),
+    Shadowsocks(Box<shadowsocks::InboundInput>),
     Dns(Box<super::dns::InboundDnsInput>),
 }
 
@@ -328,6 +345,9 @@ impl InboundInput {
             }
             InboundProtocol::Trojan(options) => {
                 InboundKind::Trojan(Box::new(options.build(&path)?))
+            }
+            InboundProtocol::Shadowsocks(options) => {
+                InboundKind::Shadowsocks(Box::new(options.build(&path)?))
             }
             InboundProtocol::Dns(options) => InboundKind::Dns(Box::new(options.build(&path)?)),
         };
@@ -391,6 +411,7 @@ enum OutboundProtocol {
         extra: Unsupported,
     },
     Trojan(Box<trojan::OutboundInput>),
+    Shadowsocks(Box<shadowsocks::OutboundInput>),
     Hysteria2(Box<hysteria2::OutboundInput>),
     Tuic(Box<tuic::OutboundInput>),
 }
@@ -464,6 +485,7 @@ impl OutboundProtocol {
             Self::Selector(options) => options.build(path)?,
             Self::UrlTest(options) => options.build(path)?,
             Self::Trojan(options) => options.build(path)?,
+            Self::Shadowsocks(options) => options.build(path)?,
             Self::Hysteria2(options) => options.build(path)?,
             Self::Tuic(options) => options.build(path)?,
         })

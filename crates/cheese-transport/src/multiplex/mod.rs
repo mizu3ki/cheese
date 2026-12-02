@@ -1,4 +1,8 @@
-use std::{io, net::SocketAddr};
+//! Sing-mux over an authenticated proxy carrier.
+
+use std::{io, net::SocketAddr, time::Duration};
+
+mod brutal_socket;
 
 use cheese_multiplex::{CARRIER_HOST, CARRIER_PORT, Carrier, Options, StreamIo, brutal};
 use tokio::{
@@ -15,17 +19,28 @@ use crate::{
     uot,
 };
 
-/// A Trojan outbound that routes multiplex carrier connections through its authenticated proxy.
-pub struct Client {
-    trojan: super::Client,
+/// Establishes the underlying authenticated proxy stream for a multiplex connection.
+pub trait Proxy: Send + Sync {
+    /// Connects to the carrier target, retaining a native TCP handle if Brutal is enabled.
+    fn connect_mux<'a>(
+        &'a self,
+        target: &'a Destination,
+        options: DialOptions,
+        brutal: bool,
+    ) -> Open<'a>;
+}
+
+/// Outbound stream and datagram dialer backed by a pool of sing-mux connections.
+pub struct Client<P> {
+    proxy: P,
     pool: cheese_multiplex::Client,
 }
 
-impl Client {
-    /// Wraps the Trojan client with a pool of multiplex connections.
-    pub fn new(trojan: super::Client, options: Options) -> Self {
+impl<P: Proxy> Client<P> {
+    /// Wraps a proxy client with a pool of multiplex connections.
+    pub fn new(proxy: P, options: Options) -> Self {
         Self {
-            trojan,
+            proxy,
             pool: cheese_multiplex::Client::new(options),
         }
     }
@@ -45,12 +60,12 @@ impl Client {
                 crate::stream::route_revision().unwrap_or_default(),
                 |brutal| async move {
                     let target = Destination::Domain(CARRIER_HOST.into(), CARRIER_PORT);
-                    let stream = self.trojan.connect(&target, opts, brutal).await?;
+                    let stream = self.proxy.connect_mux(&target, opts, brutal).await?;
                     let bound = stream.bound_addr();
                     let control = stream.tcp_control.clone();
                     Ok(
                         Carrier::new(StreamIo::new(stream, bound)).with_rate_control(
-                            move |limit| super::brutal::configure(control.as_ref(), limit),
+                            move |limit| brutal_socket::configure(control.as_ref(), limit),
                         ),
                     )
                 },
@@ -61,13 +76,13 @@ impl Client {
     }
 }
 
-impl StreamDialer for Client {
+impl<P: Proxy> StreamDialer for Client<P> {
     fn open_stream<'a>(&'a self, target: &'a Destination, opts: DialOptions) -> Open<'a> {
         Box::pin(async move { timeout(opts.handshake_timeout, self.open(target, 0, opts)).await? })
     }
 }
 
-impl DatagramDialer for Client {
+impl<P: Proxy> DatagramDialer for Client<P> {
     fn open_datagram<'a>(
         &'a self,
         target: &'a Destination,
@@ -81,11 +96,11 @@ impl DatagramDialer for Client {
     }
 }
 
-pub(super) fn is_target(target: &Destination) -> bool {
+pub(crate) fn is_target(target: &Destination) -> bool {
     matches!(target, Destination::Domain(domain, CARRIER_PORT) if domain.eq_ignore_ascii_case(CARRIER_HOST))
 }
 
-pub(super) async fn serve(
+pub(crate) async fn serve(
     stream: Session,
     peer: SocketAddr,
     user: Option<String>,
@@ -122,7 +137,7 @@ async fn serve_stream(
     bandwidth: Option<brutal::Bandwidth>,
     control: Option<&tcp::SocketControl>,
 ) -> io::Result<()> {
-    let (flags, destination) = timeout(super::HANDSHAKE_TIMEOUT, async {
+    let (flags, destination) = timeout(Duration::from_secs(10), async {
         let flags = stream.read_u16().await?;
         let atyp = stream.read_u8().await?;
         Ok::<_, io::Error>((flags, read_address(&mut stream, atyp).await?))
@@ -138,9 +153,9 @@ async fn serve_stream(
     }
     if matches!(&destination, Destination::Domain(host, _) if host == brutal::HOST) {
         return timeout(
-            super::HANDSHAKE_TIMEOUT,
+            Duration::from_secs(10),
             brutal::respond(stream, bandwidth, |limit| {
-                super::brutal::configure(control, limit)
+                brutal_socket::configure(control, limit)
             }),
         )
         .await?;

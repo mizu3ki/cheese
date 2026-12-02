@@ -55,7 +55,11 @@ pub(crate) async fn open(
     if version == Version::V2 {
         let mut header = vec![0];
         encode_address(&mut header, target)?;
-        timeout(options.handshake_timeout, stream.write_all(&header)).await??;
+        timeout(options.handshake_timeout, async {
+            stream.write_all(&header).await?;
+            stream.flush().await
+        })
+        .await??;
     }
     Ok(DatagramPath::Proxy(
         Box::new(Relay::new(stream, None)),
@@ -215,7 +219,9 @@ impl Relay {
         }
         frame.extend(length.to_be_bytes());
         frame.extend_from_slice(data);
-        self.writer.lock().await.write_all(&frame).await
+        let mut writer = self.writer.lock().await;
+        writer.write_all(&frame).await?;
+        writer.flush().await
     }
 }
 

@@ -6,7 +6,7 @@ use cheese_transport::{
     auth::Credentials,
     http, hysteria2,
     inbound::{DatagramSession, Handler},
-    socks5,
+    shadowsocks, socks5,
     tcp::{self, ConnectError, ConnectRequest, Session},
     trojan, tuic,
 };
@@ -14,7 +14,8 @@ use tokio::sync::watch;
 
 use super::{State, udp_forward};
 use crate::config::{
-    Hysteria2Inbound, InboundConfig, InboundKind, Socks5Network, TrojanInbound, TuicInbound,
+    Hysteria2Inbound, InboundConfig, InboundKind, ShadowsocksInbound, Socks5Network, TrojanInbound,
+    TuicInbound,
 };
 
 mod direct;
@@ -22,17 +23,28 @@ mod system_proxy;
 
 pub(super) enum Inbound {
     Tcp(TcpInbound),
-    Direct {
-        tcp: Option<TcpInbound>,
-        udp: Option<direct::Association>,
-        address: SocketAddr,
-        tag: Arc<str>,
-    },
+    TcpUdp(Box<TcpUdpInbound>),
     Dns {
         listener: cheese_transport::dns::Listener,
         tag: Arc<str>,
     },
     Quic(QuicInbound),
+}
+
+pub(super) struct TcpUdpInbound {
+    tcp: Option<TcpInbound>,
+    udp: Option<UdpProtocol>,
+    address: SocketAddr,
+    tag: Arc<str>,
+}
+
+enum UdpProtocol {
+    Direct(direct::Association),
+    Shadowsocks {
+        socket: tokio::net::UdpSocket,
+        server: shadowsocks::Inbound,
+        idle: Option<std::time::Duration>,
+    },
 }
 
 pub(super) struct QuicInbound {
@@ -97,6 +109,11 @@ enum TcpProtocol {
     ),
     Http(Vec<Credentials>, Option<Server>, bool),
     Trojan(Box<TrojanTcp>),
+    Shadowsocks(
+        shadowsocks::Inbound,
+        Option<std::time::Duration>,
+        Option<cheese_multiplex::Options>,
+    ),
 }
 
 impl TcpProtocol {
@@ -106,6 +123,7 @@ impl TcpProtocol {
             Self::Socks(..) => "socks",
             Self::Http(..) => "http",
             Self::Trojan(_) => "trojan",
+            Self::Shadowsocks(..) => "shadowsocks",
         }
     }
 }
@@ -145,6 +163,11 @@ impl InboundSettings {
                     http::serve_with_auth(stream, users, connect).await
                 }
                 TcpProtocol::Trojan(trojan) => trojan.serve(client, peer, handler).await,
+                TcpProtocol::Shadowsocks(server, idle, mux) => {
+                    server
+                        .serve_stream(client, peer, handler, *idle, *mux)
+                        .await
+                }
             }
         })
     }
@@ -359,22 +382,11 @@ impl Inbound {
                     })?;
                 TcpProtocol::Http(users, tls, set_system_proxy)
             }
-            InboundKind::Trojan(trojan) => return Self::bind_trojan(common, *trojan, clock),
-            InboundKind::Dns(dns) => {
-                let tls = dns.tls_config(clock)?;
-                let listener = cheese_transport::dns::Listener::bind_with_options(
-                    common.listen,
-                    &dns.protocols,
-                    tls,
-                    dns.path,
-                    &common.socket,
-                    dns.handshake_timeout,
-                )?;
-                return Ok(Self::Dns {
-                    listener,
-                    tag: common.tag.into(),
-                });
+            InboundKind::Shadowsocks(settings) => {
+                return Self::bind_shadowsocks(common, *settings, clock);
             }
+            InboundKind::Trojan(trojan) => return Self::bind_trojan(common, *trojan, clock),
+            InboundKind::Dns(dns) => return Self::bind_dns(common, *dns, clock),
             InboundKind::Tuic(tuic) => {
                 return QuicInbound::bind_tuic(
                     common.listen,
@@ -399,24 +411,77 @@ impl Inbound {
         TcpInbound::bind(common.listen, common.tag, protocol, &common.socket).map(Self::Tcp)
     }
 
+    fn bind_dns(
+        options: Bind,
+        dns: crate::config::InboundDns,
+        clock: Option<Arc<dyn TimeProvider>>,
+    ) -> io::Result<Self> {
+        let tls = dns.tls_config(clock)?;
+        let listener = cheese_transport::dns::Listener::bind_with_options(
+            options.listen,
+            &dns.protocols,
+            tls,
+            dns.path,
+            &options.socket,
+            dns.handshake_timeout,
+        )?;
+        Ok(Self::Dns {
+            listener,
+            tag: options.tag.into(),
+        })
+    }
+
     fn bind_direct(
         options: Bind,
         network: Socks5Network,
         target_address: Option<String>,
         target_port: Option<u16>,
     ) -> io::Result<Self> {
-        let mut address = options.listen;
+        let idle = options.udp_timeout;
         let target = direct::Target {
             address: target_address,
             port: target_port,
         };
+        Self::bind_tcp_udp(
+            options,
+            network,
+            TcpProtocol::Direct(target.clone()),
+            |socket, address| {
+                UdpProtocol::Direct(direct::Association {
+                    socket,
+                    target: target.destination(address),
+                    idle,
+                })
+            },
+        )
+    }
+
+    fn bind_shadowsocks(
+        options: Bind,
+        settings: ShadowsocksInbound,
+        clock: Option<Arc<dyn TimeProvider>>,
+    ) -> io::Result<Self> {
+        let idle = options.udp_timeout;
+        let server = settings.mode.with_clock(clock);
+        let tcp = TcpProtocol::Shadowsocks(server.clone(), idle, settings.multiplex);
+        Self::bind_tcp_udp(options, settings.network, tcp, |socket, _| {
+            UdpProtocol::Shadowsocks {
+                socket,
+                server,
+                idle,
+            }
+        })
+    }
+
+    fn bind_tcp_udp(
+        options: Bind,
+        network: Socks5Network,
+        protocol: TcpProtocol,
+        bind_udp: impl FnOnce(tokio::net::UdpSocket, SocketAddr) -> UdpProtocol,
+    ) -> io::Result<Self> {
+        let mut address = options.listen;
         let tcp = if network != Socks5Network::Udp {
-            let bound = TcpInbound::bind(
-                address,
-                options.tag.clone(),
-                TcpProtocol::Direct(target.clone()),
-                &options.socket,
-            )?;
+            let bound = TcpInbound::bind(address, options.tag.clone(), protocol, &options.socket)?;
             address = bound.listener.local_addr()?;
             Some(bound)
         } else {
@@ -425,20 +490,16 @@ impl Inbound {
         let udp = if network != Socks5Network::Tcp {
             let socket = options.socket.bind_udp(address)?;
             address = socket.local_addr()?;
-            Some(direct::Association {
-                socket,
-                target: target.destination(address),
-                idle: options.udp_timeout,
-            })
+            Some(bind_udp(socket, address))
         } else {
             None
         };
-        Ok(Self::Direct {
+        Ok(Self::TcpUdp(Box::new(TcpUdpInbound {
             tcp,
             udp,
             address,
             tag: options.tag.into(),
-        })
+        })))
     }
 
     fn bind_trojan(
@@ -490,19 +551,18 @@ impl Inbound {
     }
 
     pub(super) fn injectable(&self) -> Option<Arc<InboundSettings>> {
-        match self {
-            Self::Tcp(inbound)
-            | Self::Direct {
-                tcp: Some(inbound), ..
-            } => Some(inbound.settings.clone()),
-            _ => None,
-        }
+        let inbound = match self {
+            Self::Tcp(inbound) => inbound,
+            Self::TcpUdp(inbound) => inbound.tcp.as_ref()?,
+            _ => return None,
+        };
+        Some(inbound.settings.clone())
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         match self {
             Self::Tcp(inbound) => inbound.listener.local_addr(),
-            Self::Direct { address, .. } => Ok(*address),
+            Self::TcpUdp(inbound) => Ok(inbound.address),
             Self::Dns { listener, .. } => Ok(listener.local_addr()),
             Self::Quic(inbound) => inbound.local_addr(),
         }
@@ -511,34 +571,7 @@ impl Inbound {
     pub async fn run(self, state: Arc<State>, mut shutdown: watch::Receiver<()>) -> io::Result<()> {
         match self {
             Self::Tcp(inbound) => inbound.run(state, shutdown).await,
-            Self::Direct {
-                tcp,
-                udp,
-                address,
-                tag,
-            } => {
-                let tcp_state = state.clone();
-                let tcp_shutdown = shutdown.clone();
-                let tcp = async move {
-                    if let Some(tcp) = tcp {
-                        tcp.run(tcp_state, tcp_shutdown).await?;
-                    }
-                    Ok::<_, io::Error>(())
-                };
-                let udp = async move {
-                    if let Some(udp) = udp {
-                        tracing::info!(inbound = "direct", %tag, listen = %address, "UDP listener started");
-                        let handler = InboundHandler::new(state, tag).with_origin(address);
-                        tokio::select! {
-                            _ = shutdown.changed() => {}
-                            result = handler.relay_udp(udp) => result?,
-                        }
-                    }
-                    Ok::<_, io::Error>(())
-                };
-                tokio::try_join!(tcp, udp)?;
-                Ok(())
-            }
+            Self::TcpUdp(inbound) => inbound.run(state, shutdown).await,
             Self::Dns { listener, tag } => {
                 tracing::info!(inbound = "dns", %tag, listen = %listener.local_addr(), "proxy listener started");
                 listener
@@ -577,6 +610,60 @@ impl Inbound {
 
             Self::Quic(inbound) => inbound.run(state, shutdown).await,
         }
+    }
+}
+
+impl TcpUdpInbound {
+    async fn run(self, state: Arc<State>, mut shutdown: watch::Receiver<()>) -> io::Result<()> {
+        let Self {
+            tcp,
+            udp,
+            address,
+            tag,
+        } = self;
+        let tcp_state = state.clone();
+        let tcp_shutdown = shutdown.clone();
+        let has_tcp = tcp.is_some();
+        let tcp = async move {
+            if let Some(tcp) = tcp {
+                tcp.run(tcp_state, tcp_shutdown).await?;
+            }
+            Ok::<_, io::Error>(())
+        };
+        let udp = async move {
+            let Some(udp) = udp else {
+                return Ok::<_, io::Error>(());
+            };
+            let name = match &udp {
+                UdpProtocol::Direct(_) => "direct",
+                UdpProtocol::Shadowsocks { .. } => "shadowsocks",
+            };
+            if has_tcp {
+                tracing::info!(inbound = name, %tag, listen = %address, "UDP listener started");
+            } else {
+                tracing::info!(inbound = name, %tag, listen = %address, "proxy listener started");
+            }
+            let handler = InboundHandler::new(state, tag).with_origin(address);
+            match udp {
+                UdpProtocol::Direct(udp) => tokio::select! {
+                    _ = shutdown.changed() => Ok(()),
+                    result = handler.relay_udp(udp) => result,
+                },
+                UdpProtocol::Shadowsocks {
+                    socket,
+                    server,
+                    idle,
+                } => {
+                    server
+                        .serve_udp(socket, handler, idle, async {
+                            let _ = shutdown.changed().await;
+                        })
+                        .await
+                }
+            }
+        };
+        tokio::try_join!(tcp, udp)?;
+        Ok(())
     }
 }
 

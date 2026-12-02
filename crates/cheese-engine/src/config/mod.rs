@@ -30,6 +30,7 @@ pub(crate) use service::NtpConfig;
 pub use service::{
     GroupConfig, Hysteria2Inbound, Hysteria2Outbound, InboundConfig, InboundKind, InboundTlsConfig,
     OutboundConfig, OutboundKind, OutboundTlsConfig, ServiceConfig, ServiceConfigError,
+    ShadowsocksInbound, ShadowsocksOutbound, ShadowsocksPlugin, ShadowsocksPluginTls,
     Socks5Network, TrojanInbound, TrojanOutbound, TuicInbound, TuicOutbound, UrlTestConfig,
 };
 

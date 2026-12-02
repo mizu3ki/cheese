@@ -290,6 +290,7 @@ fn inbound_detour_indexes(
         let can_inject = match &inbounds[index].kind {
             InboundKind::Socks(_) | InboundKind::Http { .. } => true,
             InboundKind::Direct { network, .. } => *network != Socks5Network::Udp,
+            InboundKind::Shadowsocks(settings) => settings.network != Socks5Network::Udp,
             InboundKind::Trojan(settings) => {
                 !matches!(settings.transport, Some(cheese_v2ray::Transport::Quic))
             }

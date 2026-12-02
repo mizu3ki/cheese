@@ -1,14 +1,15 @@
 //! Trojan streams and framed datagrams over a TLS or TCP carrier.
 
-mod brutal;
-mod mux;
+use crate::multiplex as mux;
 mod packet;
 
 use cheese_multiplex::Options as MultiplexOptions;
-pub use mux::Client as MultiplexClient;
+/// A sing-mux client carried by a Trojan proxy.
+pub type MultiplexClient = mux::Client<Client>;
 mod quic;
+pub use crate::v2ray::QuicDialer as QuicClient;
 use cheese_v2ray::{StreamIo, Transport};
-pub use quic::{Client as QuicClient, Server as QuicServer};
+pub use quic::Server as QuicServer;
 mod stream;
 
 use std::{collections::HashMap, fmt, io, net::SocketAddr, time::Duration};
@@ -377,6 +378,17 @@ async fn relay(
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+impl mux::Proxy for Client {
+    fn connect_mux<'a>(
+        &'a self,
+        target: &'a Destination,
+        options: DialOptions,
+        brutal: bool,
+    ) -> Open<'a> {
+        Box::pin(self.connect(target, options, brutal))
+    }
 }
 
 #[cfg(test)]

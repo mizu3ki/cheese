@@ -1,5 +1,8 @@
 mod support;
 
+#[path = "support/shadowsocks_reference.rs"]
+mod shadowsocks_reference;
+
 use std::{
     env,
     net::SocketAddr,
@@ -318,6 +321,248 @@ async fn tuic_tcp_and_both_udp_modes_interoperate_in_both_directions() {
                 .await;
         }
         server.stop().await;
+    }
+}
+
+const SHADOWSOCKS_128: &str = "MDEyMzQ1Njc4OWFiY2RlZg==";
+const SHADOWSOCKS_256: &str = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
+
+fn shadowsocks_inbound(method: &str, password: &str) -> Value {
+    json!({
+        "type":"shadowsocks", "tag":"remote", "listen":"127.0.0.1", "listen_port":0,
+        "method":method, "password":password
+    })
+}
+
+fn shadowsocks_outbound(server: SocketAddr, method: &str, password: &str) -> Value {
+    json!({
+        "type":"shadowsocks", "tag":"out", "server":server.ip(), "server_port":server.port(),
+        "method":method, "password":password
+    })
+}
+
+async fn start_shadowsocks(binary: &Path, work: &Path, label: &str, mut inbound: Value) -> Server {
+    if binary != Path::new(CHEESE_BOX) && inbound["network"] != "tcp" {
+        // sing-box chooses TCP and UDP ephemeral ports independently.
+        let port = loop {
+            let tcp = tokio::net::TcpListener::bind(LOOPBACK).await.unwrap();
+            let address = tcp.local_addr().unwrap();
+            if UdpSocket::bind(address).await.is_ok() {
+                break address.port();
+            }
+        };
+        inbound["listen_port"] = json!(port);
+    }
+    Server::start(binary, work, label, &[inbound]).await
+}
+
+#[tokio::test]
+async fn shadowsocks_tcp_and_native_udp_interoperate_for_each_method() {
+    let reference = sing_box();
+    let work = tempfile::tempdir().unwrap();
+    for (direction, client, server) in quic_directions(&reference) {
+        for (method, password) in [
+            ("none", ""),
+            ("aes-128-gcm", "loopback-test"),
+            ("aes-192-gcm", "loopback-test"),
+            ("aes-256-gcm", "loopback-test"),
+            ("chacha20-ietf-poly1305", "loopback-test"),
+            ("xchacha20-ietf-poly1305", "loopback-test"),
+            ("2022-blake3-aes-128-gcm", SHADOWSOCKS_128),
+            ("2022-blake3-aes-256-gcm", SHADOWSOCKS_256),
+            ("2022-blake3-chacha20-poly1305", SHADOWSOCKS_256),
+        ] {
+            let label = format!("shadowsocks-{method}-{direction}");
+            let inbound = shadowsocks_inbound(method, password);
+            let remote = start_shadowsocks(server, work.path(), &label, inbound).await;
+            let outbound = shadowsocks_outbound(remote.address("remote"), method, password);
+            assert_proxy_traffic(client, work.path(), &label, outbound).await;
+            remote.stop().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn shadowsocks_multi_user_interoperates_in_both_directions() {
+    let reference = sing_box();
+    let work = tempfile::tempdir().unwrap();
+    for (direction, client, server) in quic_directions(&reference) {
+        let secondary_key = "YWJjZGVmZ2hpamtsbW5vcA==";
+        for (method, password, passwords, outbound_password) in [
+            (
+                "aes-128-gcm",
+                "",
+                ["alice-key", "bob-key"],
+                "bob-key".to_string(),
+            ),
+            (
+                "2022-blake3-aes-128-gcm",
+                SHADOWSOCKS_128,
+                [secondary_key, "AAECAwQFBgcICQoLDA0ODw=="],
+                format!("{SHADOWSOCKS_128}:AAECAwQFBgcICQoLDA0ODw=="),
+            ),
+        ] {
+            let label = format!("shadowsocks-users-{method}-{direction}");
+            let mut inbound = shadowsocks_inbound(method, password);
+            inbound["users"] = json!([
+                {"name":"alice","password":passwords[0]},
+                {"name":"bob","password":passwords[1]}
+            ]);
+            let remote = start_shadowsocks(server, work.path(), &label, inbound).await;
+            let outbound =
+                shadowsocks_outbound(remote.address("remote"), method, &outbound_password);
+            assert_proxy_traffic(client, work.path(), &label, outbound).await;
+            remote.stop().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn shadowsocks_sip023_relays_forward_tcp_and_udp_in_both_orders() {
+    const KEYS_128: [&str; 3] = [
+        SHADOWSOCKS_128,
+        "YWJjZGVmZ2hpamtsbW5vcA==",
+        "AAECAwQFBgcICQoLDA0ODw==",
+    ];
+    const KEYS_256: [&str; 3] = [
+        SHADOWSOCKS_256,
+        "AAECAwQFBgcICQoLDA0ODwABAgMEBQYHCAkKCwwNDg8=",
+        "YWJjZGVmZ2hpamtsbW5vcGFiY2RlZmdoaWprbG1ub3A=",
+    ];
+
+    let reference = sing_box();
+    let work = tempfile::tempdir().unwrap();
+    for (direction, client, other) in quic_directions(&reference) {
+        for (method, keys) in [
+            ("2022-blake3-aes-128-gcm", KEYS_128),
+            ("2022-blake3-aes-256-gcm", KEYS_256),
+        ] {
+            let label = format!("shadowsocks-relay-{method}-{direction}");
+            let terminal = start_shadowsocks(
+                other,
+                work.path(),
+                &format!("{label}-terminal"),
+                shadowsocks_inbound(method, keys[2]),
+            )
+            .await;
+            let relay_two = shadowsocks_relay(
+                client,
+                work.path(),
+                &format!("{label}-two"),
+                method,
+                keys[1],
+                keys[2],
+                terminal.address("remote"),
+            )
+            .await;
+            let relay_one = shadowsocks_relay(
+                other,
+                work.path(),
+                &format!("{label}-one"),
+                method,
+                keys[0],
+                keys[1],
+                relay_two.address("remote"),
+            )
+            .await;
+            let outbound =
+                shadowsocks_outbound(relay_one.address("remote"), method, &keys.join(":"));
+            assert_proxy_traffic(client, work.path(), &label, outbound).await;
+            relay_one.stop().await;
+            relay_two.stop().await;
+            terminal.stop().await;
+        }
+    }
+}
+
+async fn shadowsocks_relay(
+    binary: &Path,
+    work: &Path,
+    label: &str,
+    method: &str,
+    identity: &str,
+    next_key: &str,
+    next: SocketAddr,
+) -> Server {
+    let mut inbound = shadowsocks_inbound(method, identity);
+    inbound["destinations"] = json!([{
+        "name": "downstream", "server": next.ip(), "server_port": next.port(), "password": next_key,
+    }]);
+    start_shadowsocks(binary, work, label, inbound).await
+}
+
+#[tokio::test]
+async fn shadowsocks_sip003_quic_uses_the_sing_box_v2ray_carrier() {
+    let reference = sing_box();
+    let work = tempfile::tempdir().unwrap();
+    let method = "aes-128-gcm";
+    let password = "loopback-test";
+    let mut inbound = shadowsocks_inbound(method, password);
+    inbound["network"] = json!("tcp");
+    let backend = Server::start(&reference, work.path(), "quic-plugin-backend", &[inbound]).await;
+    let target = backend.address("remote");
+
+    // The fallback passes unrecognized streams to Shadowsocks unchanged,
+    // leaving sing-box's own V2Ray QUIC transport as the reference carrier.
+    let mut inbound = trojan_inbound("hop-a");
+    inbound["transport"] = json!({"type":"quic"});
+    inbound["fallback"] = json!({"server":target.ip(), "server_port":target.port()});
+    let carrier = Server::start(&reference, work.path(), "quic-plugin-carrier", &[inbound]).await;
+    let mut outbound = shadowsocks_outbound(carrier.address("hop-a"), method, password);
+    outbound["plugin"] = json!("v2ray-plugin");
+    outbound["plugin_opts"] = json!(format!(
+        "mode=quic;tls;host=hop-a.test;cert={}/ca.pem",
+        support::TLS_FIXTURES
+    ));
+    outbound["udp_over_tcp"] = json!(true);
+    for (name, client) in [
+        ("cheese", Path::new(CHEESE_BOX)),
+        ("sing", reference.as_path()),
+    ] {
+        let case = format!("shadowsocks-sip003-quic-{name}");
+        assert_proxy_traffic(client, work.path(), &case, outbound.clone()).await;
+    }
+    carrier.stop().await;
+    backend.stop().await;
+}
+
+#[tokio::test]
+async fn shadowsocks_udp_over_tcp_and_multiplex_interoperate_in_both_directions() {
+    let reference = sing_box();
+    let work = tempfile::tempdir().unwrap();
+    let method = "2022-blake3-aes-128-gcm";
+    for (direction, client, server) in quic_directions(&reference) {
+        let mut inbound = shadowsocks_inbound(method, SHADOWSOCKS_128);
+        inbound["network"] = json!("tcp");
+        inbound["multiplex"] = json!({"enabled":true,"padding":true});
+        let label = format!("shadowsocks-extensions-{direction}");
+        let remote = start_shadowsocks(server, work.path(), &label, inbound).await;
+        for version in [1, 2] {
+            let mut outbound =
+                shadowsocks_outbound(remote.address("remote"), method, SHADOWSOCKS_128);
+            outbound["udp_over_tcp"] = json!({"enabled":true,"version":version});
+            assert_proxy_traffic(
+                client,
+                work.path(),
+                &format!("{label}-uot-{version}"),
+                outbound,
+            )
+            .await;
+        }
+        for protocol in ["h2mux", "smux", "yamux"] {
+            let mut outbound =
+                shadowsocks_outbound(remote.address("remote"), method, SHADOWSOCKS_128);
+            outbound["multiplex"] =
+                json!({"enabled":true,"protocol":protocol,"padding":true,"max_connections":1});
+            assert_proxy_traffic(
+                client,
+                work.path(),
+                &format!("{label}-{protocol}"),
+                outbound,
+            )
+            .await;
+        }
+        remote.stop().await;
     }
 }
 
