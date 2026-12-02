@@ -27,7 +27,7 @@ pub(crate) use service::NtpConfig;
 pub use service::{
     DomainResolverConfig, DomainStrategy, Hysteria2Inbound, Hysteria2Outbound, InboundConfig,
     InboundKind, InboundTlsConfig, OutboundConfig, OutboundKind, OutboundTlsConfig, ServiceConfig,
-    ServiceConfigError, Socks5Network, TrojanInbound, TrojanOutbound,
+    ServiceConfigError, Socks5Network, TrojanInbound, TrojanOutbound, TuicInbound, TuicOutbound,
 };
 
 #[derive(Deserialize)]

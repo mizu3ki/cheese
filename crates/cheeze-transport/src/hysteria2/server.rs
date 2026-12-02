@@ -109,34 +109,17 @@ impl Server {
         dialer: Arc<dyn StreamDialer>,
         shutdown: impl Future<Output = ()>,
     ) -> io::Result<()> {
-        tokio::pin!(shutdown);
         let handler = Arc::new(handler);
-        let mut tasks = JoinSet::new();
-        loop {
-            tokio::select! {
-                () = &mut shutdown => break,
-                incoming = self.endpoint.accept() => {
-                    let Some(incoming) = incoming else { break };
-                    let options = self.options.clone();
-                    let handler = handler.clone();
-                    let dialer = dialer.clone();
-                    tasks.spawn(async move {
-                        let peer = incoming.remote_address();
-                        if let Err(error) = serve(incoming, options, handler, dialer).await {
-                            tracing::debug!(%peer, %error, "Hysteria 2 connection ended");
-                        }
-                    });
-                }
-                Some(result) = tasks.join_next(), if !tasks.is_empty() => {
-                    if let Err(error) = result {
-                        tracing::warn!(%error, "Hysteria 2 connection task failed");
-                    }
-                }
-            }
-        }
-        self.endpoint.close(0u32.into(), b"");
-        tasks.shutdown().await;
-        self.endpoint.wait_idle().await;
+        let options = self.options;
+        crate::quic::serve_until(
+            self.endpoint,
+            "hysteria2",
+            None,
+            HANDSHAKE_TIMEOUT,
+            move |conn, _| serve(conn, options.clone(), handler.clone(), dialer.clone()),
+            shutdown,
+        )
+        .await;
         Ok(())
     }
 }
@@ -148,14 +131,11 @@ struct Identity {
 }
 
 async fn serve(
-    incoming: quinn::Incoming,
+    conn: Connection,
     options: Arc<ServerOptions>,
     handler: Arc<impl Handler + 'static>,
     dialer: Arc<dyn StreamDialer>,
 ) -> io::Result<()> {
-    let conn = timeout(HANDSHAKE_TIMEOUT, incoming)
-        .await?
-        .map_err(io::Error::other)?;
     let (proxy, streams) = mpsc::channel(64);
     let (identity, auth) = watch::channel::<Option<Identity>>(None);
     let transport = h3_transport::Transport::new(conn.clone(), proxy);

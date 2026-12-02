@@ -29,6 +29,7 @@ serde = { version = "1", features = ["derive"] }
 serde_path_to_error = "0.1"
 serde_json = { version = "1", features = ["preserve_order"] }
 tokio = { version = "1", features = ["fs", "macros", "net", "rt", "sync", "time"] }
+uuid = "1"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"], optional = true }
 

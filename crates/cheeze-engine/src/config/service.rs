@@ -15,11 +15,14 @@ use super::input::{OneOrMany, Unsupported, present, reject_extra};
 mod hysteria2;
 mod ntp;
 pub(super) mod proxy_tls;
+mod quic;
 mod trojan;
+mod tuic;
 pub use hysteria2::{Hysteria2Inbound, Hysteria2Outbound};
 pub(crate) use ntp::NtpConfig;
 pub(super) use ntp::NtpInput;
 pub use trojan::{TrojanInbound, TrojanOutbound};
+pub use tuic::{TuicInbound, TuicOutbound};
 
 /// The inbound and outbound settings understood by the proxy service.
 #[derive(Clone, Debug)]
@@ -55,6 +58,8 @@ pub enum InboundKind {
     },
     /// Hysteria 2 over QUIC with its required TLS and server settings.
     Hysteria2(Box<Hysteria2Inbound>),
+    /// TUIC v5 over QUIC with TLS and per-user credentials.
+    Tuic(Box<TuicInbound>),
     /// Trojan over TCP, with optional TLS on the carrier.
     Trojan(TrojanInbound),
     /// Standalone DNS listener over plain or encrypted transports.
@@ -67,6 +72,7 @@ impl InboundKind {
             Self::Socks(_) => "socks",
             Self::Http { .. } => "http",
             Self::Hysteria2(_) => "hysteria2",
+            Self::Tuic(_) => "tuic",
             Self::Trojan(_) => "trojan",
             Self::Dns(_) => "dns",
         }
@@ -145,6 +151,13 @@ pub enum OutboundKind {
         /// Hysteria 2 authentication, transport, and TLS settings.
         options: Box<Hysteria2Outbound>,
     },
+    /// Reach the destination through a TUIC v5 proxy over QUIC.
+    Tuic {
+        /// Address of the TUIC server.
+        server: Destination,
+        /// TUIC authentication, network, and TLS settings.
+        options: Box<TuicOutbound>,
+    },
     /// Reach the destination through a Trojan proxy over a byte stream.
     Trojan {
         /// Address of the Trojan proxy server.
@@ -154,7 +167,7 @@ pub enum OutboundKind {
     },
 }
 
-/// Traffic types requested for a SOCKS5, Trojan, or Hysteria 2 outbound.
+/// Traffic types requested for a SOCKS5, Trojan, Hysteria 2, or TUIC outbound.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Socks5Network {
     /// Enable only TCP streams.
@@ -199,6 +212,7 @@ enum InboundProtocol {
         tls: Option<HttpServerTls>,
     },
     Hysteria2(Box<hysteria2::InboundInput>),
+    Tuic(Box<tuic::InboundInput>),
     Trojan(Box<trojan::InboundInput>),
     Dns(Box<super::dns::InboundDnsInput>),
 }
@@ -217,6 +231,7 @@ impl InboundInput {
             InboundProtocol::Hysteria2(options) => {
                 InboundKind::Hysteria2(Box::new(options.build(&path)?))
             }
+            InboundProtocol::Tuic(options) => InboundKind::Tuic(Box::new(options.build(&path)?)),
             InboundProtocol::Trojan(options) => InboundKind::Trojan(options.build(&path)?),
             InboundProtocol::Dns(options) => InboundKind::Dns(Box::new(options.build(&path)?)),
         };
@@ -268,6 +283,7 @@ enum OutboundProtocol {
     },
     Trojan(Box<trojan::OutboundInput>),
     Hysteria2(Box<hysteria2::OutboundInput>),
+    Tuic(Box<tuic::OutboundInput>),
 }
 
 impl OutboundInput {
@@ -314,6 +330,7 @@ impl OutboundInput {
             }
             OutboundProtocol::Trojan(options) => options.build(&path)?,
             OutboundProtocol::Hysteria2(options) => options.build(&path)?,
+            OutboundProtocol::Tuic(options) => options.build(&path)?,
         };
         Ok(OutboundConfig {
             kind,

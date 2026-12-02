@@ -8,7 +8,10 @@ use std::{
 };
 
 use serde_json::{Value, json};
-use support::{BODY, CHEEZE_BOX, LOOPBACK, Origin, Server, fetch, trojan_inbound, trojan_outbound};
+use support::{
+    BODY, CHEEZE_BOX, LOOPBACK, Origin, Server, fetch, quic_inbound, quic_outbound, socks_command,
+    trojan_inbound, trojan_outbound,
+};
 use tokio::{net::UdpSocket, process::Command, task::JoinHandle};
 
 fn sing_box() -> PathBuf {
@@ -297,6 +300,142 @@ async fn sing_box_dns_upstreams_query_our_listeners() {
             "{protocol}"
         );
         reference.stop().await;
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn tuic_tcp_and_both_udp_modes_interoperate_in_both_directions() {
+    let reference = sing_box();
+    let work = tempfile::tempdir().unwrap();
+    for (direction, client_bin, server_bin) in quic_directions(&reference) {
+        let case = format!("tuic-{direction}");
+        let server = Server::start(server_bin, work.path(), &case, &[quic_inbound("tuic")]).await;
+        for mode in ["native", "quic"] {
+            let mut outbound = quic_outbound("tuic", server.address("quic-in"));
+            outbound["udp_relay_mode"] = json!(mode);
+            assert_quic_traffic(client_bin, work.path(), &format!("{case}-{mode}"), outbound).await;
+        }
+        server.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn hysteria2_tcp_and_udp_interoperate_in_both_directions() {
+    let reference = sing_box();
+    let work = tempfile::tempdir().unwrap();
+    let obfs = json!({"type":"salamander","password":"loopback-salamander"});
+    for (direction, client_bin, server_bin) in quic_directions(&reference) {
+        let case = format!("hysteria2-{direction}");
+        let mut inbound = quic_inbound("hysteria2");
+        inbound["obfs"] = obfs.clone();
+        let server = Server::start(server_bin, work.path(), &case, &[inbound]).await;
+        let mut outbound = quic_outbound("hysteria2", server.address("quic-in"));
+        outbound["obfs"] = obfs.clone();
+        assert_quic_traffic(client_bin, work.path(), &case, outbound).await;
+        server.stop().await;
+    }
+}
+
+fn quic_directions(reference: &Path) -> [(&'static str, &Path, &Path); 2] {
+    let cheeze_box = Path::new(CHEEZE_BOX);
+    [
+        ("cheeze-to-sing", cheeze_box, reference),
+        ("sing-to-cheeze", reference, cheeze_box),
+    ]
+}
+
+async fn assert_quic_traffic(client_bin: &Path, work: &Path, case: &str, outbound: Value) {
+    let socks = Server::start_config(
+        client_bin,
+        work,
+        &format!("{case}-client"),
+        &json!({
+            "inbounds":[{"type":"socks","tag":"socks","listen":"127.0.0.1","listen_port":0}],
+            "outbounds":[outbound]
+        }),
+    )
+    .await;
+    let entry = socks.address("socks");
+    let origin = Origin::start().await;
+    let url = origin.url("127.0.0.1");
+    let config = json!({
+        "outbounds":[{"type":"socks","tag":"entry","server":entry.ip(),"server_port":entry.port()}]
+    });
+    let (response, (), ()) = tokio::join!(
+        fetch(Command::new(CHEEZE_BOX), work, case, &config, None, &url),
+        udp_echo_through_socks(entry, 0x51),
+        udp_echo_through_socks(entry, 0x27),
+    );
+    assert!(
+        response.status.success(),
+        "{case}: {}",
+        String::from_utf8_lossy(&response.stderr)
+    );
+    assert_eq!(response.stdout, BODY, "{case}");
+    origin.served().await;
+    socks.stop().await;
+}
+
+async fn udp_echo_through_socks(entry: SocketAddr, marker: u8) {
+    use tokio::time::timeout;
+
+    timeout(support::DEADLINE, async {
+        let origin = UdpSocket::bind(LOOPBACK).await.unwrap();
+        let target = origin.local_addr().unwrap();
+        let echo = tokio::spawn(async move {
+            let mut buffer = [0u8; 8192];
+            for _ in 0..2 {
+                let (length, peer) = origin.recv_from(&mut buffer).await.unwrap();
+                origin.send_to(&buffer[..length], peer).await.unwrap();
+            }
+        });
+
+        let datagrams = UdpSocket::bind(LOOPBACK).await.unwrap();
+        let (_control, relay) = socks_command(entry, 3, datagrams.local_addr().unwrap()).await;
+        datagrams.connect(relay).await.unwrap();
+        let mut packet = vec![0, 0, 0, 1, 127, 0, 0, 1];
+        packet.extend_from_slice(&target.port().to_be_bytes());
+        let mut response = [0; 8192];
+        for size in [17, 4096] {
+            packet.resize(10 + size, marker);
+            datagrams.send(&packet).await.unwrap();
+            let received = datagrams.recv(&mut response).await.unwrap();
+            assert_eq!(&response[..received], &packet);
+        }
+        echo.await.unwrap();
+    })
+    .await
+    .expect("TUIC UDP echo through the SOCKS5 frontend timed out");
+}
+
+#[tokio::test]
+async fn tuic_inbound_does_not_open_a_target_with_invalid_credentials() {
+    let reference = sing_box();
+    let work = tempfile::tempdir().unwrap();
+    let server = Server::start(
+        CHEEZE_BOX,
+        work.path(),
+        "tuic-auth",
+        &[quic_inbound("tuic")],
+    )
+    .await;
+    let origin = tokio::net::TcpListener::bind(LOOPBACK).await.unwrap();
+    let url = format!("http://{}/probe", origin.local_addr().unwrap());
+    for (field, value) in [
+        ("password", "incorrect-password"),
+        ("uuid", "3dd61d93-75d8-4da4-ac0e-6aece7eac365"),
+    ] {
+        let mut outbound = quic_outbound("tuic", server.address("quic-in"));
+        outbound[field] = json!(value);
+        let config = json!({"outbounds":[outbound]});
+        let result = tokio::select! {
+            biased;
+            accepted = origin.accept() => panic!("TUIC forwarded an unauthenticated request: {accepted:?}"),
+            result = fetch(Command::new(&reference), work.path(), field, &config, Some("quic-out"), &url) => result,
+        };
+        assert!(!result.status.success());
+        assert!(result.stdout.is_empty());
     }
     server.stop().await;
 }

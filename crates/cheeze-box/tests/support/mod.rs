@@ -1,7 +1,7 @@
 use std::{
     ffi::OsStr,
     fs::{self, File},
-    net::{Ipv4Addr, SocketAddr},
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     path::{Path, PathBuf},
     process::{Output, Stdio},
     time::Duration,
@@ -9,8 +9,8 @@ use std::{
 
 use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    net::TcpListener,
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream},
     process::{Child, Command},
     task::JoinHandle,
     time::{sleep, timeout},
@@ -206,6 +206,59 @@ pub fn trojan_outbound(tag: &str, server: SocketAddr) -> Value {
             "certificate_path": format!("{TLS_FIXTURES}/ca.pem")
         }
     })
+}
+
+const QUIC_PASSWORD: &str = "loopback-quic-fixture";
+const TUIC_UUID: &str = "2dd61d93-75d8-4da4-ac0e-6aece7eac365";
+
+pub fn quic_inbound(protocol: &str) -> Value {
+    let tls = trojan_inbound("hop-a")["tls"].clone();
+    let mut user = json!({"name":"fixture", "password":QUIC_PASSWORD});
+    if protocol == "tuic" {
+        user["uuid"] = json!(TUIC_UUID);
+    }
+    json!({
+        "type":protocol, "tag":"quic-in", "listen":"127.0.0.1", "listen_port":0,
+        "users":[user], "tls":tls
+    })
+}
+
+pub fn quic_outbound(protocol: &str, peer: SocketAddr) -> Value {
+    let tls = trojan_outbound("hop-a", peer)["tls"].clone();
+    let mut outbound = json!({
+        "type":protocol, "tag":"quic-out", "server":peer.ip(), "server_port":peer.port(),
+        "password":QUIC_PASSWORD, "tls":tls
+    });
+    if protocol == "tuic" {
+        outbound["uuid"] = json!(TUIC_UUID);
+    }
+    outbound
+}
+
+pub async fn socks_command(
+    entry: SocketAddr,
+    command: u8,
+    destination: SocketAddr,
+) -> (TcpStream, SocketAddrV4) {
+    let SocketAddr::V4(destination) = destination else {
+        panic!("expected IPv4 loopback destination");
+    };
+    let mut control = TcpStream::connect(entry).await.unwrap();
+    control.write_all(&[5, 1, 0]).await.unwrap();
+    let mut selection = [0; 2];
+    control.read_exact(&mut selection).await.unwrap();
+    assert_eq!(selection, [5, 0]);
+
+    let mut request = vec![5, command, 0, 1];
+    request.extend_from_slice(&destination.ip().octets());
+    request.extend_from_slice(&destination.port().to_be_bytes());
+    control.write_all(&request).await.unwrap();
+    let mut reply = [0; 10];
+    control.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply[..4], &[5, 0, 0, 1]);
+    let address = Ipv4Addr::new(reply[4], reply[5], reply[6], reply[7]);
+    let port = u16::from_be_bytes([reply[8], reply[9]]);
+    (control, SocketAddrV4::new(address, port))
 }
 
 pub struct Origin {

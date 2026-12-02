@@ -389,3 +389,116 @@ async fn dns_rules_use_preferred_hosts_and_local_neighbor_names() {
     .unwrap();
     server.stop().await;
 }
+
+#[tokio::test]
+async fn quic_inbounds_release_live_streams_associations_and_listeners_on_shutdown() {
+    use tokio::{task::LocalSet, time::timeout};
+
+    LocalSet::new()
+        .run_until(async {
+            for protocol in ["tuic", "hysteria2"] {
+                timeout(support::DEADLINE, check_quic_shutdown(protocol))
+                    .await
+                    .unwrap_or_else(|_| panic!("{protocol} shutdown test timed out"));
+            }
+        })
+        .await;
+}
+
+async fn check_quic_shutdown(protocol: &str) {
+    use cheeze_engine::{config::Config, service::Service};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, UdpSocket},
+        sync::oneshot,
+        task::spawn_local,
+    };
+
+    use support::{LOOPBACK, quic_inbound, quic_outbound, socks_command};
+
+    let work = tempfile::tempdir().unwrap();
+    let config = Config::parse(json!({"inbounds":[quic_inbound(protocol)]}).to_string()).unwrap();
+    let service = Service::bind(&config).await.unwrap();
+    let listener = service.local_addr().unwrap();
+    let (stop, shutdown) = oneshot::channel();
+    let runner = spawn_local(service.run_until(async {
+        let _ = shutdown.await;
+        Ok(())
+    }));
+    let front = Server::start_config(
+        CHEEZE_BOX,
+        work.path(),
+        "quic-client",
+        &json!({
+            "inbounds":[{"type":"socks","tag":"socks","listen":"127.0.0.1","listen_port":0}],
+            "outbounds":[quic_outbound(protocol,listener)]
+        }),
+    )
+    .await;
+    let socks = front.address("socks");
+
+    let tcp_target = TcpListener::bind(LOOPBACK).await.unwrap();
+    let (mut downstream, _) = socks_command(socks, 1, tcp_target.local_addr().unwrap()).await;
+    downstream.write_all(b"live").await.unwrap();
+    let (mut upstream, _) = tcp_target.accept().await.unwrap();
+    let mut data = [0; 4];
+    upstream.read_exact(&mut data).await.unwrap();
+    assert_eq!(&data, b"live");
+
+    let (_udp_control, _udp_client, udp_forwarder) = open_quic_udp(socks).await;
+
+    stop.send(()).unwrap();
+    runner.await.unwrap().unwrap();
+    assert_stream_closed(&mut upstream).await;
+    assert_stream_closed(&mut downstream).await;
+    UdpSocket::bind(listener)
+        .await
+        .expect("QUIC listener still bound after shutdown");
+    UdpSocket::bind(udp_forwarder)
+        .await
+        .expect("routed UDP socket still bound after shutdown");
+    front.stop().await;
+}
+
+async fn open_quic_udp(
+    socks: std::net::SocketAddr,
+) -> (
+    tokio::net::TcpStream,
+    tokio::net::UdpSocket,
+    std::net::SocketAddr,
+) {
+    use support::{LOOPBACK, socks_command};
+    use tokio::net::UdpSocket;
+
+    let udp_target = UdpSocket::bind(LOOPBACK).await.unwrap();
+    let udp_client = UdpSocket::bind(LOOPBACK).await.unwrap();
+    let (control, relay) = socks_command(socks, 3, udp_client.local_addr().unwrap()).await;
+    let mut packet = vec![0, 0, 0, 1, 127, 0, 0, 1];
+    packet.extend_from_slice(&udp_target.local_addr().unwrap().port().to_be_bytes());
+    packet.extend_from_slice(b"live");
+    udp_client.send_to(&packet, relay).await.unwrap();
+    let mut data = [0; 4];
+    let (size, udp_forwarder) = udp_target.recv_from(&mut data).await.unwrap();
+    assert_eq!(&data[..size], b"live");
+    udp_target.send_to(&data, udp_forwarder).await.unwrap();
+    let mut echoed = [0; 16];
+    let (size, _) = udp_client.recv_from(&mut echoed).await.unwrap();
+    assert_eq!(&echoed[..size], &packet);
+
+    (control, udp_client, udp_forwarder)
+}
+
+async fn assert_stream_closed(stream: &mut tokio::net::TcpStream) {
+    use std::io::ErrorKind;
+    use tokio::io::AsyncReadExt;
+
+    match stream.read(&mut [0; 1]).await {
+        Ok(0) => {}
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
+            ) => {}
+        result => panic!("expected the live TCP stream to close, got {result:?}"),
+    }
+}

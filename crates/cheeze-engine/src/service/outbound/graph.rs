@@ -422,6 +422,14 @@ fn assemble_protocol<D: Dialer + 'static>(
     let mut native_udp_missing = false;
     let access = match config.kind {
         OutboundKind::Direct => Access::Both(base.clone(), base),
+        OutboundKind::Tuic { server, options } => {
+            let lower = layers.datagram()?;
+            let client = options
+                .client_options(&server, clock)
+                .and_then(|config| cheeze_transport::tuic::Client::new(server, lower, config))
+                .map_err(|error| hop_error(error, policy.tag(), "QUIC TLS"))?;
+            Access::dual(stage(client, &policy, "TUIC"), options.network)
+        }
         OutboundKind::Hysteria2 { server, options } => {
             let lower = layers.datagram()?;
             let client = hysteria_client_options(&server, &options, clock)

@@ -8,12 +8,12 @@ use cheeze_transport::{
     inbound::{DatagramSession, Handler},
     socks5,
     tcp::{ConnectError, ConnectRequest, Session},
-    trojan,
+    trojan, tuic,
 };
 use tokio::{sync::watch, task::JoinSet};
 
 use super::{State, udp_forward};
-use crate::config::{InboundConfig, InboundKind, TrojanInbound};
+use crate::config::{Hysteria2Inbound, InboundConfig, InboundKind, TrojanInbound, TuicInbound};
 
 pub(super) enum Inbound {
     Tcp(TcpInbound),
@@ -21,10 +21,17 @@ pub(super) enum Inbound {
         listener: cheeze_transport::dns::Listener,
         tag: Arc<str>,
     },
-    Hysteria2 {
-        server: hysteria2::Server,
-        tag: Arc<str>,
-    },
+    Quic(QuicInbound),
+}
+
+pub(super) struct QuicInbound {
+    protocol: QuicProtocol,
+    tag: Arc<str>,
+}
+
+enum QuicProtocol {
+    Tuic(tuic::Server),
+    Hysteria2(hysteria2::Server),
 }
 
 pub(super) struct TcpInbound {
@@ -181,23 +188,13 @@ impl Inbound {
                     tag: options.tag.into(),
                 });
             }
+            InboundKind::Tuic(tuic) => {
+                return QuicInbound::bind_tuic(options.listen, options.tag, *tuic, clock)
+                    .map(Self::Quic);
+            }
             InboundKind::Hysteria2(hysteria2) => {
-                let tls = cheeze_tls::server_config_with_pem(
-                    hysteria2.tls.certificate.as_pem(),
-                    hysteria2.tls.key.as_pem(),
-                    clock,
-                )?;
-                let server = hysteria2::Server::bind(options.listen, tls, hysteria2.server)
-                    .map_err(|error| {
-                        io::Error::new(
-                            error.kind(),
-                            format!("bind hysteria2 inbound {:?}: {error}", options.tag),
-                        )
-                    })?;
-                return Ok(Self::Hysteria2 {
-                    server,
-                    tag: options.tag.into(),
-                });
+                return QuicInbound::bind_hysteria2(options.listen, options.tag, *hysteria2, clock)
+                    .map(Self::Quic);
             }
         };
         TcpInbound::bind(options.listen, options.tag, protocol)
@@ -209,7 +206,7 @@ impl Inbound {
         match self {
             Self::Tcp(inbound) => inbound.listener.local_addr(),
             Self::Dns { listener, .. } => Ok(listener.local_addr()),
-            Self::Hysteria2 { server, .. } => server.local_addr(),
+            Self::Quic(inbound) => inbound.local_addr(),
         }
     }
 
@@ -252,13 +249,79 @@ impl Inbound {
                     .await
             }
 
-            Self::Hysteria2 { server, tag } => {
-                tracing::info!(inbound = "hysteria2", %tag, listen = %server.local_addr()?, "proxy listener started");
-                let direct = state.router.outbounds.direct();
+            Self::Quic(inbound) => inbound.run(state, shutdown).await,
+        }
+    }
+}
+
+impl QuicInbound {
+    fn bind_tuic(
+        listen: SocketAddr,
+        tag: String,
+        options: TuicInbound,
+        clock: Option<Arc<dyn TimeProvider>>,
+    ) -> io::Result<Self> {
+        let tls = options.tls_config(clock)?;
+        Self::bind(
+            tag,
+            "tuic",
+            tuic::Server::bind(listen, tls, options.server).map(QuicProtocol::Tuic),
+        )
+    }
+
+    fn bind_hysteria2(
+        listen: SocketAddr,
+        tag: String,
+        options: Hysteria2Inbound,
+        clock: Option<Arc<dyn TimeProvider>>,
+    ) -> io::Result<Self> {
+        let tls = cheeze_tls::server_config_with_pem(
+            options.tls.certificate.as_pem(),
+            options.tls.key.as_pem(),
+            clock,
+        )?;
+        Self::bind(
+            tag,
+            "hysteria2",
+            hysteria2::Server::bind(listen, tls, options.server).map(QuicProtocol::Hysteria2),
+        )
+    }
+
+    fn bind(tag: String, name: &str, protocol: io::Result<QuicProtocol>) -> io::Result<Self> {
+        let protocol = protocol.map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("bind {name} inbound {tag:?}: {error}"),
+            )
+        })?;
+        Ok(Self {
+            protocol,
+            tag: tag.into(),
+        })
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        match &self.protocol {
+            QuicProtocol::Tuic(server) => server.local_addr(),
+            QuicProtocol::Hysteria2(server) => server.local_addr(),
+        }
+    }
+
+    async fn run(self, state: Arc<State>, mut shutdown: watch::Receiver<()>) -> io::Result<()> {
+        let name = match &self.protocol {
+            QuicProtocol::Tuic(_) => "tuic",
+            QuicProtocol::Hysteria2(_) => "hysteria2",
+        };
+        tracing::info!(inbound = name, tag = %self.tag, listen = %self.local_addr()?, "proxy listener started");
+        let handler = InboundHandler::new(state.clone(), self.tag);
+        let stop = async {
+            let _ = shutdown.changed().await;
+        };
+        match self.protocol {
+            QuicProtocol::Tuic(server) => server.serve_until(handler, stop).await,
+            QuicProtocol::Hysteria2(server) => {
                 server
-                    .serve_until(InboundHandler::new(state, tag), direct, async {
-                        let _ = shutdown.changed().await;
-                    })
+                    .serve_until(handler, state.router.outbounds.direct(), stop)
                     .await
             }
         }

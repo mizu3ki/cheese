@@ -19,4 +19,5 @@ pub mod stream;
 pub mod tcp;
 pub mod trojan;
 
+pub mod tuic;
 pub mod udp;

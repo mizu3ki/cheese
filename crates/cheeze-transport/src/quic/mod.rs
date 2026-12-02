@@ -1,6 +1,7 @@
-use std::{io, net::SocketAddr, sync::Arc};
+use std::{future::Future, io, net::SocketAddr, sync::Arc, time::Duration};
 
 use quinn::{AsyncUdpSocket, ClientConfig, Connection, Endpoint, TokioRuntime};
+use tokio::{task::JoinSet, time::timeout};
 
 use crate::udp::DatagramPath;
 
@@ -93,6 +94,50 @@ async fn handshake(
         .await?
         .map_err(|error| io::Error::other(format!("QUIC handshake with {remote}: {error}")))?;
     Ok((endpoint, connection))
+}
+
+/// Owns QUIC handshake and connection tasks for one bound endpoint.
+pub(crate) async fn serve_until<F>(
+    endpoint: Endpoint,
+    protocol: &'static str,
+    connection_limit: Option<usize>,
+    handshake_timeout: Duration,
+    serve: impl Fn(Connection, SocketAddr) -> F + Send + Sync + 'static,
+    shutdown: impl Future<Output = ()>,
+) where
+    F: Future<Output = io::Result<()>> + Send + 'static,
+{
+    tokio::pin!(shutdown);
+    let serve = Arc::new(serve);
+    let mut connections = JoinSet::new();
+    loop {
+        tokio::select! {
+            biased;
+            () = &mut shutdown => break,
+            Some(result) = connections.join_next(), if !connections.is_empty() => {
+                if let Err(error) = result {
+                    tracing::warn!(protocol, %error, "QUIC connection task failed");
+                }
+            }
+            incoming = endpoint.accept(), if connection_limit.is_none_or(|limit| connections.len() < limit) => {
+                let Some(incoming) = incoming else { break };
+                let serve = serve.clone();
+                connections.spawn(async move {
+                    let peer = incoming.remote_address();
+                    let result = async {
+                        let conn = timeout(handshake_timeout, incoming).await?.map_err(io::Error::other)?;
+                        serve(conn, peer).await
+                    }.await;
+                    if let Err(error) = result {
+                        tracing::debug!(protocol, %peer, %error, "QUIC connection ended");
+                    }
+                });
+            }
+        }
+    }
+    endpoint.close(0u32.into(), b"");
+    connections.shutdown().await;
+    endpoint.wait_idle().await;
 }
 
 #[cfg(test)]

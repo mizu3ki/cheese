@@ -10,6 +10,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use quinn::{Connection, Endpoint, crypto::rustls::QuicServerConfig};
 use tokio::{
     net::{TcpListener, TcpStream, UdpSocket},
+    sync::watch,
     task::JoinSet,
     time::timeout,
 };
@@ -97,24 +98,16 @@ impl Listener {
     {
         let handler = Arc::new(handler);
         let mut sockets = JoinSet::new();
-        let mut endpoints = Vec::new();
+        let (stop, signal) = watch::channel(());
         for socket in self.sockets {
-            if let Socket::Quic(endpoint, _) = &socket {
-                endpoints.push(endpoint.clone());
-            }
-            sockets.spawn(socket.run(handler.clone(), self.path.clone()));
+            sockets.spawn(socket.run(handler.clone(), self.path.clone(), signal.clone()));
         }
         let result = tokio::select! {
             () = shutdown => Ok(()),
             result = sockets.join_next() => result.map_or(Ok(()), |result| result.map_err(io::Error::other)?),
         };
-        for endpoint in &endpoints {
-            endpoint.close(0u32.into(), b"");
-        }
-        sockets.shutdown().await;
-        for endpoint in endpoints {
-            endpoint.wait_idle().await;
-        }
+        drop(stop);
+        while sockets.join_next().await.is_some() {}
         result
     }
 }
@@ -147,20 +140,26 @@ impl Socket {
         self,
         handler: Arc<impl Fn(SocketAddr, Protocol, Vec<u8>) -> F + Send + Sync + 'static>,
         path: Arc<str>,
+        mut shutdown: watch::Receiver<()>,
     ) -> io::Result<()>
     where
         F: Future<Output = Reply> + Send + 'static,
     {
         let mut tasks = JoinSet::new();
-        match self {
+        let result = match self {
             Self::Udp(socket) => {
                 let socket = Arc::new(socket);
                 let mut buffer = vec![0; MAX_MESSAGE];
                 loop {
                     tokio::select! {
+                        biased;
+                        _ = shutdown.changed() => break Ok(()),
                         Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
                         received = socket.recv_from(&mut buffer), if tasks.len() < MAX_TASKS => {
-                            let (size, peer) = received?;
+                            let (size, peer) = match received {
+                                Ok(packet) => packet,
+                                Err(error) => break Err(error),
+                            };
                             let packet = buffer[..size].to_vec();
                             let socket = socket.clone();
                             let handler = handler.clone();
@@ -177,9 +176,14 @@ impl Socket {
                 let tls = Arc::new(tls);
                 loop {
                     tokio::select! {
+                        biased;
+                        _ = shutdown.changed() => break Ok(()),
                         Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
                         accepted = socket.accept(), if tasks.len() < MAX_TASKS => {
-                            let (stream, peer) = accepted?;
+                            let (stream, peer) = match accepted {
+                                Ok(connection) => connection,
+                                Err(error) => break Err(error),
+                            };
                             let (handler, tls, path) = (handler.clone(), tls.clone(), path.clone());
                             tasks.spawn(async move {
                                 let call = move |packet| handler(peer, protocol, packet);
@@ -191,30 +195,33 @@ impl Socket {
                     }
                 }
             }
-            Self::Quic(endpoint, protocol) => loop {
-                tokio::select! {
-                    Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
-                    incoming = endpoint.accept(), if tasks.len() < MAX_TASKS => {
-                        let Some(incoming) = incoming else { return Ok(()) };
+            Self::Quic(endpoint, protocol) => {
+                crate::quic::serve_until(
+                    endpoint,
+                    protocol.name(),
+                    Some(MAX_TASKS),
+                    IDLE_TIMEOUT,
+                    move |connection, peer| {
                         let (handler, path) = (handler.clone(), path.clone());
-                        tasks.spawn(async move {
-                            let peer = incoming.remote_address();
-                            if let Ok(Ok(connection)) = timeout(IDLE_TIMEOUT, incoming).await {
-                                let call = Arc::new(move |packet| handler(peer, protocol, packet));
-                                let result = if protocol == Protocol::H3 {
-                                    serve_h3(connection, path, call).await
-                                } else {
-                                    serve_doq(connection, call).await
-                                };
-                                if let Err(error) = result {
-                                    tracing::debug!(%peer, %error, "DNS QUIC connection ended");
-                                }
+                        async move {
+                            let call = Arc::new(move |packet| handler(peer, protocol, packet));
+                            if protocol == Protocol::H3 {
+                                serve_h3(connection, path, call).await
+                            } else {
+                                serve_doq(connection, call).await
                             }
-                        });
-                    }
-                }
-            },
-        }
+                        }
+                    },
+                    async {
+                        let _ = shutdown.changed().await;
+                    },
+                )
+                .await;
+                Ok(())
+            }
+        };
+        tasks.shutdown().await;
+        result
     }
 }
 
