@@ -1,0 +1,4 @@
+# Windows drivers
+
+- **Wintun 0.14.1** is embedded by `tun-rs` in Windows AMD64 and ARM64 MSVC builds. Its signed DLL comes from the [official Wintun archive](https://www.wintun.net/builds/wintun-0.14.1.zip). The archive SHA-256 is `07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51`. Preserve the [Wintun prebuilt binaries license](wintun-0.14.1/LICENSE.txt) with Windows releases.
+- **WinDivert 2.2.2-A** is redistributed under the LGPLv3 option. The embedded files are the unchanged `x64/WinDivert.dll` and `x64/WinDivert64.sys` from the [official binary archive](https://github.com/basil00/WinDivert/releases/download/v2.2.2/WinDivert-2.2.2-A.zip). The archive SHA-256 is `63cb41763bb4b20f600b6de04e991a9c2be73279e317d4d82f237b150c5f3f15`. Preserve the [upstream license](windivert-2.2.2-A/LICENSE) and provide the [corresponding source for v2.2.2](https://github.com/basil00/WinDivert/tree/v2.2.2) with AMD64 releases.

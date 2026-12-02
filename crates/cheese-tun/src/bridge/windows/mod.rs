@@ -15,6 +15,7 @@ use tokio::sync::mpsc;
 use super::{Options, flow::Flows, frame, icmp::ErrorPacket, rewrite};
 
 mod divert;
+mod driver_files;
 use divert::Handle;
 
 /// Windows AMD64 bridge backed by a signed WinDivert driver.

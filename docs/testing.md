@@ -5,21 +5,26 @@ Run `just check` for formatting, unit tests, local integration tests, compilatio
 - `crates/cheese-engine/tests/proxy_service.rs` drives the public service API and checks SOCKS5 TCP and UDP forwarding and shutdown.
 - `crates/cheese-box/tests/cli.rs` starts the CLI as a subprocess and checks multi-hop fetch, TLS verification at each Trojan hop, the DNS listeners, upstreams, rules, and cache lifecycle, and shutdown with live TCP and UDP traffic over TUIC and Hysteria 2.
 
-Run `just test-compat` for DNS behavior comparisons, all six DNS listeners with an independent upstream client, and bidirectional Trojan, TUIC, Hysteria 2, and Shadowsocks interoperability against sing-box `v1.14.6`. The recipe downloads the matching official CLI archive for macOS or Linux on arm64 or amd64 if the cache is empty. It verifies the pinned archive digest and checks the executable's reported version. The cache lives in `target/test-compat/`.
+Run `just test-compat` or `cargo xtask test-compat` for DNS behavior comparisons, all six DNS listeners with an independent upstream client, and bidirectional Trojan, TUIC, Hysteria 2, and Shadowsocks interoperability against sing-box `v1.14.6`.
 
-To use an existing sing-box binary, run `SING_BOX_BIN=/path/to/sing-box just test-compat`. The same version check applies. The legacy DNS rule case sets `ENABLE_DEPRECATED_MISSING_DOMAIN_RESOLVER=true` for the reference process. The explicit resolver cases use upstream defaults.
+The runner initializes the pinned Git submodules under `third_party/` as needed and builds sing-box, Mihomo `v1.19.34`, and `v2ray-plugin v1.5.0` with Go. CI uses Go 1.27.1. The first build needs network access to fetch source and Go modules. Built executables are cached in `target/test-compat/source-builds/` by submodule commit, Go toolchain and host platform, and build flags.
 
-The TUIC test covers TCP and both UDP relay modes in each direction, including overlapping associations and 4 KiB datagrams. The Hysteria 2 test covers TCP and UDP with Salamander enabled in both directions. Run only the TUIC cases with `sh scripts/test-compat.sh tuic`.
+Set `SING_BOX_BIN` to an existing sing-box `v1.14.6` executable to use a specific release build. The legacy DNS rule case sets `ENABLE_DEPRECATED_MISSING_DOMAIN_RESOLVER=true` for the reference process. The explicit resolver cases use upstream defaults.
 
-The default Shadowsocks cases cover TCP and native UDP with each AEAD and Shadowsocks 2022 method and `none`, classic and SIP023 multi-user authentication, SIP023 relay chains, the SIP003 V2Ray QUIC carrier, UDP-over-TCP v1 and v2, and h2mux, smux, and yamux. Run them with `sh scripts/test-compat.sh shadowsocks_`.
+The TUIC test covers TCP and both UDP relay modes in each direction, including overlapping associations and 4 KiB datagrams. The Hysteria 2 test covers TCP and UDP with Salamander enabled in both directions. Run only the TUIC cases with `cargo xtask test-compat tuic`.
 
-Two optional Shadowsocks tests compare the Cheese Box and sing-box clients against independent servers. Supply the standalone `ssserver` with legacy methods enabled, `obfs-server`, and `v2ray-plugin`. The legacy cipher test uses TCP and native UDP for the methods supported by the standalone server. The regular transport tests also check XChaCha20 against an independent wire vector. The external plugin test exercises HTTP and TLS simple-obfs, WebSocket with and without VMess mux, and WebSocket over TLS. Each plugin carries TCP and UDP-over-TCP.
+The Shadowsocks cases cover TCP and native UDP with each AEAD and Shadowsocks 2022 method and `none`, classic and SIP023 multi-user authentication, SIP023 relay chains, the SIP003 V2Ray QUIC carrier, UDP-over-TCP v1 and v2, and h2mux, smux, and yamux. Run them with `cargo xtask test-compat shadowsocks_`.
 
-```sh
-SHADOWSOCKS_RUST_SERVER_BIN=/path/to/ssserver \
-SIMPLE_OBFS_SERVER_BIN=/path/to/obfs-server \
-V2RAY_PLUGIN_BIN=/path/to/v2ray-plugin \
-  sh scripts/test-compat.sh shadowsocks_ -- --include-ignored
-```
+Mihomo serves the eight legacy stream ciphers over TCP and native UDP, plus simple-obfs HTTP and TLS over TCP and UDP-over-TCP. The standalone V2Ray plugin serves WebSocket, WebSocket with VMess mux, and WebSocket over TLS. Each variant carries TCP and UDP-over-TCP.
+
+The three tools can be overridden with `SING_BOX_BIN`, `MIHOMO_BIN`, and `V2RAY_PLUGIN_BIN`. The legacy and simple-obfs tests also accept `SHADOWSOCKS_RUST_SERVER_BIN` and `SIMPLE_OBFS_SERVER_BIN` respectively. An `ssserver` override must enable the legacy stream ciphers.
 
 The TLS certificates and leaf private keys in `crates/cheese-box/tests/support/tls/` are public test fixtures for local servers.
+
+## Windows single-executable builds
+
+The Windows AMD64 and ARM64 MSVC builds embed the official Wintun 0.14.1 DLL via `tun-rs`. To verify a build, copy only `cheese-box.exe` to a fresh directory and run a TUN configuration as Administrator. Check that the adapter appears and passes TCP and UDP traffic over a route through TUN.
+
+The AMD64 build also embeds the signed WinDivert 2.2.2-A files. When the configuration includes a `bridge` outbound, Cheese installs them under `Cheese-WinDivert-2.2.2-A` in the system's Program Files directory. Verify bridge forwarding and repeat after restarting Cheese to check that it reuses the same files. The driver tests require the Windows kernel and run separately from loopback compatibility tests.
+
+For release packaging, publish the third-party license notices and the matching WinDivert source alongside the AMD64 executable. Publish the Wintun notice alongside both executables. See the [driver records](../crates/cheese-tun/vendor/README.md).

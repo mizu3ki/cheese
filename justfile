@@ -9,7 +9,7 @@ test:
     cargo test --workspace
 
 test-compat:
-    sh scripts/test-compat.sh
+    cargo xtask test-compat
 
 cargo-check:
     cargo check --workspace --all-targets

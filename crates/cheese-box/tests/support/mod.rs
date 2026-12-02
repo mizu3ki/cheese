@@ -23,7 +23,13 @@ pub const CHEESE_BOX: &str = env!("CARGO_BIN_EXE_cheese-box");
 pub const LOOPBACK: (Ipv4Addr, u16) = (Ipv4Addr::LOCALHOST, 0);
 pub const DEADLINE: Duration = Duration::from_secs(8);
 pub const BODY: &[u8] = b"response from the loopback origin";
-pub const TLS_FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/tls");
+
+pub fn tls_fixtures() -> PathBuf {
+    // Cargo runs integration tests from the package root of the active checkout.
+    std::env::current_dir()
+        .expect("resolve the test package directory")
+        .join("tests/support/tls")
+}
 
 pub struct Server {
     child: Child,
@@ -214,13 +220,14 @@ pub async fn fetch(
 }
 
 pub fn trojan_inbound(tag: &str) -> Value {
+    let fixtures = tls_fixtures();
     json!({
         "type": "trojan", "tag": tag, "listen": "127.0.0.1", "listen_port": 0,
         "users": [{"name": "loopback", "password": tag}],
         "tls": {
             "enabled": true,
-            "certificate_path": format!("{TLS_FIXTURES}/{tag}.pem"),
-            "key_path": format!("{TLS_FIXTURES}/{tag}.key")
+            "certificate_path": fixtures.join(format!("{tag}.pem")),
+            "key_path": fixtures.join(format!("{tag}.key"))
         }
     })
 }
@@ -231,7 +238,7 @@ pub fn trojan_outbound(tag: &str, server: SocketAddr) -> Value {
         "password": tag,
         "tls": {
             "enabled": true, "server_name": format!("{tag}.test"),
-            "certificate_path": format!("{TLS_FIXTURES}/ca.pem")
+            "certificate_path": tls_fixtures().join("ca.pem")
         }
     })
 }

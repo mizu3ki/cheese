@@ -24,7 +24,7 @@ fn sing_box() -> PathBuf {
                 .canonicalize()
                 .expect("invalid SING_BOX_BIN")
         })
-        .expect("use just test-compat to prepare the pinned sing-box binary")
+        .expect("use cargo xtask test-compat to prepare the pinned sing-box binary")
 }
 
 #[tokio::test]
@@ -510,10 +510,13 @@ async fn shadowsocks_sip003_quic_uses_the_sing_box_v2ray_carrier() {
     let carrier = Server::start(&reference, work.path(), "quic-plugin-carrier", &[inbound]).await;
     let mut outbound = shadowsocks_outbound(carrier.address("hop-a"), method, password);
     outbound["plugin"] = json!("v2ray-plugin");
-    outbound["plugin_opts"] = json!(format!(
-        "mode=quic;tls;host=hop-a.test;cert={}/ca.pem",
-        support::TLS_FIXTURES
-    ));
+    // SIP003 option strings interpret backslashes as escapes.
+    std::fs::copy(
+        support::tls_fixtures().join("ca.pem"),
+        work.path().join("ca.pem"),
+    )
+    .unwrap();
+    outbound["plugin_opts"] = json!("mode=quic;tls;host=hop-a.test;cert=ca.pem");
     outbound["udp_over_tcp"] = json!(true);
     for (name, client) in [
         ("cheese", Path::new(CHEESE_BOX)),

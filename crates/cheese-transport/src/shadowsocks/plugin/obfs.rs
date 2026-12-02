@@ -157,9 +157,17 @@ fn client_hello(host: &str, data: &[u8], wire: &mut Vec<u8>) -> io::Result<()> {
     length(&mut name, host.len());
     name.extend_from_slice(host.as_bytes());
     extension(&mut extensions, 0, &name);
-    extension(&mut extensions, 11, &[1, 0]); // EC point formats.
-    extension(&mut extensions, 10, &[0, 6, 0, 29, 0, 23, 0, 24]);
-    extension(&mut extensions, 13, &[0, 6, 4, 3, 5, 3, 4, 1]);
+    // Receivers such as Mihomo skip the fixed 66-byte simple-obfs extension block after SNI.
+    extension(&mut extensions, 11, &[3, 1, 0, 2]); // EC point formats.
+    extension(&mut extensions, 10, &[0, 8, 0, 29, 0, 23, 0, 25, 0, 24]);
+    extension(
+        &mut extensions,
+        13,
+        &[
+            0, 30, 6, 1, 6, 2, 6, 3, 5, 1, 5, 2, 5, 3, 4, 1, 4, 2, 4, 3, 3, 1, 3, 2, 3, 3, 2, 1, 2,
+            2, 2, 3,
+        ],
+    );
     extension(&mut extensions, 22, &[]);
     extension(&mut extensions, 23, &[]);
 
@@ -191,4 +199,26 @@ fn client_hello(host: &str, data: &[u8], wire: &mut Vec<u8>) -> io::Result<()> {
     length(wire, hello.len());
     wire.extend(hello);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::client_hello;
+
+    #[test]
+    fn tls_client_hello_uses_the_simple_obfs_extension_layout() {
+        let host = "example.test";
+        let payload = b"payload";
+        let mut record = Vec::new();
+        client_hello(host, payload, &mut record).unwrap();
+
+        let ticket = &record[138..];
+        assert_eq!(&ticket[..4], &[0, 35, 0, payload.len() as u8]);
+        assert_eq!(&ticket[4..4 + payload.len()], payload);
+
+        let sni = &ticket[4 + payload.len()..];
+        let sni_len = u16::from_be_bytes([sni[2], sni[3]]) as usize;
+        let remaining = &sni[4 + sni_len..];
+        assert_eq!(remaining.len(), 66);
+    }
 }

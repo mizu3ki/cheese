@@ -1,0 +1,9 @@
+[submodule "third_party/sing-box"]
+	path = third_party/sing-box
+	url = https://github.com/SagerNet/sing-box.git
+[submodule "third_party/mihomo"]
+	path = third_party/mihomo
+	url = https://github.com/MetaCubeX/mihomo.git
+[submodule "third_party/v2ray-plugin"]
+	path = third_party/v2ray-plugin
+	url = https://github.com/shadowsocks/v2ray-plugin.git

@@ -4,7 +4,7 @@ use std::{
     sync::OnceLock,
 };
 
-use libloading::Library;
+use libloading::os::windows::{LOAD_LIBRARY_SEARCH_SYSTEM32, Library};
 use windows_sys::Win32::Foundation::{ERROR_NO_DATA, HANDLE, INVALID_HANDLE_VALUE};
 
 const OUTBOUND: u32 = 1 << 17;
@@ -52,14 +52,11 @@ impl LibraryApi {
         static LOADED: OnceLock<Result<LibraryApi, String>> = OnceLock::new();
         LOADED
             .get_or_init(|| {
-                let path = std::env::current_exe()
-                    .map_err(|error| error.to_string())?
-                    .with_file_name("WinDivert.dll");
-                if !path.is_file() {
-                    return Err("WinDivert.dll must be next to the executable".into());
-                }
-                // SAFETY: This explicit path selects the expected distribution-provided Windows driver API DLL.
-                let library = unsafe { Library::new(path) }.map_err(|error| error.to_string())?;
+                let path = super::driver_files::prepare().map_err(|error| error.to_string())?;
+                // SAFETY: The path points to the verified official DLL in Program Files.
+                let library =
+                    unsafe { Library::load_with_flags(path, LOAD_LIBRARY_SEARCH_SYSTEM32) }
+                        .map_err(|error| error.to_string())?;
                 // SAFETY: The declared signatures are the WinDivert 2.x API and the library is retained.
                 unsafe {
                     Ok(Self {

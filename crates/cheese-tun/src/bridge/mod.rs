@@ -1,8 +1,7 @@
 //! Kernel-backed forwarding from a TUN capture interface into a native network.
 //!
 //! Linux uses policy routing and nftables. macOS uses Packet Filter.
-//! Windows AMD64 uses the official WinDivert distribution. Place `WinDivert.dll`
-//! and `WinDivert64.sys` next to the executable.
+//! Windows AMD64 installs the embedded WinDivert files on demand.
 
 #[cfg(any(
     target_os = "linux",

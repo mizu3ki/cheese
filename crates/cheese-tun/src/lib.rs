@@ -1,7 +1,6 @@
 //! TUN ingress using a single IP stack and the same routing callbacks as socket listeners.
 //!
-//! TUN device access uses tun-rs. On Windows, place the signed Wintun distribution's
-//! `wintun.dll` for the target architecture next to the executable.
+//! TUN device access uses tun-rs. Windows AMD64 and ARM64 MSVC builds bundle Wintun.
 
 use std::{
     future::Future,
@@ -315,21 +314,27 @@ impl Inbound {
         let mut builder = tun_rs::DeviceBuilder::new();
         #[cfg(windows)]
         {
-            let executable = std::env::current_exe()?;
-            let library = executable.with_file_name("wintun.dll");
-            let path = library.to_str().ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "Wintun library path requires Unicode",
-                )
-            })?;
-            if !library.is_file() {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "wintun.dll must be next to the executable",
-                ));
+            #[cfg(not(all(
+                target_env = "msvc",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )))]
+            {
+                let executable = std::env::current_exe()?;
+                let library = executable.with_file_name("wintun.dll");
+                let path = library.to_str().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Wintun library path requires Unicode",
+                    )
+                })?;
+                if !library.is_file() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "wintun.dll must be next to the executable",
+                    ));
+                }
+                builder = builder.wintun_file(path.to_owned());
             }
-            builder = builder.wintun_file(path.to_owned());
             if options.name.is_none() {
                 let mut name = String::from("Cheese");
                 let mut suffix = 2;

@@ -15,8 +15,12 @@ members = [
     "crates/cheese-transport",
     "crates/cheese-tun",
     "crates/cheese-v2ray",
+    "xtask",
 ]
 resolver = "3"
+
+[workspace.package]
+license = "GPL-3.0-only"
 
 [workspace.lints.clippy]
 cognitive_complexity = "warn"
