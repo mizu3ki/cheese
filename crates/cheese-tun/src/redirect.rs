@@ -38,7 +38,6 @@ impl Rules {
     }
 
     fn configure(name: &str, options: &Options, prefixes: &[IpNet]) -> io::Result<Self> {
-        let settings = &options.redirect;
         let mut guard = Self {
             cleanup: Vec::new(),
             table: None,
@@ -46,84 +45,7 @@ impl Rules {
             prefixes: prefixes.to_vec(),
         };
         for ipv4 in [true, false] {
-            let family = if ipv4 { "-4" } else { "-6" };
-            let route_table = settings.table_index.to_string();
-            let priority = settings.rule_index.to_string();
-            let fallback = settings.fallback_index.min(settings.rule_index).to_string();
-            let input = format!("{:#x}/0xffffffff", settings.input_mark);
-            let has_family = options
-                .addresses
-                .iter()
-                .chain(prefixes)
-                .any(|prefix| prefix.addr().is_ipv4() == ipv4);
-            if settings.strict && !has_family {
-                let output = format!("{:#x}/0xffffffff", settings.output_mark);
-                guard.add_rule(&[
-                    family,
-                    "rule",
-                    "add",
-                    "pref",
-                    &fallback,
-                    "not",
-                    "fwmark",
-                    &output,
-                    "unreachable",
-                ])?;
-                continue;
-            }
-            if !has_family {
-                continue;
-            }
-            for prefix in prefixes
-                .iter()
-                .filter(|prefix| prefix.addr().is_ipv4() == ipv4)
-            {
-                guard.add_route(&[
-                    family,
-                    "route",
-                    "add",
-                    &prefix.to_string(),
-                    "dev",
-                    name,
-                    "table",
-                    &route_table,
-                ])?;
-            }
-            for ip in options
-                .dns
-                .servers(&options.addresses)
-                .into_iter()
-                .filter(|ip| ip.is_ipv4() == ipv4)
-            {
-                let host = IpNet::from(ip).to_string();
-                let dns_rule = settings
-                    .rule_index
-                    .checked_add(1)
-                    .ok_or_else(|| io::Error::other("route priority overflow"))?
-                    .to_string();
-                guard.add_rule(&[
-                    family,
-                    "rule",
-                    "add",
-                    "pref",
-                    &dns_rule,
-                    "to",
-                    &host,
-                    "lookup",
-                    &route_table,
-                ])?;
-            }
-            guard.add_rule(&[
-                family,
-                "rule",
-                "add",
-                "pref",
-                &priority,
-                "fwmark",
-                &input,
-                "lookup",
-                &route_table,
-            ])?;
+            guard.configure_family(name, options, prefixes, ipv4)?;
         }
         let table = format!(
             "cheese_{}_{}",
@@ -134,6 +56,95 @@ impl Rules {
         emit_nft(&script)?;
         guard.table = Some(table);
         Ok(guard)
+    }
+
+    fn configure_family(
+        &mut self,
+        name: &str,
+        options: &Options,
+        prefixes: &[IpNet],
+        ipv4: bool,
+    ) -> io::Result<()> {
+        let settings = &options.redirect;
+        let family = if ipv4 { "-4" } else { "-6" };
+        let route_table = settings.table_index.to_string();
+        let priority = settings.rule_index.to_string();
+        let fallback = settings.fallback_index.min(settings.rule_index).to_string();
+        let input = format!("{:#x}/0xffffffff", settings.input_mark);
+        let has_family = options
+            .addresses
+            .iter()
+            .chain(prefixes)
+            .any(|prefix| prefix.addr().is_ipv4() == ipv4);
+        if settings.strict && !has_family {
+            let output = format!("{:#x}/0xffffffff", settings.output_mark);
+            self.add_rule(&[
+                family,
+                "rule",
+                "add",
+                "pref",
+                &fallback,
+                "not",
+                "fwmark",
+                &output,
+                "unreachable",
+            ])?;
+            return Ok(());
+        }
+        if !has_family {
+            return Ok(());
+        }
+        for prefix in prefixes
+            .iter()
+            .filter(|prefix| prefix.addr().is_ipv4() == ipv4)
+        {
+            self.add_route(&[
+                family,
+                "route",
+                "add",
+                &prefix.to_string(),
+                "dev",
+                name,
+                "table",
+                &route_table,
+            ])?;
+        }
+        for ip in options
+            .dns
+            .servers(&options.addresses)
+            .into_iter()
+            .filter(|ip| ip.is_ipv4() == ipv4)
+        {
+            let host = IpNet::from(ip).to_string();
+            let dns_rule = settings
+                .rule_index
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("route priority overflow"))?
+                .to_string();
+            self.add_rule(&[
+                family,
+                "rule",
+                "add",
+                "pref",
+                &dns_rule,
+                "to",
+                &host,
+                "lookup",
+                &route_table,
+            ])?;
+        }
+        self.add_rule(&[
+            family,
+            "rule",
+            "add",
+            "pref",
+            &priority,
+            "fwmark",
+            &input,
+            "lookup",
+            &route_table,
+        ])?;
+        Ok(())
     }
 
     pub(super) fn replace(
@@ -402,43 +413,61 @@ fn ruleset(table: &str, tun: &str, options: &Options, prefixes: &[IpNet]) -> io:
             }
         }
         writeln!(script, "}}").unwrap();
-        if settings.queue.is_some() {
-            writeln!(
-                script,
-                "chain {hook}_queue {{ type filter hook {hook} priority mangle - 1; policy accept;"
-            )
-            .unwrap();
-            writeln!(script, "meta mark {{ {output:#x}, {reset:#x} }} return").unwrap();
-            writeln!(script, "ct mark {reset:#x} return").unwrap();
-            writeln!(
-                script,
-                "fib daddr type {{ local, broadcast, multicast }} return"
-            )
-            .unwrap();
-            script.push_str(&guard);
-            if settings.exclude_mptcp {
-                writeln!(script, "tcp option mptcp exists return").unwrap();
-            }
-            for (ipv4, family) in [(true, "ip"), (false, "ip6")] {
-                let addresses: Vec<_> = prefixes
-                    .iter()
-                    .filter(|prefix| prefix.addr().is_ipv4() == ipv4)
-                    .map(|prefix| prefix.trunc())
-                    .collect();
-                if !addresses.is_empty() {
-                    let addresses = list(addresses);
-                    let queue = settings.queue.unwrap();
-                    writeln!(
-                        script,
-                        "{family} daddr {addresses} meta l4proto udp queue num {queue} bypass"
-                    )
-                    .unwrap();
-                    writeln!(script, "{family} daddr {addresses} tcp flags & (syn | ack) == syn queue num {queue} bypass").unwrap();
-                }
-            }
-            writeln!(script, "}}").unwrap();
+        if let Some(queue) = settings.queue {
+            append_queue_chain(&mut script, hook, &guard, settings, prefixes, queue);
         }
     }
-    write!(script, "}}\n").unwrap();
+    writeln!(script, "}}").unwrap();
     Ok(script)
+}
+
+fn append_queue_chain(
+    script: &mut String,
+    hook: &str,
+    guard: &str,
+    settings: &RedirectOptions,
+    prefixes: &[IpNet],
+    queue: u16,
+) {
+    use std::fmt::Write;
+
+    let output = settings.output_mark;
+    let reset = settings.reset_mark;
+    writeln!(
+        script,
+        "chain {hook}_queue {{ type filter hook {hook} priority mangle - 1; policy accept;"
+    )
+    .unwrap();
+    writeln!(script, "meta mark {{ {output:#x}, {reset:#x} }} return").unwrap();
+    writeln!(script, "ct mark {reset:#x} return").unwrap();
+    writeln!(
+        script,
+        "fib daddr type {{ local, broadcast, multicast }} return"
+    )
+    .unwrap();
+    script.push_str(guard);
+    if settings.exclude_mptcp {
+        writeln!(script, "tcp option mptcp exists return").unwrap();
+    }
+    for (ipv4, family) in [(true, "ip"), (false, "ip6")] {
+        let addresses: Vec<_> = prefixes
+            .iter()
+            .filter(|prefix| prefix.addr().is_ipv4() == ipv4)
+            .map(|prefix| prefix.trunc())
+            .collect();
+        if !addresses.is_empty() {
+            let addresses = list(addresses);
+            writeln!(
+                script,
+                "{family} daddr {addresses} meta l4proto udp queue num {queue} bypass"
+            )
+            .unwrap();
+            writeln!(
+                script,
+                "{family} daddr {addresses} tcp flags & (syn | ack) == syn queue num {queue} bypass"
+            )
+            .unwrap();
+        }
+    }
+    writeln!(script, "}}").unwrap();
 }

@@ -30,29 +30,7 @@ pub(super) fn echo(
         && !destination.ip().is_loopback()
         && (interface.is_some() || egress.is_some())
     {
-        let snapshot = crate::network::Snapshot::read(false)?;
-        let uplink = match interface {
-            Some(name) => snapshot
-                .interfaces
-                .iter()
-                .find(|interface| interface.name.eq_ignore_ascii_case(name)),
-            None => snapshot.default_interface(ipv6),
-        }
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NetworkUnreachable, "no ICMP uplink"))?;
-        source = uplink
-            .addresses
-            .iter()
-            .find(|address| {
-                address.addr().is_ipv6() == ipv6
-                    && !matches!(address.addr(), IpAddr::V6(ip) if ip.is_unicast_link_local())
-            })
-            .map(|address| SocketAddr::new(address.addr(), 0));
-        if source.is_none() {
-            return Err(io::Error::new(
-                io::ErrorKind::AddrNotAvailable,
-                "no ICMP source on uplink",
-            ));
-        }
+        source = Some(uplink_source(interface, ipv6)?);
     }
     // SAFETY: The selected ICMP API returns a handle owned by this function.
     let handle = unsafe {
@@ -122,23 +100,49 @@ pub(super) fn echo(
     let result = if count == 0 {
         Err(io::Error::last_os_error())
     } else {
-        // SAFETY: The aligned buffer contains the selected ICMP reply layout on success.
-        let status = unsafe {
-            if ipv6 {
-                (*reply.as_ptr().cast::<ICMPV6_ECHO_REPLY_LH>()).Status
-            } else {
-                (*reply.as_ptr().cast::<ICMP_ECHO_REPLY>()).Status
-            }
-        };
-        if status == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::other(format!("ICMP status {status}")))
-        }
+        // SAFETY: A successful call filled the aligned buffer with the selected reply layout.
+        unsafe { reply_status(&reply, ipv6) }
     };
     // SAFETY: No operation retains the synchronous handle.
     unsafe { IcmpCloseHandle(handle) };
     result
+}
+
+fn uplink_source(interface: Option<&str>, ipv6: bool) -> io::Result<SocketAddr> {
+    let snapshot = crate::network::Snapshot::read(false)?;
+    let uplink = match interface {
+        Some(name) => snapshot
+            .interfaces
+            .iter()
+            .find(|interface| interface.name.eq_ignore_ascii_case(name)),
+        None => snapshot.default_interface(ipv6),
+    }
+    .ok_or_else(|| io::Error::new(io::ErrorKind::NetworkUnreachable, "no ICMP uplink"))?;
+    uplink
+        .addresses
+        .iter()
+        .find(|address| {
+            address.addr().is_ipv6() == ipv6
+                && !matches!(address.addr(), IpAddr::V6(ip) if ip.is_unicast_link_local())
+        })
+        .map(|address| SocketAddr::new(address.addr(), 0))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, "no ICMP source on uplink"))
+}
+
+unsafe fn reply_status(reply: &[u64], ipv6: bool) -> io::Result<()> {
+    // SAFETY: The caller provides an aligned buffer containing the selected reply layout.
+    let status = unsafe {
+        if ipv6 {
+            (*reply.as_ptr().cast::<ICMPV6_ECHO_REPLY_LH>()).Status
+        } else {
+            (*reply.as_ptr().cast::<ICMP_ECHO_REPLY>()).Status
+        }
+    };
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!("ICMP status {status}")))
+    }
 }
 
 fn sockaddr(address: SocketAddrV6) -> SOCKADDR_IN6 {

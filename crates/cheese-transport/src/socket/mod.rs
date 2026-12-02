@@ -340,10 +340,7 @@ fn tcp_socket(domain: Domain, multipath: bool) -> io::Result<Socket> {
                 if matches!(
                     error.raw_os_error(),
                     Some(libc::EPROTONOSUPPORT | libc::EINVAL)
-                ) =>
-            {
-                ()
-            }
+                ) => {}
             result => return result,
         }
         #[cfg(not(target_os = "linux"))]

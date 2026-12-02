@@ -1,6 +1,6 @@
 use std::{io, net::IpAddr, sync::Mutex};
 
-use cheese_platform::network::Snapshot;
+use cheese_platform::network::{Interface, Snapshot};
 
 use super::{Options, runtime::command};
 
@@ -37,61 +37,7 @@ impl Kernel {
                 continue;
             };
             let option = if ipv6 { "-6" } else { "-4" };
-            let default = "default";
-            let query = routex::Route::new(
-                if ipv6 {
-                    IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
-                } else {
-                    IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
-                },
-                0,
-            )
-            .ifindex(interface.index);
-            for address in interface
-                .addresses
-                .iter()
-                .filter(|address| address.addr().is_ipv6() == ipv6)
-            {
-                let prefix = address.trunc().to_string();
-                kernel.add(&[
-                    option,
-                    "route",
-                    "add",
-                    &prefix,
-                    "dev",
-                    &interface.name,
-                    "table",
-                    &table,
-                ])?;
-            }
-            if let Ok(default_route) = route.get(&query) {
-                if let Some(gateway) = default_route.gateway {
-                    kernel.add(&[
-                        option,
-                        "route",
-                        "add",
-                        default,
-                        "via",
-                        &gateway.to_string(),
-                        "dev",
-                        &interface.name,
-                        "onlink",
-                        "table",
-                        &table,
-                    ])?;
-                } else {
-                    kernel.add(&[
-                        option,
-                        "route",
-                        "add",
-                        default,
-                        "dev",
-                        &interface.name,
-                        "table",
-                        &table,
-                    ])?;
-                }
-            }
+            kernel.add_uplink_routes(&mut route, interface, ipv6, &table)?;
             kernel.add(&[
                 option, "rule", "add", "pref", &priority, "iif", name, "lookup", &table,
             ])?;
@@ -113,6 +59,72 @@ impl Kernel {
         ))?;
         kernel.nft_table = Some(table);
         Ok(kernel)
+    }
+
+    fn add_uplink_routes(
+        &mut self,
+        route: &mut routex::RouteSock,
+        interface: &Interface,
+        ipv6: bool,
+        table: &str,
+    ) -> io::Result<()> {
+        let option = if ipv6 { "-6" } else { "-4" };
+        let default = "default";
+        let query = routex::Route::new(
+            if ipv6 {
+                IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
+            } else {
+                IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+            },
+            0,
+        )
+        .ifindex(interface.index);
+        for address in interface
+            .addresses
+            .iter()
+            .filter(|address| address.addr().is_ipv6() == ipv6)
+        {
+            let prefix = address.trunc().to_string();
+            self.add(&[
+                option,
+                "route",
+                "add",
+                &prefix,
+                "dev",
+                &interface.name,
+                "table",
+                table,
+            ])?;
+        }
+        if let Ok(default_route) = route.get(&query) {
+            if let Some(gateway) = default_route.gateway {
+                self.add(&[
+                    option,
+                    "route",
+                    "add",
+                    default,
+                    "via",
+                    &gateway.to_string(),
+                    "dev",
+                    &interface.name,
+                    "onlink",
+                    "table",
+                    table,
+                ])?;
+            } else {
+                self.add(&[
+                    option,
+                    "route",
+                    "add",
+                    default,
+                    "dev",
+                    &interface.name,
+                    "table",
+                    table,
+                ])?;
+            }
+        }
+        Ok(())
     }
 
     fn add(&mut self, args: &[&str]) -> io::Result<()> {

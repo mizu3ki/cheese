@@ -37,7 +37,7 @@ pub(super) fn wifi(_: &str) -> Option<Wifi> {
     }
     let mut list = null_mut();
     // SAFETY: The handle is owned by this function and list is an initialized out-pointer.
-    let wifi = unsafe {
+    unsafe {
         let result = if WlanEnumInterfaces(handle, null(), &mut list) == 0 && !list.is_null() {
             let entries = std::slice::from_raw_parts(
                 (&raw const (*list).InterfaceInfo)
@@ -95,6 +95,5 @@ pub(super) fn wifi(_: &str) -> Option<Wifi> {
         };
         WlanCloseHandle(handle, null());
         result
-    };
-    wifi
+    }
 }

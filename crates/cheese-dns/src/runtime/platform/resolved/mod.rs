@@ -134,12 +134,8 @@ mod linux {
 
     fn address(family: i32, bytes: Vec<u8>) -> fdo::Result<IpAddr> {
         match family {
-            2 => <[u8; 4]>::try_from(bytes)
-                .ok()
-                .map(|bytes| IpAddr::from(bytes)),
-            10 => <[u8; 16]>::try_from(bytes)
-                .ok()
-                .map(|bytes| IpAddr::from(bytes)),
+            2 => <[u8; 4]>::try_from(bytes).ok().map(IpAddr::from),
+            10 => <[u8; 16]>::try_from(bytes).ok().map(IpAddr::from),
             _ => None,
         }
         .ok_or_else(|| fdo::Error::InvalidArgs("invalid DNS server address".into()))

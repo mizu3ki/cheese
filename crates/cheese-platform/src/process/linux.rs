@@ -53,10 +53,10 @@ fn endpoint(text: &str) -> Option<SocketAddr> {
         IpAddr::V4(Ipv4Addr::from(bits.to_ne_bytes()))
     } else if ip.len() == 32 {
         let mut bytes = [0; 16];
-        for (offset, chunk) in bytes.chunks_exact_mut(4).enumerate() {
+        for (offset, chunk) in bytes.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let start = offset * 8;
             let bits = u32::from_str_radix(ip.get(start..start + 8)?, 16).ok()?;
-            chunk.copy_from_slice(&bits.to_ne_bytes());
+            *chunk = bits.to_ne_bytes();
         }
         IpAddr::V6(Ipv6Addr::from(bytes))
     } else {
