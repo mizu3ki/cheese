@@ -67,6 +67,7 @@ pub struct Client {
 type Associations = Arc<Mutex<HashMap<u16, mpsc::Sender<Packet>>>>;
 
 struct Link {
+    revision: u64,
     endpoint: Endpoint,
     conn: Connection,
     associations: Associations,
@@ -108,10 +109,10 @@ impl Client {
     ) -> io::Result<(Arc<Link>, Option<quic::EarlyStream>)> {
         let opening = opening.filter(|_| self.zero_rtt_handshake);
         let mut current = self.current.lock().await;
-        if let Some(link) = current
-            .as_ref()
-            .filter(|link| link.conn.close_reason().is_none())
-        {
+        if let Some(link) = current.as_ref().filter(|link| {
+            link.revision == crate::stream::route_revision().unwrap_or_default()
+                && link.conn.close_reason().is_none()
+        }) {
             return Ok((link.clone(), None));
         }
         let candidates = timeout(opts.socket_timeout, self.lower.targets(&self.server)).await??;
@@ -164,10 +165,7 @@ impl StreamDialer for Client {
                     .map_err(io::Error::other)?;
                 (send, recv)
             };
-            Ok(Session::from_stream(
-                join(recv, send),
-                link.endpoint.local_addr()?,
-            ))
+            Ok(Session::from_stream(join(recv, send), link.endpoint.local_addr()?).hold(link))
         })
     }
 }
@@ -214,6 +212,7 @@ impl Link {
             table.lock().unwrap().clear();
         });
         Self {
+            revision: crate::stream::route_revision().unwrap_or_default(),
             endpoint,
             conn,
             associations,

@@ -67,7 +67,13 @@ pub struct Options {
 /// A pool of multiplex connections over authenticated byte streams.
 pub struct Client {
     options: Options,
-    connections: Mutex<Vec<session::Client>>,
+    connections: Mutex<Pool>,
+}
+
+#[derive(Default)]
+struct Pool {
+    revision: u64,
+    entries: Vec<session::Client>,
 }
 
 impl Client {
@@ -82,16 +88,18 @@ impl Client {
     /// Opens a logical stream and sends its request flags and encoded destination.
     ///
     /// The dial callback is called only when the pool needs a physical connection.
+    /// A changed carrier revision retires old connections while their open streams drain.
     /// The returned stream checks the peer's status byte on its first read.
     pub async fn open<F>(
         &self,
         request: Vec<u8>,
+        revision: u64,
         dial: impl FnOnce(bool) -> F,
     ) -> io::Result<StreamIo>
     where
         F: Future<Output = io::Result<Carrier>> + Send,
     {
-        let mut stream = self.open_inner(dial).await?;
+        let mut stream = self.open_inner(revision, dial).await?;
         stream.write_all(&request).await?;
         let bound = stream.bound_addr();
         Ok(StreamIo::new(
@@ -103,11 +111,20 @@ impl Client {
         ))
     }
 
-    async fn open_inner<F>(&self, dial: impl FnOnce(bool) -> F) -> io::Result<StreamIo>
+    async fn open_inner<F>(
+        &self,
+        revision: u64,
+        dial: impl FnOnce(bool) -> F,
+    ) -> io::Result<StreamIo>
     where
         F: Future<Output = io::Result<Carrier>> + Send,
     {
         let mut pool = self.connections.lock().await;
+        if pool.revision != revision {
+            pool.revision = revision;
+            pool.entries.clear();
+        }
+        let pool = &mut pool.entries;
         pool.retain(|connection| !connection.is_closed());
         if let Some(connection) = pool.iter().min_by_key(|connection| connection.active()) {
             let active = connection.active();

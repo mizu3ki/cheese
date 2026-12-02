@@ -10,6 +10,11 @@ workspace = true
 logging = ["dep:tracing-subscriber"]
 
 [dependencies]
+cheese-control = { path = "../cheese-control" }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+redb = "5"
+tokio-util = { version = "0.7", features = ["rt"] }
+time = { version = "0.3", features = ["formatting", "serde-well-known"] }
 cheese-multiplex = { path = "../cheese-multiplex" }
 cheese-v2ray = { path = "../cheese-v2ray" }
 cheese-dns = { path = "../cheese-dns" }
@@ -27,7 +32,7 @@ serde = { version = "1", features = ["derive"] }
 serde_path_to_error = "0.1"
 serde_json = { version = "1", features = ["preserve_order"] }
 tokio = { version = "1", features = ["fs", "macros", "net", "rt", "sync", "time"] }
-uuid = "1"
+uuid = { version = "1", features = ["v4"] }
 url = "2"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"], optional = true }

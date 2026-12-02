@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
 
+use serde_json::Value;
+
 use serde::{Deserialize, de::IgnoredAny};
 
 pub(super) use super::config_json::OneOrMany as List;
@@ -19,6 +21,15 @@ impl RuleSection {
         self.final_tag.as_deref().filter(|tag| !tag.is_empty())
     }
 
+    /// Visits configured Clash modes, including matches nested in logical rules.
+    pub fn clash_modes(&self) -> Vec<String> {
+        let mut modes = Vec::new();
+        for rule in self.rules() {
+            rule.clash_modes(&mut modes);
+        }
+        modes
+    }
+
     pub(super) fn rules(&self) -> &[RuleInput] {
         self.rules.as_deref().unwrap_or_default()
     }
@@ -36,14 +47,14 @@ impl RuleSetOptions {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
 #[serde(untagged)]
 pub(super) enum Code<N> {
     Number(N),
     Name(String),
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
 #[serde(untagged)]
 pub(super) enum Binding {
     Enabled(bool),
@@ -60,6 +71,19 @@ macro_rules! rule_conditions {
         }
 
         impl Conditions {
+            fn describe(&self) -> String {
+                let parts = [$(
+                    self.$field.as_ref().map(|value| {
+                        let value = serde_json::to_value(value).expect("serializable rule condition");
+                        if value == Value::Bool(true) {
+                            return stringify!($field).to_owned();
+                        }
+                        format!("{}={}", stringify!($field), condition_value(&value))
+                    }),
+                )*];
+                parts.into_iter().flatten().collect::<Vec<_>>().join(" ")
+            }
+
             pub(super) fn keys(&self) -> impl Iterator<Item = &'static str> {
                 [$(self.$field.as_ref().map(|_| stringify!($field)),)*].into_iter().flatten()
             }
@@ -137,7 +161,58 @@ pub(super) struct RuleInput {
     pub(super) adguard: Option<usize>,
 }
 
+fn condition_value(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Array(values) if values.len() == 1 => condition_value(&values[0]),
+        Value::Array(values) => {
+            let shown = values
+                .iter()
+                .take(3)
+                .map(condition_value)
+                .collect::<Vec<_>>()
+                .join(" ");
+            let suffix = if values.len() > 3 { "..." } else { "" };
+            format!("[{shown}{suffix}]")
+        }
+        _ => value.to_string(),
+    }
+}
+
 impl RuleInput {
+    fn clash_modes(&self, modes: &mut Vec<String>) {
+        modes.extend(
+            List::slice(self.conditions.clash_mode.as_ref())
+                .iter()
+                .cloned(),
+        );
+        for rule in self.rules.as_deref().unwrap_or_default() {
+            rule.clash_modes(modes);
+        }
+    }
+
+    pub(super) fn description(&self) -> String {
+        let payload = if let Some(rules) = &self.rules {
+            let separator = if self.mode.as_deref() == Some("or") {
+                " || "
+            } else {
+                " && "
+            };
+            rules
+                .iter()
+                .map(Self::description)
+                .collect::<Vec<_>>()
+                .join(separator)
+        } else {
+            self.conditions.describe()
+        };
+        if self.invert.unwrap_or_default() {
+            format!("!({payload})")
+        } else {
+            payload
+        }
+    }
+
     pub(super) fn is_logical(&self) -> Result<bool, String> {
         match self.shape.as_deref().unwrap_or_default() {
             "" | "default" => Ok(false),

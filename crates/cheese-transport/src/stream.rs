@@ -5,6 +5,20 @@ use std::{future::Future, io, pin::Pin, time::Duration};
 /// A boxed, sendable I/O future that may borrow its dialer and destination.
 pub type Open<'a, T = Session> = Pin<Box<dyn Future<Output = io::Result<T>> + Send + 'a>>;
 
+tokio::task_local! {
+    static ROUTE_REVISION: u64;
+}
+
+/// Returns the carrier generation selected by the application for this dial.
+pub fn route_revision() -> Option<u64> {
+    ROUTE_REVISION.try_with(|revision| *revision).ok()
+}
+
+/// Runs a dial in a carrier generation so pools do not reuse a previous route.
+pub async fn with_route_revision<T>(revision: u64, dial: impl Future<Output = T>) -> T {
+    ROUTE_REVISION.scope(revision, dial).await
+}
+
 /// Time budgets for the socket and handshake stages of an outbound operation.
 ///
 /// Each layer applies the relevant timeout to its own work. Callers can apply

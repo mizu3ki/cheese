@@ -834,3 +834,93 @@ async fn tuic_inbound_does_not_open_a_target_with_invalid_credentials() {
     }
     server.stop().await;
 }
+
+#[tokio::test]
+async fn clash_controller_contract_matches_sing_box() {
+    let reference = sing_box();
+    let work = tempfile::tempdir().unwrap();
+    let config = json!({
+        "log":{"level":"info"},
+        "inbounds":[{"type":"socks","tag":"entry","listen":"127.0.0.1","listen_port":0}],
+        "outbounds":[
+            {"type":"direct","tag":"first"},
+            {"type":"direct","tag":"second"},
+            {"type":"selector","tag":"pick","outbounds":["first","second"],"default":"first"}
+        ],
+        "route":{"final":"pick","rules":[{"clash_mode":"Rule","domain":"route.test","action":"route","outbound":"first"}]},
+        "dns":{"rules":[
+            {"clash_mode":"Rule","domain":"fixture.test","action":"predefined","answer":["fixture.test. 60 IN A 192.0.2.1"]},
+            {"clash_mode":"Direct","domain":"fixture.test","action":"predefined","answer":["fixture.test. 60 IN A 192.0.2.2"]}
+        ]},
+        "experimental":{"clash_api":{"external_controller":"127.0.0.1:0","secret":support::clash::SECRET}}
+    });
+    let expected = observe_clash(&reference, work.path(), "reference", &config).await;
+    let actual = observe_clash(Path::new(CHEESE_BOX), work.path(), "cheese", &config).await;
+    for ((operation, expected), (observed, actual)) in expected.into_iter().zip(actual) {
+        assert_eq!(operation, observed);
+        assert_eq!(actual, expected, "{operation}");
+    }
+}
+
+async fn observe_clash(
+    binary: &Path,
+    work: &Path,
+    name: &str,
+    config: &Value,
+) -> Vec<(String, (u16, Value))> {
+    use support::clash::{frame, request, websocket, wire};
+    let server = Server::start_config(binary, work, name, config).await;
+    let address = server.clash_address().await;
+    let mut observations = Vec::new();
+    for (method, path, body) in [
+        ("GET", "/", ""),
+        ("GET", "/configs", ""),
+        ("GET", "/proxies", ""),
+        ("GET", "/group", ""),
+        ("GET", "/group/pick", ""),
+        ("GET", "/group/first", ""),
+        ("GET", "/proxies/missing", ""),
+        ("GET", "/rules", ""),
+        ("GET", "/dns/query?name=fixture.test", ""),
+        ("GET", "/dns/query?name=fixture.test&type=NOT-A-TYPE", ""),
+        ("PUT", "/proxies/pick", r#"{"name":"missing"}"#),
+        ("PUT", "/proxies/first", r#"{"name":"second"}"#),
+        ("PUT", "/proxies/pick", r#"{"name":"second"}"#),
+        ("GET", "/proxies/pick", ""),
+        ("PATCH", "/configs", r#"{"mode":"direct"}"#),
+        ("GET", "/configs", ""),
+        ("GET", "/dns/query?name=fixture.test", ""),
+        ("POST", "/cache/dns/flush", ""),
+        ("POST", "/cache/fakeip/flush", ""),
+        ("GET", "/providers/proxies", ""),
+        ("GET", "/providers/rules", ""),
+        ("GET", "/providers/proxies/missing", ""),
+        ("POST", "/script", ""),
+        ("PATCH", "/script", ""),
+        ("GET", "/profile/tracing", ""),
+        ("PUT", "/configs", ""),
+        ("DELETE", "/connections/not-an-id", ""),
+        ("DELETE", "/connections", ""),
+        ("POST", "/upgrade/ui", ""),
+    ] {
+        observations.push((
+            format!("{method} {path}"),
+            request(address, method, path, body).await,
+        ));
+    }
+    let (status, _, payload) = wire(address, "GET", "/configs", "", "").await;
+    observations.push((
+        "unauthenticated".into(),
+        (status, serde_json::from_str(&payload).unwrap()),
+    ));
+    for path in ["/traffic", "/memory", "/connections?interval=100"] {
+        let mut socket = websocket(address, path).await;
+        let mut response = frame(&mut socket).await;
+        if path.starts_with("/connections") {
+            response.as_object_mut().unwrap().remove("memory");
+        }
+        observations.push((path.into(), (101, response)));
+    }
+    server.stop().await;
+    observations
+}

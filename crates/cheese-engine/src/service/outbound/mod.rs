@@ -23,7 +23,7 @@ use tokio::{net::lookup_host, time::timeout};
 
 use crate::config::{Config, OutboundConfig, OutboundKind, Socks5Network};
 
-use super::invalid;
+use super::{control_mode::Mode, control_store::Store, invalid};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -33,10 +33,20 @@ struct Graph {
     entries: Vec<Outbound>,
     dns: Option<Arc<DnsRuntime>>,
     direct: Arc<dyn StreamDialer>,
+    detours: Vec<Option<usize>>,
+    order: Vec<usize>,
+    history: std::sync::Mutex<HashMap<usize, group::Sample>>,
+    network_revision: std::sync::atomic::AtomicU64,
+    store: Option<Arc<Store>>,
+    pub(super) mode: Option<Mode>,
+    default: usize,
 }
 
 mod graph;
+mod group;
+mod trace;
 use graph::Outbound;
+pub(in crate::service) use trace::RouteTrace;
 
 fn hysteria_client_options(
     server: &Destination,
@@ -256,11 +266,90 @@ impl Outbounds {
                 })
             })
             .collect::<io::Result<Vec<_>>>()?;
-        let order = dependency_order(&configs, &detours)?;
+        let members = configs
+            .iter()
+            .map(|outbound| {
+                outbound.kind.group().map_or_else(
+                    || Ok(Vec::new()),
+                    |group| group::resolve_members(group, &tags, &outbound.tag),
+                )
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        let order = dependency_order(&configs, &detours, &members)?;
         if let Some(runtime) = &mut dns {
             runtime.bind_detours(&tags)?;
         }
-        graph::assemble(configs, &detours, order, dialer, dns.map(Arc::new), clock)
+        let default = config
+            .and_then(Config::route_final)
+            .and_then(|tag| tags.get(tag))
+            .copied()
+            .unwrap_or(0);
+        let store = (!bootstrap)
+            .then(|| config.and_then(Store::from_config))
+            .flatten()
+            .map(Arc::new);
+        let mode = config.and_then(|config| Mode::new(config, store.as_deref()));
+        graph::assemble(
+            configs,
+            graph::Assembly {
+                detours,
+                members,
+                order,
+                dns: dns.map(Arc::new),
+                clock,
+                default,
+                store,
+                mode,
+            },
+            dialer,
+        )
+    }
+
+    pub(super) fn mode(&self) -> Option<&Mode> {
+        self.0.mode.as_ref()
+    }
+
+    pub(super) fn reset_connections(&self) {
+        self.0
+            .network_revision
+            .store(group::next_revision(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(super) fn default_index(&self) -> usize {
+        self.0.default
+    }
+
+    pub(super) async fn save_control(&self, kind: &'static str, tag: &str, value: &str) {
+        if let Some(store) = &self.0.store {
+            let (store, tag, value) = (store.clone(), tag.to_owned(), value.to_owned());
+            let result = tokio::task::spawn_blocking(move || store.save(kind, &tag, &value))
+                .await
+                .map_err(io::Error::other)
+                .flatten();
+            if let Err(error) = result {
+                tracing::warn!(%error, "could not persist control state");
+            }
+        }
+    }
+
+    pub(super) async fn clear_dns_cache(&self) {
+        if let Some(dns) = &self.0.dns {
+            dns.clear_cache().await;
+        }
+    }
+
+    pub(super) async fn clear_fake_ip(&self) -> io::Result<()> {
+        if let Some(dns) = &self.0.dns {
+            dns.clear_fake_ip().await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn diagnostic_dns(
+        &self,
+        query: &cheese_dns::Message,
+    ) -> io::Result<cheese_dns::Message> {
+        cheese_dns::runtime::diagnostic_exchange(self.0.dns.as_ref(), self, query).await
     }
 
     pub(super) fn replace_dns_rules(&self, rules: cheese_rules::RuleProgram) {
@@ -351,8 +440,8 @@ impl Outbounds {
         opts: DialOptions,
     ) -> io::Result<udp::DatagramPath> {
         let hop = &self.0.entries[index];
-        hop.datagram()?
-            .open_datagram(target, opts)
+        let operation = hop.datagram()?.open_datagram(target, opts);
+        self.scope_dial(index, cheese_rules::Network::Udp, operation)
             .await
             .map_err(|e| hop_error(e, hop.policy.tag(), "UDP"))
     }
@@ -490,15 +579,16 @@ impl Outbounds {
 
     pub async fn connect_tcp(&self, index: usize, target: &Destination) -> io::Result<Session> {
         let hop = &self.0.entries[index];
+        let operation = hop.stream()?.open_stream(
+            target,
+            DialOptions {
+                socket_timeout: CONNECT_TIMEOUT,
+                handshake_timeout: CONNECT_TIMEOUT,
+            },
+        );
         timeout(
             CONNECT_TIMEOUT,
-            hop.stream()?.open_stream(
-                target,
-                DialOptions {
-                    socket_timeout: CONNECT_TIMEOUT,
-                    handshake_timeout: CONNECT_TIMEOUT,
-                },
-            ),
+            self.scope_dial(index, cheese_rules::Network::Tcp, operation),
         )
         .await
         .map_err(io::Error::from)
@@ -512,14 +602,18 @@ impl Outbounds {
         opts: DialOptions,
     ) -> io::Result<Session> {
         let hop = &self.0.entries[index];
-        hop.stream()?
-            .open_stream(target, opts)
+        let operation = hop.stream()?.open_stream(target, opts);
+        self.scope_dial(index, cheese_rules::Network::Tcp, operation)
             .await
             .map_err(|e| hop_error(e, hop.policy.tag(), "TCP"))
     }
 }
 
 impl NetworkContext for Outbounds {
+    fn clash_mode(&self) -> Option<Arc<str>> {
+        self.mode().map(Mode::current)
+    }
+
     fn share(&self) -> Arc<dyn NetworkContext> {
         Arc::new(self.clone())
     }
@@ -594,38 +688,50 @@ enum Visit {
 fn dependency_order(
     configs: &[OutboundConfig],
     detours: &[Option<usize>],
+    members: &[Vec<usize>],
 ) -> io::Result<Vec<usize>> {
     let mut order = Vec::with_capacity(configs.len());
-    let mut visited = vec![Visit::New; detours.len()];
+    let mut visited = vec![Visit::New; configs.len()];
     let mut path = Vec::new();
-    for start in 0..detours.len() {
-        let mut current = Some(start);
-        while let Some(index) = current {
-            match visited[index] {
-                Visit::Done => break,
+    for start in 0..configs.len() {
+        if matches!(visited[start], Visit::Done) {
+            continue;
+        }
+        visited[start] = Visit::InPath;
+        path.push((start, 0));
+        while let Some((index, next)) = path.last_mut() {
+            let dependency = members[*index].get(*next).copied().or_else(|| {
+                (*next == members[*index].len())
+                    .then_some(detours[*index])
+                    .flatten()
+            });
+            let Some(dependency) = dependency else {
+                visited[*index] = Visit::Done;
+                order.push(*index);
+                path.pop();
+                continue;
+            };
+            *next += 1;
+            match visited[dependency] {
+                Visit::Done => {}
                 Visit::InPath => {
                     let tags = path
                         .iter()
-                        .copied()
-                        .skip_while(|member| *member != index)
-                        .chain([index])
+                        .map(|&(member, _)| member)
+                        .skip_while(|&member| member != dependency)
+                        .chain([dependency])
                         .map(|member| configs[member].tag.as_str())
                         .collect::<Vec<_>>();
                     return Err(invalid(format!(
-                        "circular outbound detour: {}",
+                        "circular outbound detour or group: {}",
                         tags.join(" -> ")
                     )));
                 }
                 Visit::New => {
-                    visited[index] = Visit::InPath;
-                    path.push(index);
-                    current = detours[index];
+                    visited[dependency] = Visit::InPath;
+                    path.push((dependency, 0));
                 }
             }
-        }
-        for index in path.drain(..).rev() {
-            order.push(index);
-            visited[index] = Visit::Done;
         }
     }
     Ok(order)

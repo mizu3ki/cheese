@@ -40,17 +40,21 @@ impl Client {
         encode_address(&mut request, target)?;
         let stream = self
             .pool
-            .open(request, |brutal| async move {
-                let target = Destination::Domain(CARRIER_HOST.into(), CARRIER_PORT);
-                let stream = self.trojan.connect(&target, opts, brutal).await?;
-                let bound = stream.bound_addr();
-                let control = stream.tcp_control.clone();
-                Ok(
-                    Carrier::new(StreamIo::new(stream, bound)).with_rate_control(move |limit| {
-                        super::brutal::configure(control.as_ref(), limit)
-                    }),
-                )
-            })
+            .open(
+                request,
+                crate::stream::route_revision().unwrap_or_default(),
+                |brutal| async move {
+                    let target = Destination::Domain(CARRIER_HOST.into(), CARRIER_PORT);
+                    let stream = self.trojan.connect(&target, opts, brutal).await?;
+                    let bound = stream.bound_addr();
+                    let control = stream.tcp_control.clone();
+                    Ok(
+                        Carrier::new(StreamIo::new(stream, bound)).with_rate_control(
+                            move |limit| super::brutal::configure(control.as_ref(), limit),
+                        ),
+                    )
+                },
+            )
             .await?;
         let bound = stream.bound_addr();
         Ok(Session::from_stream(stream, bound))

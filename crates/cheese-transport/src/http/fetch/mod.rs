@@ -37,11 +37,21 @@ impl<D: StreamDialer + 'static> FetchClient<D> {
 
     /// Streams a GET response using the configured TCP dialer.
     pub async fn fetch(&self, url: &str, output: &mut (impl AsyncWrite + Unpin)) -> io::Result<()> {
-        let url = parse_tcp_url(url)?;
-        follow_redirects(url, output, async |url, referer, output| {
-            self.tcp.request(url, referer, output).await
-        })
-        .await
+        let mut redirects = Redirects::new(parse_tcp_url(url)?);
+        loop {
+            let response = self
+                .tcp
+                .request(&redirects.url, redirects.referer.as_deref(), output)
+                .await;
+            if redirects.advance(response)? {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Waits for one HTTP HEAD response through the supplied TCP dialer.
+    pub async fn probe(&self, url: &str) -> io::Result<()> {
+        self.tcp.probe(&parse_tcp_url(url)?).await
     }
 
     /// Streams a GET response for an explicit http3:// URL via the configured UDP path.
@@ -139,37 +149,60 @@ fn parse_http3_url(url: &str) -> io::Result<Url> {
 }
 
 async fn follow_redirects<W: AsyncWrite + Unpin>(
-    mut url: Url,
+    url: Url,
     output: &mut W,
     mut request: impl AsyncFnMut(&Url, Option<&str>, &mut W) -> io::Result<Option<Url>>,
 ) -> io::Result<()> {
-    let mut referer = None;
-    for attempt in 1..=MAX_REQUESTS {
-        let result = request(&url, referer.as_deref(), output)
-            .await
-            .inspect_err(|error| {
-                tracing::debug!(attempt, scheme = url.scheme(), host = url.host_str(),
-                port = url.port_or_known_default(), %error, "fetch request failed");
-            })?;
-        match result {
-            Some(redirect) => {
-                tracing::debug!(
-                    attempt,
-                    host = url.host_str(),
-                    target_scheme = redirect.scheme(),
-                    target_host = redirect.host_str(),
-                    target_port = redirect.port_or_known_default(),
-                    "fetch following redirect"
-                );
-                referer = redirect_referer(&url, &redirect);
-                url = redirect;
-            }
-            None => return Ok(()),
+    let mut redirects = Redirects::new(url);
+    loop {
+        let response = request(&redirects.url, redirects.referer.as_deref(), output).await;
+        if redirects.advance(response)? {
+            return Ok(());
         }
     }
-    Err(invalid(
-        "stopped after 10 HTTP requests while following redirects",
-    ))
+}
+
+struct Redirects {
+    url: Url,
+    referer: Option<String>,
+    attempt: usize,
+}
+
+impl Redirects {
+    fn new(url: Url) -> Self {
+        Self {
+            url,
+            referer: None,
+            attempt: 1,
+        }
+    }
+
+    fn advance(&mut self, response: io::Result<Option<Url>>) -> io::Result<bool> {
+        let redirect = response.inspect_err(|error| {
+            tracing::debug!(attempt = self.attempt, scheme = self.url.scheme(), host = self.url.host_str(),
+                port = self.url.port_or_known_default(), %error, "fetch request failed");
+        })?;
+        let Some(redirect) = redirect else {
+            return Ok(true);
+        };
+        tracing::debug!(
+            attempt = self.attempt,
+            host = self.url.host_str(),
+            target_scheme = redirect.scheme(),
+            target_host = redirect.host_str(),
+            target_port = redirect.port_or_known_default(),
+            "fetch following redirect"
+        );
+        if self.attempt == MAX_REQUESTS {
+            return Err(invalid(
+                "stopped after 10 HTTP requests while following redirects",
+            ));
+        }
+        self.referer = redirect_referer(&self.url, &redirect);
+        self.url = redirect;
+        self.attempt += 1;
+        Ok(false)
+    }
 }
 
 fn log_response(url: &Url, status: StatusCode, version: Version) {

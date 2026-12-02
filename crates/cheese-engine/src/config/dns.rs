@@ -55,6 +55,7 @@ struct ServerOptions {
 #[derive(Default, Deserialize)]
 pub(super) struct ExperimentalInput {
     pub(super) cache_file: Option<CacheFileInput>,
+    pub(super) clash_api: Option<cheese_control::clash::Options>,
 }
 
 #[derive(Deserialize)]

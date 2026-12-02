@@ -16,6 +16,11 @@ pub use sniff::{Plan, Sniffer};
 
 /// Services available while evaluating a route.
 pub trait NetworkContext: Send + Sync {
+    /// Returns the active control-plane mode, if configured.
+    fn clash_mode(&self) -> Option<Arc<str>> {
+        None
+    }
+
     /// Resolves a configured or default outbound to its tag.
     fn outbound_tag(&self, requested: Option<&str>) -> Option<&str>;
 
@@ -76,6 +81,8 @@ pub struct Selection {
     pub outbound: String,
     /// Candidate destinations, in dial order.
     pub targets: Vec<Destination>,
+    /// Description of the terminal rule, if a rule selected the outbound.
+    pub rule: Option<String>,
 }
 
 fn invalid(message: &'static str) -> io::Error {
@@ -95,6 +102,11 @@ impl Router {
         *self.rules.write().unwrap() = Arc::new(rules);
     }
 
+    /// Returns display information for the current routing rules.
+    pub fn rules(&self) -> Vec<cheese_rules::RuleDescription> {
+        self.rules.read().unwrap().descriptions().cloned().collect()
+    }
+
     /// Reports whether a configured rule can evaluate the specified action.
     pub fn has_action(&self, action: ActionKind) -> bool {
         self.rules.read().unwrap().has_action(action)
@@ -110,16 +122,7 @@ impl Router {
         network: Network,
         sniffer: &mut impl Sniffer,
     ) -> Result<RouteDecision, RouteError> {
-        let fake_domain = match destination {
-            Destination::Ip(address) => outbounds
-                .fake_domain(address.ip())
-                .map_err(RouteError::Resolve)?,
-            Destination::Domain(..) => None,
-        };
-        let reverse_domain = match (destination, &fake_domain) {
-            (Destination::Ip(address), None) => outbounds.reverse_domain(address.ip()),
-            _ => None,
-        };
+        let (fake_domain, reverse_domain) = destination_domains(outbounds, destination)?;
         let mut context = match_context(
             inbound,
             destination,
@@ -128,6 +131,8 @@ impl Router {
             fake_domain.as_deref(),
             reverse_domain.as_deref(),
         );
+        let mode = outbounds.clash_mode();
+        context.clash_mode = mode.as_deref();
         let mut resolved = Vec::new();
         let mut sniffed = None;
         let rules = self.rules.read().unwrap().clone();
@@ -178,13 +183,18 @@ impl Router {
                 _ => return Err(RouteError::Unavailable),
             }
         };
-        let selection = selection(
+        let mut selection = selection(
             outbounds,
             tag,
             &with_sniffed(&context, sniffed.as_ref()),
             resolved,
         )
         .await;
+        if let (Some(index), Ok(selection)) = (rule, &mut selection)
+            && let Some(rule) = rules.descriptions().nth(index)
+        {
+            selection.rule = Some(format!("{} => {}", rule.payload, rule.action));
+        }
         log_selection(&context, destination, tag, rule, &selection);
         selection.map(RouteDecision::Dial)
     }
@@ -220,6 +230,7 @@ async fn selection(
     Ok(Selection {
         outbound: outbound.to_owned(),
         targets,
+        rule: None,
     })
 }
 
@@ -298,6 +309,24 @@ fn log_selection(
             "route selection failed"
         ),
     }
+}
+
+fn destination_domains(
+    network: &impl NetworkContext,
+    destination: &Destination,
+) -> Result<(Option<String>, Option<String>), RouteError> {
+    let Destination::Ip(address) = destination else {
+        return Ok((None, None));
+    };
+    let fake_domain = network
+        .fake_domain(address.ip())
+        .map_err(RouteError::Resolve)?;
+    let reverse_domain = if fake_domain.is_none() {
+        network.reverse_domain(address.ip())
+    } else {
+        None
+    };
+    Ok((fake_domain, reverse_domain))
 }
 
 fn match_context<'a>(

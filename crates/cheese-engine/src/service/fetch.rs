@@ -200,6 +200,34 @@ impl Routed {
     }
 }
 
+pub(super) async fn probe(outbounds: Outbounds, outbound: usize, url: &str) -> io::Result<()> {
+    http::FetchClient::new(OutboundDialer {
+        outbounds: Arc::new(outbounds),
+        outbound,
+        targets: Vec::new(),
+    })
+    .probe(url)
+    .await
+}
+
+pub(super) async fn download(
+    outbounds: Arc<Outbounds>,
+    outbound: usize,
+    url: &str,
+    output: &mut (impl AsyncWrite + Unpin),
+) -> io::Result<()> {
+    let client = http::FetchClient::new(OutboundDialer {
+        outbounds,
+        outbound,
+        targets: Vec::new(),
+    });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        client.fetch(url, output),
+    )
+    .await?
+}
+
 pub(super) async fn download_rule_set(
     outbounds: Arc<Outbounds>,
     tag: Option<String>,
@@ -208,17 +236,8 @@ pub(super) async fn download_rule_set(
     let outbound = outbounds
         .index(tag.as_deref())
         .ok_or_else(|| invalid(format!("rule-set download outbound {tag:?} not found")))?;
-    let client = http::FetchClient::new(OutboundDialer {
-        outbounds,
-        outbound,
-        targets: Vec::new(),
-    });
     let mut payload = Vec::new();
-    tokio::time::timeout(
-        std::time::Duration::from_secs(30),
-        client.fetch(&url, &mut payload),
-    )
-    .await??;
+    download(outbounds, outbound, &url, &mut payload).await?;
     Ok(payload)
 }
 

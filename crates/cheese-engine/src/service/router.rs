@@ -8,6 +8,10 @@ use cheese_transport::tcp::Destination;
 use super::{invalid, outbound::Outbounds};
 
 impl NetworkContext for Outbounds {
+    fn clash_mode(&self) -> Option<std::sync::Arc<str>> {
+        self.mode().map(super::control_mode::Mode::current)
+    }
+
     fn outbound_tag(&self, requested: Option<&str>) -> Option<&str> {
         self.index(requested).map(|index| self.tag(index))
     }

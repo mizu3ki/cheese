@@ -13,6 +13,11 @@ use cheese_transport::{
 
 /// Dialing operations supplied by the application's outbound graph.
 pub trait NetworkContext: Send + Sync {
+    /// Returns the current policy mode, when provided by the host.
+    fn clash_mode(&self) -> Option<Arc<str>> {
+        None
+    }
+
     /// Returns an owned network handle for use by concurrent upstream exchanges.
     fn share(&self) -> Arc<dyn NetworkContext>;
 
@@ -155,14 +160,25 @@ impl DnsRuntime {
         }
     }
 
-    #[cfg(target_os = "linux")]
-    pub(super) async fn clear_cache(&self) {
+    /// Clears DNS response and rejection caches for this runtime.
+    pub async fn clear_cache(&self) {
         if let Some(cache) = &self.cache {
             cache.clear().await;
         }
         if let Some(rejected) = &self.rejected {
             rejected.clear().await;
         }
+    }
+
+    /// Resets FakeIP allocation and removes persisted mappings for its pools.
+    pub async fn clear_fake_ip(&self) -> io::Result<()> {
+        if let Some(store) = &self.fake_ip {
+            let store = store.clone();
+            tokio::task::spawn_blocking(move || store.clear())
+                .await
+                .map_err(io::Error::other)??;
+        }
+        Ok(())
     }
 
     /// Starts DHCP discovery and the configured platform DNS service.
@@ -424,7 +440,10 @@ impl DnsRuntime {
                 )
                 .await;
         }
-        if self.servers.len() == 1 {
+        if self.servers.len() == 1
+            && context.clash_mode.is_none()
+            && outbounds.clash_mode().is_none()
+        {
             return self
                 .server(outbounds, None)?
                 .lookup_host(host, self.strategy)
@@ -463,7 +482,9 @@ impl DnsRuntime {
         } else {
             let policy = self.policy.read().unwrap().clone();
             let preferred = self.preferred(host, context.preferred_by).await;
+            let mode = outbounds.clash_mode();
             let context = cheese_rules::MatchContext {
+                clash_mode: context.clash_mode.or(mode.as_deref()),
                 preferred_by: &preferred,
                 ..context.clone()
             };
@@ -494,6 +515,16 @@ impl DnsRuntime {
         query: &Message,
         context: &cheese_rules::MatchContext<'_>,
     ) -> io::Result<Message> {
+        self.exchange_request(outbounds, query, context, true).await
+    }
+
+    async fn exchange_request(
+        self: &Arc<Self>,
+        outbounds: &dyn NetworkContext,
+        query: &Message,
+        context: &cheese_rules::MatchContext<'_>,
+        remember: bool,
+    ) -> io::Result<Message> {
         let policy = self.policy.read().unwrap().clone();
         let name = platform::name(query);
         let preferred = self.preferred(&name, context.preferred_by).await;
@@ -501,7 +532,9 @@ impl DnsRuntime {
             Some(ip) => self.neighbors.peer(ip).await,
             None => Default::default(),
         };
+        let mode = outbounds.clash_mode();
         let context = cheese_rules::MatchContext {
+            clash_mode: context.clash_mode.or(mode.as_deref()),
             preferred_by: &preferred,
             source_hostname: context.source_hostname.or(peer.name.as_deref()),
             source_mac_address: context.source_mac_address.or(peer.mac.as_deref()),
@@ -510,7 +543,7 @@ impl DnsRuntime {
         let response = policy
             .exchange(query, &context, &|tag| self.server(outbounds, tag))
             .await?;
-        if let Some(reverse) = &self.reverse {
+        if remember && let Some(reverse) = &self.reverse {
             let contains_fake_ip = response
                 .answers
                 .iter()
@@ -521,6 +554,27 @@ impl DnsRuntime {
             }
         }
         Ok(response)
+    }
+}
+
+/// Runs a management DNS query without storing its answer in the reverse map.
+pub async fn diagnostic_exchange(
+    runtime: Option<&Arc<DnsRuntime>>,
+    network: &dyn NetworkContext,
+    query: &Message,
+) -> io::Result<Message> {
+    match runtime {
+        Some(runtime) => {
+            runtime
+                .exchange_request(
+                    network,
+                    query,
+                    &cheese_rules::MatchContext::default(),
+                    false,
+                )
+                .await
+        }
+        None => server::local_resolver().exchange(query).await,
     }
 }
 

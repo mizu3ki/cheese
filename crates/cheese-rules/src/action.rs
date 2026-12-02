@@ -156,6 +156,17 @@ impl ActionParameters {
     }
 }
 
+fn named_action(name: &str, values: impl Iterator<Item = impl AsRef<str>>) -> String {
+    let values = values
+        .map(|value| value.as_ref().to_owned())
+        .collect::<Vec<_>>();
+    if values.is_empty() {
+        name.into()
+    } else {
+        format!("{name}({})", values.join(","))
+    }
+}
+
 /// A compiled operation with the configuration parameters needed by its executor.
 #[derive(Debug)]
 pub struct Action {
@@ -170,6 +181,61 @@ impl Action {
     /// Returns the operation to perform.
     pub fn kind(&self) -> ActionKind {
         self.kind
+    }
+
+    pub(super) fn describe(&self) -> String {
+        let parameters = &self.parameters;
+        match self.kind {
+            ActionKind::Route | ActionKind::Bypass | ActionKind::RouteOptions => {
+                let mut values = Vec::new();
+                let kind = match self.kind {
+                    ActionKind::Route => "route",
+                    ActionKind::Bypass => "bypass",
+                    _ => "route-options",
+                };
+                if self.kind != ActionKind::RouteOptions {
+                    values.push(
+                        parameters
+                            .outbound()
+                            .or(parameters.server.as_deref())
+                            .unwrap_or("")
+                            .to_owned(),
+                    );
+                }
+                if let Some(host) = &parameters.override_address {
+                    values.push(format!("override-address={host}"));
+                }
+                if let Some(port) = parameters.override_port {
+                    values.push(format!("override-port={port}"));
+                }
+                format!("{kind}({})", values.join(","))
+            }
+            ActionKind::Reject => parameters
+                .method
+                .as_ref()
+                .filter(|value| *value != "default")
+                .map_or_else(|| "reject".into(), |method| format!("reject({method})")),
+            ActionKind::Sniff => named_action(
+                "sniff",
+                parameters
+                    .sniffers()
+                    .iter()
+                    .map(String::as_str)
+                    .chain(parameters.timeout.as_deref()),
+            ),
+            ActionKind::Resolve => named_action(
+                "resolve",
+                parameters
+                    .server
+                    .as_deref()
+                    .into_iter()
+                    .chain(parameters.strategy.as_deref()),
+            ),
+            ActionKind::HijackDns => "hijack-dns".into(),
+            ActionKind::Predefined => "predefined".into(),
+            ActionKind::Evaluate => "evaluate".into(),
+            ActionKind::Respond => "respond".into(),
+        }
     }
 
     /// Returns the typed configuration parameters for the executor.

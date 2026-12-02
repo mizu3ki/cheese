@@ -120,7 +120,25 @@ pub struct RuleProgram {
     has_race: bool,
 }
 
+/// Display information for one rule in a compiled program.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct RuleDescription {
+    /// Configuration rule shape.
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    /// Readable conditions evaluated by the rule.
+    pub payload: String,
+    /// Action description in the Clash API response.
+    #[serde(rename = "proxy")]
+    pub action: String,
+}
+
 impl RuleProgram {
+    /// Lists display information for the active rules in order.
+    pub fn descriptions(&self) -> impl Iterator<Item = &RuleDescription> {
+        self.rules.iter().map(|rule| &rule.description)
+    }
+
     /// Returns the number of top-level rules in the program.
     pub fn rule_count(&self) -> usize {
         self.rules.len()
@@ -406,6 +424,7 @@ fn normalized_domain(context: &MatchContext<'_>) -> Option<String> {
 struct Rule {
     matcher: Matcher,
     action: Action,
+    description: RuleDescription,
 }
 
 impl Rule {
@@ -420,7 +439,20 @@ impl Rule {
         let matcher =
             Matcher::compile(rule, Some(kind), Some(action.kind()), path, rule_sets, &[])?;
         action.set_response_tag(matcher.response_tag());
-        Ok(Self { matcher, action })
+        let description = RuleDescription {
+            kind: if rule.shape.as_deref() == Some("logical") {
+                "logical"
+            } else {
+                "default"
+            },
+            payload: rule.description(),
+            action: action.describe(),
+        };
+        Ok(Self {
+            matcher,
+            action,
+            description,
+        })
     }
 }
 

@@ -11,6 +11,7 @@ use serde::Deserialize;
 
 use super::input::{OneOrMany, Unsupported, present, reject_extra};
 
+mod group;
 mod hysteria2;
 mod ntp;
 pub(super) mod proxy_tls;
@@ -18,6 +19,7 @@ mod quic;
 pub(super) mod socket;
 mod trojan;
 mod tuic;
+pub use group::{GroupConfig, UrlTestConfig};
 pub use hysteria2::{Hysteria2Inbound, Hysteria2Outbound};
 pub(crate) use ntp::NtpConfig;
 pub(super) use ntp::NtpInput;
@@ -125,6 +127,20 @@ pub type OutboundTlsConfig = trojan::ClientTls;
 pub enum OutboundKind {
     /// Open a system-backed path to the destination without a proxy hop.
     Direct,
+    /// Manually select the member used for new streams and datagrams.
+    Selector {
+        /// Members and interruption behavior.
+        group: GroupConfig,
+        /// Initial tag before any persisted or manual selection.
+        default: Option<String>,
+    },
+    /// Select a member using periodic HTTP delay probes.
+    UrlTest {
+        /// Members and interruption behavior.
+        group: GroupConfig,
+        /// Probe options and switching tolerance.
+        test: UrlTestConfig,
+    },
     /// Reach the destination through a SOCKS proxy.
     Socks5 {
         /// Address of the SOCKS5 proxy server.
@@ -172,6 +188,29 @@ pub enum OutboundKind {
         /// Trojan authentication, network, and TLS settings.
         options: Box<TrojanOutbound>,
     },
+}
+
+impl OutboundKind {
+    /// Returns outbound group settings for a selector or URL test group.
+    pub fn group(&self) -> Option<&GroupConfig> {
+        match self {
+            Self::Selector { group, .. } | Self::UrlTest { group, .. } => Some(group),
+            _ => None,
+        }
+    }
+
+    pub(crate) const fn display_name(&self) -> &'static str {
+        match self {
+            Self::Direct => "Direct",
+            Self::Selector { .. } => "Selector",
+            Self::UrlTest { .. } => "URLTest",
+            Self::Socks5 { .. } => "SOCKS",
+            Self::Http { .. } => "HTTP",
+            Self::Hysteria2 { .. } => "Hysteria2",
+            Self::Tuic { .. } => "TUIC",
+            Self::Trojan { .. } => "Trojan",
+        }
+    }
 }
 
 /// Traffic types requested for a SOCKS5, Trojan, Hysteria 2, or TUIC outbound.
@@ -326,6 +365,9 @@ enum OutboundProtocol {
         #[serde(flatten)]
         extra: Unsupported,
     },
+    Selector(group::SelectorInput),
+    #[serde(rename = "urltest")]
+    UrlTest(group::UrlTestInput),
     Socks {
         #[serde(flatten)]
         server: ServerInput,
@@ -353,15 +395,14 @@ enum OutboundProtocol {
     Tuic(Box<tuic::OutboundInput>),
 }
 
-impl OutboundInput {
-    pub(super) fn build(self, index: usize) -> DecodeResult<OutboundConfig> {
-        let path = format!("outbounds[{index}]");
-        let kind = match self.protocol {
-            OutboundProtocol::Direct { extra } => {
-                reject_extra(extra, &path)?;
+impl OutboundProtocol {
+    fn build(self, path: &str) -> DecodeResult<OutboundKind> {
+        Ok(match self {
+            Self::Direct { extra } => {
+                reject_extra(extra, path)?;
                 OutboundKind::Direct
             }
-            OutboundProtocol::Socks {
+            Self::Socks {
                 server,
                 username,
                 password,
@@ -370,7 +411,7 @@ impl OutboundInput {
                 network,
                 extra,
             } => {
-                reject_extra(extra, &path)?;
+                reject_extra(extra, path)?;
                 use cheese_transport::socks5::Version;
                 let version = match version.as_deref() {
                     None | Some("" | "5") => Version::V5,
@@ -379,7 +420,7 @@ impl OutboundInput {
                     _ => return Err(invalid(format!("{path}.version: expected 4, 4a, or 5"))),
                 };
                 let udp_over_tcp = udp_over_tcp
-                    .map(|options| options.build(&path))
+                    .map(|options| options.build(path))
                     .transpose()?
                     .flatten();
                 let network = network_value(network);
@@ -388,15 +429,15 @@ impl OutboundInput {
                     return Err(invalid(format!("{path}: SOCKS4 native UDP is unavailable")));
                 }
                 OutboundKind::Socks5 {
-                    server: server.destination(&path, None)?,
+                    server: server.destination(path, None)?,
                     credentials: AuthInput { username, password }
-                        .build(&path, Credentials::validate_socks5)?,
+                        .build(path, Credentials::validate_socks5)?,
                     network,
                     version,
                     udp_over_tcp,
                 }
             }
-            OutboundProtocol::Http {
+            Self::Http {
                 server,
                 username,
                 password,
@@ -405,25 +446,39 @@ impl OutboundInput {
                 headers,
                 extra,
             } => {
-                reject_extra(extra, &path)?;
-                let headers = http_headers(headers, &path)?;
-                let request_path = connect_path(request_path, &headers, &path)?;
+                reject_extra(extra, path)?;
+                let headers = http_headers(headers, path)?;
+                let request_path = connect_path(request_path, &headers, path)?;
                 OutboundKind::Http {
-                    server: server.destination(&path, None)?,
+                    server: server.destination(path, None)?,
                     credentials: AuthInput { username, password }
-                        .build(&path, Credentials::validate_http_basic)?,
+                        .build(path, Credentials::validate_http_basic)?,
                     tls: tls
                         .filter(|tls| tls.enabled == Some(true))
-                        .map(|tls| http_outbound_tls(*tls, &path).map(Box::new))
+                        .map(|tls| http_outbound_tls(*tls, path).map(Box::new))
                         .transpose()?,
                     path: request_path,
                     headers,
                 }
             }
-            OutboundProtocol::Trojan(options) => options.build(&path)?,
-            OutboundProtocol::Hysteria2(options) => options.build(&path)?,
-            OutboundProtocol::Tuic(options) => options.build(&path)?,
-        };
+            Self::Selector(options) => options.build(path)?,
+            Self::UrlTest(options) => options.build(path)?,
+            Self::Trojan(options) => options.build(path)?,
+            Self::Hysteria2(options) => options.build(path)?,
+            Self::Tuic(options) => options.build(path)?,
+        })
+    }
+}
+
+impl OutboundInput {
+    pub(super) fn build(self, index: usize) -> DecodeResult<OutboundConfig> {
+        let path = format!("outbounds[{index}]");
+        let kind = self.protocol.build(&path)?;
+        if kind.group().is_some() && (self.detour.is_some() || self.domain_resolver.is_some()) {
+            return Err(invalid(format!(
+                "{path}: group dial options are configured on its members"
+            )));
+        }
         let (socket, connect_timeout) = self.dial.build(self.socket, &path)?;
         Ok(OutboundConfig {
             kind,

@@ -18,7 +18,13 @@ use crate::StreamIo;
 /// Caches the connection used to open outbound V2Ray streams.
 pub struct Client {
     config: quinn::ClientConfig,
-    link: Mutex<Option<(Endpoint, Connection)>>,
+    link: Mutex<Option<Link>>,
+}
+
+struct Link {
+    revision: u64,
+    endpoint: Endpoint,
+    connection: Connection,
 }
 
 impl Client {
@@ -34,24 +40,30 @@ impl Client {
         })
     }
 
-    /// Opens a new stream, connecting through the supplied dialer as needed.
+    /// Opens a stream, connecting through the supplied dialer when the carrier revision changes.
     pub async fn open(
         &self,
+        revision: u64,
         connect: impl AsyncFnOnce(quinn::ClientConfig) -> io::Result<(Endpoint, Connection)>,
     ) -> io::Result<(StreamIo, SocketAddr)> {
-        let (local, connection) = {
+        let (endpoint, connection) = {
             let mut link = self.link.lock().await;
-            if link
-                .as_ref()
-                .is_none_or(|(_, conn)| conn.close_reason().is_some())
-            {
-                *link = Some(connect(self.config.clone()).await?);
+            if link.as_ref().is_none_or(|link| {
+                link.revision != revision || link.connection.close_reason().is_some()
+            }) {
+                let (endpoint, connection) = connect(self.config.clone()).await?;
+                *link = Some(Link {
+                    revision,
+                    endpoint,
+                    connection,
+                });
             }
-            let (endpoint, connection) = link.as_ref().expect("QUIC connection established");
-            (endpoint.local_addr()?, connection.clone())
+            let link = link.as_ref().expect("QUIC connection established");
+            (link.endpoint.clone(), link.connection.clone())
         };
         let (send, receive) = connection.open_bi().await.map_err(io::Error::other)?;
-        Ok((StreamIo::new(join(receive, send)), local))
+        let local = endpoint.local_addr()?;
+        Ok((StreamIo::new(join(receive, send)).hold(endpoint), local))
     }
 }
 

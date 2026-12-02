@@ -28,9 +28,9 @@ pub use merge::MergeError;
 use serde_json::{Map, Value};
 pub(crate) use service::NtpConfig;
 pub use service::{
-    Hysteria2Inbound, Hysteria2Outbound, InboundConfig, InboundKind, InboundTlsConfig,
+    GroupConfig, Hysteria2Inbound, Hysteria2Outbound, InboundConfig, InboundKind, InboundTlsConfig,
     OutboundConfig, OutboundKind, OutboundTlsConfig, ServiceConfig, ServiceConfigError,
-    Socks5Network, TrojanInbound, TrojanOutbound, TuicInbound, TuicOutbound,
+    Socks5Network, TrojanInbound, TrojanOutbound, TuicInbound, TuicOutbound, UrlTestConfig,
 };
 
 #[derive(Deserialize)]
@@ -126,6 +126,7 @@ pub struct Config {
     rule_sets: cheese_rules::RuleSetOptions,
     default_domain_resolver: Option<DomainResolverConfig>,
     cache_file: Option<CacheFile>,
+    clash: Option<cheese_control::clash::Options>,
     dns_services: Vec<ResolvedConfig>,
     dhcp_lease_files: Vec<std::path::PathBuf>,
     rule_sources: tokio::sync::OnceCell<Vec<LoadedRuleSet>>,
@@ -231,7 +232,8 @@ impl Config {
                 resolve_namespace(&mut server.socket, &namespaces);
             }
         }
-        let cache_file = build_cache_file(input.experimental, &document)?;
+        let experimental = input.experimental.unwrap_or_default();
+        let cache_file = build_cache_file(experimental.cache_file, &document)?;
         Ok(Self {
             source,
             document,
@@ -253,6 +255,7 @@ impl Config {
                 "route.default_domain_resolver",
             )?,
             cache_file,
+            clash: experimental.clash_api,
             dns_services: dns::build_services(input.services.unwrap_or_default())?,
             dhcp_lease_files: input::OneOrMany::into_vec(route.dhcp_lease_files),
             rule_sources: tokio::sync::OnceCell::new(),
@@ -278,7 +281,13 @@ impl Config {
     /// Returns validated proxy settings for a service with at least one inbound.
     /// The runtime resolves outbound detour tags when assembling its graph.
     pub fn service_config(&self) -> Result<ServiceConfig, ServiceConfigError> {
-        if self.service.inbounds.is_empty() && self.dns_services.is_empty() {
+        if self.service.inbounds.is_empty()
+            && self.dns_services.is_empty()
+            && self
+                .clash
+                .as_ref()
+                .is_none_or(|options| options.external_controller.is_empty())
+        {
             return Err(service::invalid("expected at least one inbound"));
         }
         Ok(self.service.clone())
@@ -306,6 +315,16 @@ impl Config {
     }
     pub(crate) fn dns_services(&self) -> &[ResolvedConfig] {
         &self.dns_services
+    }
+    pub(crate) fn clash(&self) -> Option<&cheese_control::clash::Options> {
+        self.clash.as_ref()
+    }
+    pub(crate) fn clash_modes(&self) -> Vec<String> {
+        self.route
+            .clash_modes()
+            .into_iter()
+            .chain(self.dns.rules.clash_modes())
+            .collect()
     }
     pub(crate) fn cache_file(&self) -> Option<&CacheFile> {
         self.cache_file.as_ref()
@@ -355,11 +374,10 @@ impl Config {
 }
 
 fn build_cache_file(
-    input: Option<dns::ExperimentalInput>,
+    input: Option<dns::CacheFileInput>,
     document: &Map<String, Value>,
 ) -> Result<Option<CacheFile>, ServiceConfigError> {
     input
-        .and_then(|experimental| experimental.cache_file)
         .filter(|file| file.enabled == Some(true))
         .map(|file| {
             let id = file.cache_id.unwrap_or_default();

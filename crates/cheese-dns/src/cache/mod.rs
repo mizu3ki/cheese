@@ -22,6 +22,7 @@ pub struct ResponseCache {
     flights: Arc<Mutex<Flights>>,
     policy: CachePolicy,
     refresh: Arc<Mutex<Refresh>>,
+    epoch: Arc<tokio::sync::RwLock<u64>>,
 }
 
 /// Stores the outcome of legacy DNS address filters for a fixed duration.
@@ -304,7 +305,7 @@ impl Expiry<Key, Arc<Answer>> for AnswerExpiry {
 }
 
 type Completed = OnceCell<Result<Arc<Answer>, Arc<io::Error>>>;
-type FlightKey = (Key, Duration);
+type FlightKey = (Key, Duration, u64);
 type Flights = HashMap<FlightKey, Arc<Completed>>;
 
 struct Flight<'a> {
@@ -361,6 +362,7 @@ impl ResponseCache {
             backend,
             flights: Arc::new(Mutex::new(HashMap::new())),
             policy,
+            epoch: Arc::default(),
             refresh: Arc::default(),
         }
     }
@@ -381,13 +383,17 @@ impl ResponseCache {
             }
             return Ok(response);
         };
-        if let Some(answer) = self.backend.get(&key).await {
+        let (epoch, cached) = {
+            let epoch = self.epoch.read().await;
+            (*epoch, self.backend.get(&key).await)
+        };
+        if let Some(answer) = cached {
             if answer.is_fresh(self.policy) {
                 return Ok(answer.adapt(query, self.policy.disable_expire));
             }
             if !options.disable_optimistic_cache {
                 if coalesce {
-                    self.refresh(key, options, request);
+                    self.refresh(key, options, epoch, request);
                 }
                 return Ok(answer.stale_for_query(query));
             }
@@ -396,15 +402,15 @@ impl ResponseCache {
         // reuse stored responses but never wait for a different query's flight.
         if !coalesce {
             return self
-                .load(upstream, &key, options, request)
+                .load(upstream, &key, options, epoch, request)
                 .await
                 .map(|answer| answer.adapt(query, self.policy.disable_expire));
         }
-        let flight = self.flight(key, options);
+        let flight = self.flight(key, options, epoch);
         let result = flight
             .completed
             .get_or_init(async || {
-                self.load(upstream, &flight.key.0, options, request)
+                self.load(upstream, &flight.key.0, options, epoch, request)
                     .await
                     .map_err(Arc::new)
             })
@@ -417,6 +423,8 @@ impl ResponseCache {
 
     /// Invalidates stored responses and cancels optimistic refreshes.
     pub async fn clear(&self) {
+        let mut epoch = self.epoch.write().await;
+        *epoch = epoch.wrapping_add(1);
         self.shutdown().await;
         match &self.backend {
             Backend::Memory(cache) => cache.invalidate_all(),
@@ -438,6 +446,7 @@ impl ResponseCache {
         &self,
         key: Key,
         options: ExchangeOptions,
+        epoch: u64,
         request: impl Future<Output = io::Result<Message>> + Send + 'static,
     ) {
         let mut refresh = self.refresh.lock().unwrap();
@@ -452,12 +461,12 @@ impl ResponseCache {
             ..self.clone()
         };
         refresh.tasks.spawn(async move {
-            let flight = cache.flight(key.clone(), options);
+            let flight = cache.flight(key.clone(), options, epoch);
             let _ = flight
                 .completed
                 .get_or_init(|| async {
                     cache
-                        .load("optimistic", &key, options, request)
+                        .load("optimistic", &key, options, epoch, request)
                         .await
                         .map_err(Arc::new)
                 })
@@ -466,8 +475,8 @@ impl ResponseCache {
         });
     }
 
-    fn flight(&self, key: Key, options: ExchangeOptions) -> Flight<'_> {
-        let key = (key, options.timeout.unwrap_or(crate::QUERY_TIMEOUT));
+    fn flight(&self, key: Key, options: ExchangeOptions, epoch: u64) -> Flight<'_> {
+        let key = (key, options.timeout.unwrap_or(crate::QUERY_TIMEOUT), epoch);
         let mut flights = self.flights.lock().unwrap();
         let completed = flights.entry(key.clone()).or_default().clone();
         Flight {
@@ -482,22 +491,30 @@ impl ResponseCache {
         upstream: &str,
         key: &Key,
         options: ExchangeOptions,
+        epoch: u64,
         request: impl Future<Output = io::Result<Message>>,
     ) -> io::Result<Arc<Answer>> {
         let backend = match &self.backend {
             Backend::Memory(_) => "memory",
             Backend::Disk(_) => "disk",
         };
-        if let Some(answer) = self.backend.get(key).await
-            && answer.is_fresh(self.policy)
         {
-            tracing::trace!(upstream, backend, "DNS cache hit");
-            return Ok(answer);
+            let current = self.epoch.read().await;
+            if *current == epoch
+                && let Some(answer) = self.backend.get(key).await
+                && answer.is_fresh(self.policy)
+            {
+                tracing::trace!(upstream, backend, "DNS cache hit");
+                return Ok(answer);
+            }
         }
         tracing::trace!(upstream, backend, "DNS cache miss");
         let answer = Arc::new(Answer::from_upstream(request.await?, options));
         if answer.expiration.is_some() {
-            self.backend.insert(key, answer.clone()).await;
+            let current = self.epoch.read().await;
+            if *current == epoch {
+                self.backend.insert(key, answer.clone()).await;
+            }
         }
         Ok(answer)
     }
@@ -650,6 +667,48 @@ mod tests {
         assert!(fresh.answers[0].ttl >= 89);
         assert_eq!(count.load(Ordering::Relaxed), 1);
         cache.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn clearing_the_cache_invalidates_inflight_writes() {
+        let cache = ResponseCache::memory(8);
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let request = query("flush.example.", 7);
+        let options = ExchangeOptions::default();
+
+        let old = cache.exchange("upstream", &request, options, true, {
+            let started = started.clone();
+            let release = release.clone();
+            let request = request.clone();
+            async move {
+                started.notify_one();
+                release.notified().await;
+                Ok(answer(&request, 120))
+            }
+        });
+        let flush = async {
+            started.notified().await;
+            cache.clear().await;
+            let new_request = request.clone();
+            let new = cache
+                .exchange("upstream", &request, options, true, async move {
+                    Ok(answer(&new_request, 60))
+                })
+                .await
+                .unwrap();
+            assert!(new.answers[0].ttl <= 60);
+            release.notify_one();
+        };
+        let (old, ()) = tokio::join!(old, flush);
+        assert!(old.unwrap().answers[0].ttl > 60);
+        let new = cache
+            .exchange("upstream", &request, options, true, async {
+                panic!("the old flight overwrote the new cache entry");
+            })
+            .await
+            .unwrap();
+        assert!(new.answers[0].ttl <= 60);
     }
 
     #[test]

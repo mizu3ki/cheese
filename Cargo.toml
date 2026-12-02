@@ -2,6 +2,7 @@
 members = [
     "crates/cheese",
     "crates/cheese-box",
+    "crates/cheese-control",
     "crates/cheese-dns",
     "crates/cheese-engine",
     "crates/cheese-multiplex",

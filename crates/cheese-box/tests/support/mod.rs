@@ -1,3 +1,6 @@
+#[allow(dead_code)]
+pub mod clash;
+
 use std::{
     ffi::OsStr,
     fs::{self, File},
@@ -87,6 +90,31 @@ impl Server {
         .await
         .unwrap_or_else(|_| panic!("{name} did not start:\n{}", server.logs()));
         server
+    }
+
+    #[allow(dead_code)]
+    pub async fn clash_address(&self) -> SocketAddr {
+        timeout(DEADLINE, async {
+            loop {
+                for line in self.logs().lines() {
+                    if let Some((_, address)) = line.split_once("restful api listening at ")
+                        && let Ok(address) = address.trim().parse()
+                    {
+                        return address;
+                    }
+                    if line.contains("Clash API started")
+                        && let Some(address) = line
+                            .split_whitespace()
+                            .find_map(|field| field.strip_prefix("listen=")?.parse().ok())
+                    {
+                        return address;
+                    }
+                }
+                sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("Clash API listener did not start:\n{}", self.logs()))
     }
 
     pub fn logs(&self) -> String {

@@ -71,6 +71,7 @@ pub struct Session {
     read_ahead: Bytes,
     bound_addr: SocketAddr,
     pub(crate) tcp_control: Option<SocketControl>,
+    _lease: Option<Box<dyn Send>>,
 }
 
 #[derive(Clone)]
@@ -96,6 +97,7 @@ impl Session {
             read_ahead: Bytes::new(),
             bound_addr,
             tcp_control: None,
+            _lease: None,
         })
     }
 
@@ -109,7 +111,13 @@ impl Session {
             read_ahead: Bytes::new(),
             bound_addr,
             tcp_control: None,
+            _lease: None,
         }
+    }
+
+    pub(crate) fn hold(mut self, lease: impl Send + 'static) -> Self {
+        self._lease = Some(Box::new(lease));
+        self
     }
 
     /// Retains control of the underlying Linux TCP socket while protocol

@@ -26,7 +26,7 @@ pub fn section_field<'a>(fields: &'a Map<String, Value>, name: &str) -> Option<&
 }
 
 /// A JSON field that accepts one value or an array of values.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
 #[serde(untagged)]
 pub enum OneOrMany<T> {
     /// A single value.

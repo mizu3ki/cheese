@@ -133,6 +133,25 @@ impl FakeIp {
         Ok(answer)
     }
 
+    pub fn clear(&self) -> io::Result<()> {
+        let mut pools: Vec<_> = [&self.v4, &self.v6]
+            .into_iter()
+            .flatten()
+            .map(|pool| pool.lock().unwrap())
+            .collect();
+        if let Some(store) = pools.first().and_then(|pool| pool.disk.as_ref()) {
+            let ranges = pools.iter().map(|pool| pool.range).collect::<Vec<_>>();
+            store.clear(&ranges)?;
+        }
+        for pool in &mut pools {
+            pool.next = pool.first;
+            pool.by_address.clear();
+            pool.by_name.clear();
+            pool.loaded = true;
+        }
+        Ok(())
+    }
+
     pub fn domain(&self, address: IpAddr) -> io::Result<Option<String>> {
         let pool = if address.is_ipv4() {
             &self.v4

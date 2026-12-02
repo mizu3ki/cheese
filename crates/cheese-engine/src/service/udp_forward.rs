@@ -13,7 +13,12 @@ use tokio::{
     time::{Instant, sleep},
 };
 
-use super::{State, outbound::Outbounds, sniff::DatagramSniffer};
+use super::{
+    State,
+    connections::{Cancellation, Registration},
+    outbound::{Outbounds, RouteTrace},
+    sniff::DatagramSniffer,
+};
 
 const FLOW_IDLE: Duration = Duration::from_secs(300);
 const MAX_FLOWS: usize = 128;
@@ -164,11 +169,7 @@ impl<S: DatagramSession> Flow<S> {
         let DatagramSniffer { pending, queue } = sniffer;
         match decision {
             Ok(RouteDecision::Dial(selection)) => {
-                let upstream = open(state, selection, &pending[0]).await?;
-                for packet in &pending[1..] {
-                    upstream.send(packet).await?;
-                }
-                self.relay(upstream, queue).await
+                self.forward(state, selection, pending, queue).await
             }
             Ok(RouteDecision::HijackDns) => self.serve_dns(&state.outbounds, pending, queue).await,
             Err(RouteError::Resolve(error)) => Err(error),
@@ -177,6 +178,50 @@ impl<S: DatagramSession> Flow<S> {
                 io::ErrorKind::Unsupported,
                 "UDP route action or outbound unavailable",
             )),
+        }
+    }
+
+    async fn forward(
+        &self,
+        state: &State,
+        selection: Selection,
+        pending: Vec<Vec<u8>>,
+        queue: mpsc::Receiver<Vec<u8>>,
+    ) -> io::Result<()> {
+        let outbound = state
+            .outbounds
+            .index(Some(&selection.outbound))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "route outbound disappeared"))?;
+        let trace = state.outbounds.trace(outbound, Network::Udp);
+        let (upstream, target) =
+            open(&state.outbounds, outbound, &selection, &pending[0], &trace).await?;
+        let flow = super::connections::Flow {
+            inbound: &self.inbound,
+            inbound_kind: state.inbound_kind(&self.inbound),
+            network: Network::Udp,
+            peer: self.key.source,
+            requested: &self.key.destination,
+            target,
+            selection: &selection,
+        };
+        let entry = state.register(flow, trace.chains);
+        let mut cancellation = Cancellation::new(trace.tokens, entry.as_ref());
+        if let Some(connection) = &entry {
+            connection.upload(pending[0].len());
+        }
+        let forward = async {
+            for packet in &pending[1..] {
+                upstream.send(packet).await?;
+                if let Some(connection) = &entry {
+                    connection.upload(packet.len());
+                }
+            }
+            self.relay(upstream, queue, entry.as_ref()).await
+        };
+        tokio::select! {
+            biased;
+            () = cancellation.wait() => Ok(()),
+            result = forward => result,
         }
     }
 
@@ -191,6 +236,7 @@ impl<S: DatagramSession> Flow<S> {
         &self,
         upstream: udp::Session,
         mut queue: mpsc::Receiver<Vec<u8>>,
+        entry: Option<&Registration>,
     ) -> io::Result<()> {
         let duration = self.association.idle_timeout().unwrap_or(FLOW_IDLE);
         let idle = sleep(duration);
@@ -201,9 +247,12 @@ impl<S: DatagramSession> Flow<S> {
                 packet = queue.recv() => {
                     let Some(packet) = packet else { return Ok(()) };
                     upstream.send(&packet).await?;
+                    if let Some(connection) = entry { connection.upload(packet.len()); }
                 }
                 received = upstream.recv(&mut buffer) => {
-                    self.reply(&buffer[..received?]).await?;
+                    let size = received?;
+                    self.reply(&buffer[..size]).await?;
+                    if let Some(connection) = entry { connection.download(size); }
                 }
                 () = &mut idle => return Ok(()),
             }
@@ -265,25 +314,28 @@ impl<S: DatagramSession> Flow<S> {
     }
 }
 
-async fn open(state: &State, selection: Selection, first: &[u8]) -> io::Result<udp::Session> {
-    let outbounds = &state.outbounds;
-    let outbound = outbounds
-        .index(Some(&selection.outbound))
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "route outbound disappeared"))?;
+async fn open<'a>(
+    outbounds: &Outbounds,
+    outbound: usize,
+    selection: &'a Selection,
+    first: &[u8],
+    trace: &RouteTrace,
+) -> io::Result<(udp::Session, &'a Destination)> {
     let mut error = io::Error::new(io::ErrorKind::NotFound, "no UDP route target");
     for target in &selection.targets {
-        let result = async {
-            let upstream = outbounds
-                .open_udp(outbound, target)
-                .await?
-                .connect()
-                .await?;
-            upstream.send(first).await?;
-            Ok(upstream)
-        }
-        .await;
+        let result = trace
+            .dial(async {
+                let upstream = outbounds
+                    .open_udp(outbound, target)
+                    .await?
+                    .connect()
+                    .await?;
+                upstream.send(first).await?;
+                Ok(upstream)
+            })
+            .await;
         match result {
-            Ok(upstream) => return Ok(upstream),
+            Ok(upstream) => return Ok((upstream, target)),
             Err(failed) => error = failed,
         }
     }

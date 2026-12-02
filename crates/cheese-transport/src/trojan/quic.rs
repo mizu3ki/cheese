@@ -44,20 +44,26 @@ impl Client {
     async fn open(&self, server: &Destination, opts: DialOptions) -> io::Result<Session> {
         let (stream, local) = self
             .carrier
-            .open(async |config| {
-                let targets = timeout(opts.socket_timeout, self.lower.targets(server)).await??;
-                crate::quic::race(targets, |target| {
-                    let config = config.clone();
-                    async move {
-                        let path =
-                            timeout(opts.socket_timeout, self.lower.open_datagram(&target, opts))
-                                .await??;
-                        crate::quic::connect(path, &config, &self.name, self.handshake_timeout)
-                            .await
-                    }
-                })
-                .await
-            })
+            .open(
+                crate::stream::route_revision().unwrap_or_default(),
+                async |config| {
+                    let targets =
+                        timeout(opts.socket_timeout, self.lower.targets(server)).await??;
+                    crate::quic::race(targets, |target| {
+                        let config = config.clone();
+                        async move {
+                            let path = timeout(
+                                opts.socket_timeout,
+                                self.lower.open_datagram(&target, opts),
+                            )
+                            .await??;
+                            crate::quic::connect(path, &config, &self.name, self.handshake_timeout)
+                                .await
+                        }
+                    })
+                    .await
+                },
+            )
             .await?;
         Ok(Session::from_stream(stream, local))
     }

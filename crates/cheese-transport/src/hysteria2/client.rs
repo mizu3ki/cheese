@@ -80,6 +80,7 @@ enum Carrier {
 }
 
 struct Link {
+    revision: u64,
     endpoint: Endpoint,
     conn: Connection,
     _h3: SendRequest,
@@ -149,10 +150,7 @@ impl Client {
         opts: DialOptions,
     ) -> io::Result<Arc<Link>> {
         let mut slot = timeout(opts.handshake_timeout, self.link.lock()).await?;
-        if let Some(link) = slot
-            .as_ref()
-            .filter(|link| link.conn.close_reason().is_none())
-        {
+        if let Some(link) = slot.as_ref().filter(|link| link.current()) {
             return Ok(link.clone());
         }
         let budget = opts
@@ -250,7 +248,7 @@ impl Client {
         if let Some(link) = timeout(budget, self.link.lock())
             .await?
             .as_ref()
-            .filter(|link| link.conn.close_reason().is_none())
+            .filter(|link| link.current())
         {
             return Ok(link.clone());
         }
@@ -269,10 +267,7 @@ impl Client {
         };
         let deadline = tokio::time::Instant::now() + budget;
         let mut slot = tokio::time::timeout_at(deadline, self.link.lock()).await?;
-        if let Some(link) = slot
-            .as_ref()
-            .filter(|link| link.conn.close_reason().is_none())
-        {
+        if let Some(link) = slot.as_ref().filter(|link| link.current()) {
             return Ok(link.clone());
         }
         let link = Arc::new(tokio::time::timeout_at(deadline, self.authenticate(carrier)).await??);
@@ -336,6 +331,7 @@ impl Client {
         let sessions = UdpChannels::default();
         let receiver = tokio::spawn(receive(conn.clone(), sessions.clone()));
         Ok(Link {
+            revision: crate::stream::route_revision().unwrap_or_default(),
             endpoint,
             conn,
             _h3: sender,
@@ -420,6 +416,11 @@ async fn connect(
 }
 
 impl Link {
+    fn current(&self) -> bool {
+        self.revision == crate::stream::route_revision().unwrap_or_default()
+            && self.conn.close_reason().is_none()
+    }
+
     fn register(&self, sender: mpsc::Sender<packet::Packet>) -> u32 {
         let mut sessions = self.sessions.lock().unwrap();
         loop {

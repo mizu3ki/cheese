@@ -12,8 +12,8 @@ pub(super) fn check(config: &Config) -> Result<(), String> {
 
 pub(super) fn run(config: Config) -> Result<(), String> {
     let log = config.log_config().map_err(|error| error.to_string())?;
-    let dispatch =
-        logging::dispatch(&log).map_err(|error| format!("initialize logging: {error}"))?;
+    let (dispatch, events) = logging::dispatch_with_events(&log)
+        .map_err(|error| format!("initialize logging: {error}"))?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -22,6 +22,7 @@ pub(super) fn run(config: Config) -> Result<(), String> {
         runtime.block_on(async {
             let shutdown = shutdown_signal()?;
             let service = Service::bind(&config).await?;
+            service.set_log_events(events);
             service.run_until(shutdown).await
         })
     })

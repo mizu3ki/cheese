@@ -26,8 +26,31 @@ impl Access {
 pub(super) struct Outbound {
     pub(super) policy: Policy,
     pub(super) direct: bool,
+    pub(super) display: &'static str,
+    pub(super) group: Option<Arc<super::group::Group>>,
+    pub(super) carrier: Carrier,
     socket: Arc<cheese_transport::socket::Options>,
     access: Access,
+}
+
+/// Network used by a protocol to reach its configured detour.
+pub(super) enum Carrier {
+    Stream,
+    Datagram,
+    Socks { native_udp: bool },
+}
+
+impl Carrier {
+    pub(super) fn networks(&self, network: Network) -> (Network, Option<Network>) {
+        match self {
+            Self::Stream => (Network::Tcp, None),
+            Self::Datagram => (Network::Udp, None),
+            Self::Socks { native_udp } if *native_udp && network == Network::Udp => {
+                (Network::Udp, Some(Network::Tcp))
+            }
+            Self::Socks { .. } => (Network::Tcp, None),
+        }
+    }
 }
 
 impl Outbound {
@@ -291,31 +314,62 @@ impl socks5::RelayResolver for Policy {
     }
 }
 
+pub(super) struct Assembly {
+    pub(super) detours: Vec<Option<usize>>,
+    pub(super) members: Vec<Vec<usize>>,
+    pub(super) order: Vec<usize>,
+    pub(super) dns: Option<Arc<DnsRuntime>>,
+    pub(super) clock: Option<Arc<dyn TimeProvider>>,
+    pub(super) default: usize,
+    pub(super) store: Option<Arc<Store>>,
+    pub(super) mode: Option<Mode>,
+}
+
 pub(super) fn assemble<D: Dialer + 'static>(
     configs: Vec<OutboundConfig>,
-    detours: &[Option<usize>],
-    order: Vec<usize>,
+    assembly: Assembly,
     dialer: Arc<D>,
-    dns: Option<Arc<DnsRuntime>>,
-    clock: Option<Arc<dyn TimeProvider>>,
 ) -> io::Result<Outbounds> {
+    let Assembly {
+        detours,
+        members,
+        order,
+        dns,
+        clock,
+        default,
+        store,
+        mode,
+    } = assembly;
     let graph = Arc::new(OnceLock::new());
     let mut entries: Vec<Option<Outbound>> = (0..configs.len()).map(|_| None).collect();
     let mut configs: Vec<_> = configs.into_iter().map(Some).collect();
-    for index in order {
+    for &index in &order {
         let config = configs[index]
             .take()
             .expect("dependency order visits each tag once");
-        let detour = detours[index].map(|i| entries[i].as_ref().expect("assembled detour"));
-        let entry = prepare(
-            config,
-            detour,
-            dialer.clone(),
-            dns.as_deref(),
-            graph.clone(),
-            clock.clone(),
-        )
-        .map_err(|e| io::Error::new(e.kind(), format!("outbounds[{index}]: {e}")))?;
+        let entry = if config.kind.group().is_some() {
+            let members = members[index]
+                .iter()
+                .map(|&index| {
+                    (
+                        index,
+                        entries[index].as_ref().expect("assembled group member"),
+                    )
+                })
+                .collect();
+            assemble_group(config, members, graph.clone(), store.as_deref())
+        } else {
+            let detour = detours[index].map(|i| entries[i].as_ref().expect("assembled detour"));
+            prepare(
+                config,
+                detour,
+                dialer.clone(),
+                dns.as_deref(),
+                graph.clone(),
+                clock.clone(),
+            )
+            .map_err(|e| io::Error::new(e.kind(), format!("outbounds[{index}]: {e}")))?
+        };
         entries[index] = Some(entry);
     }
     let direct = Arc::new(Direct {
@@ -333,12 +387,54 @@ pub(super) fn assemble<D: Dialer + 'static>(
         entries: entries.into_iter().map(Option::unwrap).collect(),
         dns,
         direct,
+        detours,
+        order,
+        history: Default::default(),
+        network_revision: Default::default(),
+        store,
+        mode,
+        default,
     }));
     graph.set(Arc::downgrade(&result.0)).expect("new graph");
     if let Some(dns) = &result.0.dns {
         dns.validate_networks(&result)?;
     }
     Ok(result)
+}
+
+fn assemble_group(
+    config: OutboundConfig,
+    members: Vec<(usize, &Outbound)>,
+    graph: Arc<OnceLock<Weak<Graph>>>,
+    store: Option<&Store>,
+) -> Outbound {
+    let saved = if matches!(config.kind, OutboundKind::Selector { .. }) {
+        store.and_then(|store| match store.load("selected", &config.tag) {
+            Ok(tag) => tag,
+            Err(error) => {
+                tracing::warn!(%error, tag = config.tag, "could not load group selection");
+                None
+            }
+        })
+    } else {
+        None
+    };
+    let (group, access) =
+        group::Group::build(&config.kind, members, graph.clone(), saved.as_deref());
+    Outbound {
+        policy: Policy {
+            tag: Some(config.tag),
+            resolver: None,
+            resolve_domains: false,
+            graph,
+        },
+        direct: false,
+        socket: Arc::new(config.socket),
+        group: Some(group),
+        carrier: Carrier::Stream,
+        display: config.kind.display_name(),
+        access,
+    }
 }
 
 fn prepare<D: Dialer + 'static>(
@@ -550,8 +646,28 @@ fn assemble_protocol<D: Dialer + 'static>(
         policy: &policy,
     };
     let socket = base.socket.clone();
+    let carrier = match &config.kind {
+        OutboundKind::Hysteria2 { .. } | OutboundKind::Tuic { .. } => Carrier::Datagram,
+        OutboundKind::Trojan { options, .. }
+            if matches!(options.transport, Some(cheese_v2ray::Transport::Quic)) =>
+        {
+            Carrier::Datagram
+        }
+        OutboundKind::Socks5 {
+            version,
+            udp_over_tcp,
+            ..
+        } => Carrier::Socks {
+            native_udp: *version == socks5::Version::V5 && udp_over_tcp.is_none(),
+        },
+        _ => Carrier::Stream,
+    };
+    let display = config.kind.display_name();
     let access = match config.kind {
         OutboundKind::Direct => Access::Both(base.clone(), base),
+        OutboundKind::Selector { .. } | OutboundKind::UrlTest { .. } => {
+            unreachable!("groups already assembled")
+        }
         OutboundKind::Tuic { server, options } => {
             let lower = layers.datagram()?;
             let client = options
@@ -594,6 +710,9 @@ fn assemble_protocol<D: Dialer + 'static>(
     Ok(Outbound {
         policy,
         direct,
+        display,
+        group: None,
+        carrier,
         socket,
         access,
     })

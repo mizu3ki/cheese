@@ -71,6 +71,29 @@ impl Store {
         Ok(())
     }
 
+    pub(super) fn clear(&self, ranges: &[ipnet::IpNet]) -> io::Result<()> {
+        let prefixes: Vec<_> = ranges.iter().map(|range| self.namespace(*range)).collect();
+        let transaction = self.database()?.begin_write().map_err(io::Error::other)?;
+        {
+            let mut table = transaction.open_table(MAPPINGS).map_err(io::Error::other)?;
+            for prefix in &prefixes {
+                let keys = table
+                    .range(prefix.as_str()..)
+                    .map_err(io::Error::other)?
+                    .map(|entry| entry.map(|(key, _)| key.value().to_owned()))
+                    .take_while(|result| {
+                        result.as_ref().map_or(true, |key| key.starts_with(prefix))
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(io::Error::other)?;
+                for key in keys {
+                    table.remove(key.as_str()).map_err(io::Error::other)?;
+                }
+            }
+        }
+        transaction.commit().map_err(io::Error::other)
+    }
+
     pub(super) fn save(
         &self,
         range: ipnet::IpNet,

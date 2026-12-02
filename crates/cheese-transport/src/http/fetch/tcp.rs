@@ -9,7 +9,7 @@ use std::{
 use futures_util::TryStreamExt;
 use http_body_util::{BodyDataStream, Empty};
 use hyper::{
-    Uri, Version,
+    Method, Uri, Version,
     body::{Body, Bytes},
 };
 use hyper_util::{
@@ -42,6 +42,16 @@ impl Client {
                 .pool_max_idle_per_host(2)
                 .build(Connector(dialer)),
         )
+    }
+
+    pub(super) async fn probe(&self, url: &Url) -> io::Result<()> {
+        let mut request = request(url, None, Empty::new())?;
+        *request.method_mut() = Method::HEAD;
+        self.0
+            .request(request)
+            .await
+            .map(drop)
+            .map_err(io::Error::other)
     }
 
     pub(super) async fn request(

@@ -22,6 +22,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 pub struct StreamIo {
     inner: Box<dyn Io>,
     read_ahead: Bytes,
+    _lease: Option<Box<dyn Send>>,
 }
 
 impl StreamIo {
@@ -30,7 +31,13 @@ impl StreamIo {
         Self {
             inner: Box::new(inner),
             read_ahead: Bytes::new(),
+            _lease: None,
         }
+    }
+
+    fn hold(mut self, lease: impl Send + 'static) -> Self {
+        self._lease = Some(Box::new(lease));
+        self
     }
 
     fn prepend_read_ahead(&mut self, bytes: Bytes) {

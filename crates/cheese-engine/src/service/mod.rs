@@ -1,5 +1,9 @@
 //! Proxy service driven by the Route rule program.
 
+mod connections;
+mod control;
+mod control_mode;
+mod control_store;
 mod fetch;
 mod inbound;
 mod ntp;
@@ -58,12 +62,15 @@ pub struct Service {
     state: Arc<State>,
     ntp: Option<ntp::Service>,
     rule_refresh: Option<cheese_rules::sources::Refresh>,
+    clash: Option<cheese_control::clash::Server>,
 }
 
 struct State {
     router: Router,
     outbounds: Arc<Outbounds>,
     inbound_detours: HashMap<Arc<str>, Arc<inbound::InboundSettings>>,
+    inbound_kinds: HashMap<String, &'static str>,
+    control: Option<control::Control>,
 }
 
 impl Service {
@@ -71,7 +78,8 @@ impl Service {
     pub async fn check(config: &Config) -> io::Result<()> {
         rule_sources::prepare(config).await?;
         config.compile_rules(RuleKind::Route).map_err(invalid)?;
-        Outbounds::new(config.outbounds().to_vec(), Some(config))?;
+        let outbounds = Outbounds::new(config.outbounds().to_vec(), Some(config))?;
+        validate_clash(config, &outbounds)?;
         inbound_detour_indexes(config.inbounds())?;
         Ok(())
     }
@@ -96,7 +104,13 @@ impl Service {
         if let Some(ntp) = &mut ntp {
             ntp.bind(&outbounds)?;
         }
+        validate_clash(config, &outbounds)?;
         let rules = config.compile_rules(RuleKind::Route).map_err(invalid)?;
+        let inbound_kinds = options
+            .inbounds
+            .iter()
+            .map(|inbound| (inbound.tag.clone(), inbound.kind.name()))
+            .collect();
         let detours = inbound_detour_indexes(&options.inbounds)?;
         let mut inbounds = Vec::with_capacity(options.inbounds.len());
         for inbound in options.inbounds {
@@ -111,16 +125,39 @@ impl Service {
                     .ok_or_else(|| invalid("target inbound does not accept injected TCP streams"))
             })
             .collect::<io::Result<HashMap<_, _>>>()?;
+        let clash = match config.clash() {
+            Some(options) => cheese_control::clash::Server::bind(options.clone()).await?,
+            None => None,
+        };
         Ok(Self {
             inbounds,
             ntp,
+            clash,
             rule_refresh: rule_sources::refresh(config)?,
             state: Arc::new(State {
                 inbound_detours,
+                inbound_kinds,
+                control: control::Control::new(config),
                 router: Router::new(rules),
                 outbounds: Arc::new(outbounds),
             }),
         })
+    }
+
+    /// Returns the bound Clash API address, if the listener is enabled.
+    pub fn clash_local_addr(&self) -> io::Result<Option<SocketAddr>> {
+        self.clash
+            .as_ref()
+            .map(cheese_control::clash::Server::local_addr)
+            .transpose()
+    }
+
+    /// Exposes events from a logging dispatcher to connected Clash API clients.
+    #[cfg(feature = "logging")]
+    pub fn set_log_events(&self, logs: crate::logging::LogEvents) {
+        if let Some(control) = &self.state.control {
+            *control.logs.write().unwrap() = logs.sender;
+        }
     }
 
     /// Returns the address of the first configured inbound.
@@ -158,6 +195,13 @@ impl Service {
         for inbound in self.inbounds {
             listeners.spawn(inbound.run(Arc::clone(&self.state), signal.clone()));
         }
+        if let Some(clash) = self.clash {
+            let mut stopped = signal.clone();
+            listeners.spawn(clash.serve(self.state.clone(), async move {
+                let _ = stopped.changed().await;
+            }));
+        }
+        outbounds.start_groups(&mut listeners, signal.clone());
         outbounds.spawn_dns_services(&mut listeners, signal.clone());
         let refresh_rules = async {
             if let Some(refresh) = self.rule_refresh {
@@ -196,6 +240,22 @@ impl Service {
         outbounds.shutdown_dns().await;
         result
     }
+}
+
+fn validate_clash(config: &Config, outbounds: &Outbounds) -> io::Result<()> {
+    let Some(tag) = config
+        .clash()
+        .and_then(|options| options.external_ui_download_detour.as_deref())
+        .filter(|tag| !tag.is_empty())
+    else {
+        return Ok(());
+    };
+    let index = outbounds.index(Some(tag)).ok_or_else(|| {
+        invalid(format!(
+            "external_ui_download_detour: outbound {tag:?} not found"
+        ))
+    })?;
+    outbounds.require_network(index, Network::Tcp)
 }
 
 fn inbound_detour_indexes(
@@ -246,6 +306,20 @@ fn inbound_detour_indexes(
 }
 
 impl State {
+    fn inbound_kind(&self, tag: &str) -> &'static str {
+        self.inbound_kinds.get(tag).copied().unwrap_or("inbound")
+    }
+
+    fn register(
+        &self,
+        flow: connections::Flow<'_>,
+        chains: Vec<String>,
+    ) -> Option<connections::Registration> {
+        self.control
+            .as_ref()
+            .map(|control| flow.register(&control.connections, chains))
+    }
+
     async fn connect(
         self: &Arc<Self>,
         inbound_tag: &str,
@@ -337,10 +411,26 @@ impl State {
             .outbounds
             .index(Some(&selection.outbound))
             .ok_or(ConnectError::Unavailable)?;
+        let trace = self.outbounds.trace(outbound, Network::Tcp);
         let mut error = io::Error::new(io::ErrorKind::NotFound, "no route target");
         for target in &selection.targets {
-            match self.outbounds.connect_tcp(outbound, target).await {
-                Ok(session) => return Ok(session),
+            match trace
+                .dial(self.outbounds.connect_tcp(outbound, target))
+                .await
+            {
+                Ok(session) => {
+                    let flow = connections::Flow {
+                        inbound: inbound_tag,
+                        inbound_kind: self.inbound_kind(inbound_tag),
+                        network: Network::Tcp,
+                        peer,
+                        requested: &request.destination,
+                        target,
+                        selection: &selection,
+                    };
+                    let entry = self.register(flow, trace.chains);
+                    return Ok(connections::track_stream(session, entry, trace.tokens));
+                }
                 Err(failed) => error = failed,
             }
         }
