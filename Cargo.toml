@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/cheese",
     "crates/cheese-box",
     "crates/cheese-dns",
     "crates/cheese-engine",

@@ -274,6 +274,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "cheese"
+version = "0.0.1"
+
+[[package]]
 name = "cheese-box"
 version = "0.1.0"
 dependencies = [

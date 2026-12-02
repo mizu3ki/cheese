@@ -1,0 +1,12 @@
+[package]
+name = "cheese"
+version = "0.0.1"
+edition = "2024"
+description = "Placeholder for the Cheese Box proxy and DNS library"
+license = "MIT-0"
+readme = "README.md"
+documentation = "https://docs.rs/cheese"
+include = ["/Cargo.toml", "/README.md", "/src/lib.rs"]
+
+[lints]
+workspace = true
