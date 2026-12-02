@@ -8,6 +8,9 @@ fmt-check:
 test:
     cargo test --workspace
 
+test-compat:
+    sh scripts/test-compat.sh
+
 cargo-check:
     cargo check --workspace --all-targets
 

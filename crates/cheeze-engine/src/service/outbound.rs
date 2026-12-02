@@ -605,6 +605,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn socks_over_a_stream_proxy_exposes_tcp_and_reports_why_udp_is_unavailable() {
+        let config = Config::parse(
+            r#"{"outbounds":[
+            {"type":"socks","tag":"exit","server":"127.0.0.1","server_port":1080,"detour":"entry"},
+            {"type":"http","tag":"entry","server":"127.0.0.1","server_port":8080}
+        ]}"#,
+        )
+        .unwrap();
+        let configs = crate::config::decode_outbounds(config.document()).unwrap();
+        let outbounds = Outbounds::new(configs, Some(&config)).unwrap();
+        let exit = outbounds.index(Some("exit")).unwrap();
+        assert!(outbounds.0.entries[exit].stream().is_ok());
+
+        let target = Destination::Ip(([127, 0, 0, 1], 53).into());
+        let Err(error) = outbounds.open_udp(exit, &target).await else {
+            panic!("expected UDP ASSOCIATE to require a native TCP control connection");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        assert!(error.to_string().contains("outbound \"exit\""), "{error}");
+        assert!(
+            error.to_string().contains("native TCP control connection"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
     async fn dials_the_chain_entry_or_the_direct_target() {
         let entry = SocketAddr::from(([127, 0, 0, 1], 4567));
         let target = SocketAddr::from(([127, 0, 0, 1], 9876));
