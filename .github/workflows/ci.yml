@@ -69,3 +69,38 @@ jobs:
       - name: Run compatibility tests
         # Some reference inbounds require the same preselected TCP and UDP port.
         run: cargo xtask test-compat -- --test-threads=1
+
+      - name: Build release executable
+        run: cargo build --locked --release -p cheese-box
+
+      - name: Package release for Linux and macOS
+        if: runner.os != 'Windows'
+        run: |
+          mkdir -p target/distribution
+          git archive --format=tar.gz --output=target/cheese-box-source.tar.gz HEAD
+          # Keep the executable bit when GitHub wraps the artifact in a ZIP.
+          tar -czf "target/distribution/cheese-box-${{ matrix.target }}.tar.gz" \
+            LICENSE -C "$PWD/target" cheese-box-source.tar.gz \
+            -C "$PWD/target/release" cheese-box
+
+      - name: Package release for Windows
+        if: runner.os == 'Windows'
+        run: |
+          $distribution = 'target/distribution'
+          New-Item -ItemType Directory -Force $distribution | Out-Null
+          Copy-Item -Path 'target/release/cheese-box.exe', 'LICENSE' -Destination $distribution
+          Copy-Item 'crates/cheese-tun/vendor/wintun-0.14.1/LICENSE.txt' "$distribution/Wintun-LICENSE.txt"
+          if ($env:RUNNER_ARCH -eq 'X64') {
+            Copy-Item 'crates/cheese-tun/vendor/windivert-2.2.2-A/LICENSE' "$distribution/WinDivert-LICENSE.txt"
+            # This commit is the source for the embedded WinDivert v2.2.2 release.
+            Invoke-WebRequest -Uri 'https://codeload.github.com/basil00/WinDivert/tar.gz/1789526ecfb9ff5397c94f9f54c1a3dc2fb60440' `
+              -OutFile "$distribution/WinDivert-2.2.2-source.tar.gz"
+          }
+          git archive --format=tar.gz --output="$distribution/cheese-box-source.tar.gz" HEAD
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cheese-box-${{ matrix.target }}
+          path: target/distribution/
+          if-no-files-found: error

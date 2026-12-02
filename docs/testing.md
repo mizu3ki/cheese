@@ -21,6 +21,10 @@ The three tools can be overridden with `SING_BOX_BIN`, `MIHOMO_BIN`, and `V2RAY_
 
 The TLS certificates and leaf private keys in `crates/cheese-box/tests/support/tls/` are public test fixtures for local servers.
 
+## CI release builds
+
+After the tests pass for a target, CI builds `cheese-box` with Cargo's release profile and uploads `cheese-box-<target>` to the workflow run's Artifacts section. Linux, macOS, and Windows each have AMD64 and ARM64 builds. Each artifact includes the source for the checked-out commit and the license. The Linux and macOS bundles use a `.tar.gz` to preserve the executable bit. On Windows, run `cheese-box.exe` from the extracted artifact.
+
 ## Windows single-executable builds
 
 The Windows AMD64 and ARM64 MSVC builds embed the official Wintun 0.14.1 DLL via `tun-rs`. To verify a build, copy only `cheese-box.exe` to a fresh directory and run a TUN configuration as Administrator. Check that the adapter appears and passes TCP and UDP traffic over a route through TUN.
