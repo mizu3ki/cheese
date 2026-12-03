@@ -1,5 +1,6 @@
 //! Hysteria 2 TCP and UDP proxying over QUIC.
 
+mod chrome_parrot;
 mod client;
 mod congestion;
 mod obfs;

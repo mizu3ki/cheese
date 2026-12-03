@@ -144,6 +144,7 @@ pub(in crate::config) struct ClientInput {
     cipher_suites: Option<OneOrMany<CipherSuite>>,
     curve_preferences: Option<OneOrMany<KeyExchange>>,
     ech: Option<ClientEch>,
+    utls: Option<ClientUtls>,
     certificate: Option<OneOrMany<String>>,
     certificate_path: Option<PathBuf>,
     certificate_sha256: Option<OneOrMany<String>>,
@@ -173,6 +174,19 @@ impl ClientInput {
         path: &str,
     ) -> DecodeResult<cheese_tls::CryptoOptions> {
         let mut crypto = crypto(self.cipher_suites.take(), self.curve_preferences.take());
+        crypto.utls = self
+            .utls
+            .take()
+            .filter(|utls| utls.enabled.unwrap_or_default())
+            .map(|utls| {
+                let fingerprint = utls.fingerprint.as_deref().unwrap_or_default();
+                cheese_tls::UtlsFingerprint::named(fingerprint).ok_or_else(|| {
+                    invalid(format!(
+                        "{path}.tls.utls.fingerprint: unsupported fingerprint {fingerprint:?}"
+                    ))
+                })
+            })
+            .transpose()?;
         if let Some(ech) = self
             .ech
             .take()
@@ -195,6 +209,19 @@ impl ClientInput {
                     }
                 },
             );
+        }
+        Ok(crypto)
+    }
+
+    pub(in crate::config) fn quic_crypto(
+        &mut self,
+        path: &str,
+    ) -> DecodeResult<cheese_tls::CryptoOptions> {
+        let crypto = self.crypto(path)?;
+        if crypto.utls.is_some() {
+            return Err(invalid(format!(
+                "{path}.tls.utls: browser presets require stream TLS"
+            )));
         }
         Ok(crypto)
     }
@@ -272,6 +299,13 @@ struct ClientEch {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClientUtls {
+    enabled: Option<bool>,
+    fingerprint: Option<String>,
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 enum CipherSuite {
     #[serde(rename = "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256")]
@@ -335,7 +369,7 @@ fn crypto(
     cheese_tls::CryptoOptions {
         cipher_suites,
         key_exchange,
-        ech: None,
+        ..Default::default()
     }
 }
 

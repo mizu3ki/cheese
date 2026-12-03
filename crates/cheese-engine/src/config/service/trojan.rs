@@ -386,7 +386,11 @@ impl OutboundInput {
                     insecure: tls.insecure.unwrap_or_default(),
                     disable_sni: tls.disable_sni.unwrap_or_default(),
                     handshake_timeout: tls.handshake_timeout(path)?,
-                    crypto: tls.crypto(path)?,
+                    crypto: if matches!(transport, Some(Transport::Quic)) {
+                        tls.quic_crypto(path)?
+                    } else {
+                        tls.crypto(path)?
+                    },
                     pins,
                     alpn: alpn(tls.alpn, path)?,
                     versions: versions(

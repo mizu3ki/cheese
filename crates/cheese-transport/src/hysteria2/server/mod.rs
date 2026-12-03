@@ -102,7 +102,13 @@ impl Server {
         } else {
             (None, super::socket::direct(socket)?)
         };
-        let endpoint = super::socket::endpoint(socket, Some(config), options.obfs.clone(), None)?;
+        let endpoint = super::socket::endpoint(
+            socket,
+            Default::default(),
+            Some(config),
+            options.obfs.clone(),
+            None,
+        )?;
         Ok(Self {
             endpoint,
             options: Arc::new(options),

@@ -452,7 +452,7 @@ impl ServerOptions {
         let secure: Option<SecureFactory> = if matches!(protocol, Protocol::Tcp | Protocol::Udp) {
             None
         } else {
-            let tls = self.secure(&target, &path)?;
+            let tls = self.secure(&target, &path, protocol)?;
             Some(Arc::new(move |clock| tls.build(clock)))
         };
         Ok(DnsServer::Remote(Box::new(RemoteDns {
@@ -466,7 +466,12 @@ impl ServerOptions {
         })))
     }
 
-    fn secure(self, target: &Destination, context: &str) -> DecodeResult<SecureDns> {
+    fn secure(
+        self,
+        target: &Destination,
+        context: &str,
+        protocol: Protocol,
+    ) -> DecodeResult<SecureDns> {
         let (host, authority) = match target {
             Destination::Ip(address) => (address.ip().to_string(), address.to_string()),
             Destination::Domain(host, port) => (host.clone(), format!("{host}:{port}")),
@@ -478,7 +483,11 @@ impl ServerOptions {
         let (certificate, pins) = tls.trust(context)?;
         let client_identity = tls.client_identity(context)?;
         let handshake_timeout = tls.handshake_timeout(context)?;
-        let crypto = tls.crypto(context)?;
+        let crypto = if matches!(protocol, Protocol::Quic | Protocol::H3) {
+            tls.quic_crypto(context)?
+        } else {
+            tls.crypto(context)?
+        };
         let name = present(tls.server_name).unwrap_or(host);
         let path = OneOrMany::into_vec(self.path)
             .into_iter()

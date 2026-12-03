@@ -273,7 +273,7 @@ impl OutboundInput {
                 handshake_timeout: tls.handshake_timeout(path)?,
                 certificate,
                 client_identity: tls.client_identity(path)?,
-                crypto: tls.crypto(path)?,
+                crypto: tls.quic_crypto(path)?,
                 insecure: tls.insecure.unwrap_or_default(),
                 disable_sni: tls.disable_sni.unwrap_or_default(),
                 pins,

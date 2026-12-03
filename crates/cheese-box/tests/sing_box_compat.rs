@@ -71,6 +71,42 @@ struct Question {
     kind: u16,
 }
 
+#[tokio::test]
+async fn trojan_utls_presets_connect_to_sing_box() {
+    let reference = sing_box();
+    let work = tempfile::tempdir().unwrap();
+    let server = Server::start(&reference, work.path(), "utls", &[trojan_inbound("hop-a")]).await;
+    for (label, utls) in [
+        ("default", json!({"enabled": true})),
+        (
+            "firefox",
+            json!({"enabled": true, "fingerprint": "firefox"}),
+        ),
+    ] {
+        let origin = Origin::start().await;
+        let mut outbound = trojan_outbound("hop-a", server.address("hop-a"));
+        outbound["tls"]["utls"] = utls;
+        let config = json!({"outbounds":[outbound]});
+        let result = fetch(
+            Command::new(CHEESE_BOX),
+            work.path(),
+            label,
+            &config,
+            Some("hop-a"),
+            &origin.url("127.0.0.1"),
+        )
+        .await;
+        assert!(
+            result.status.success(),
+            "{label}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(result.stdout, BODY, "{label}");
+        origin.served().await;
+    }
+    server.stop().await;
+}
+
 struct Resolver {
     address: SocketAddr,
     questions: Arc<Mutex<Vec<Question>>>,

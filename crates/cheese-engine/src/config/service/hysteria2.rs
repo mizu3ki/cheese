@@ -26,6 +26,8 @@ pub struct Hysteria2Outbound {
     pub bandwidth: Bandwidth,
     /// QUIC connection and transport limits.
     pub quic: QuicOptions,
+    /// Use the Chrome QUIC handshake for this outbound.
+    pub chrome_parrot: bool,
     /// Optional packet obfuscation, which must match the server settings.
     pub obfs: Option<Obfuscation>,
     /// Optional rotation of the server's UDP destination port.
@@ -283,9 +285,6 @@ impl OutboundInput {
             path,
         )?;
         let (certificate, pins) = tls.trust(path)?;
-        if self.disable_chrome_parrot == Some(false) {
-            tracing::debug!("Hysteria 2 uses native Quinn Initial packets");
-        }
         let realm = self
             .realm
             .map(|realm| realm.build(&format!("{path}.realm")))
@@ -333,13 +332,14 @@ impl OutboundInput {
                 network: network_value(self.network),
                 bandwidth,
                 quic,
+                chrome_parrot: !self.disable_chrome_parrot.unwrap_or_default(),
                 obfs,
                 hopping,
                 realm,
                 tls: Hysteria2ClientTls {
                     server_name: crate::config::input::present(tls.server_name.take()),
                     handshake_timeout: tls.handshake_timeout(path)?,
-                    crypto: tls.crypto(path)?,
+                    crypto: tls.quic_crypto(path)?,
                     certificate,
                     client_identity: tls.client_identity(path)?,
                     insecure: tls.insecure.unwrap_or_default(),

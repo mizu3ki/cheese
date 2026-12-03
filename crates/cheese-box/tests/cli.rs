@@ -391,6 +391,47 @@ async fn dns_rules_use_preferred_hosts_and_local_neighbor_names() {
 }
 
 #[tokio::test]
+async fn hysteria2_chrome_parrot_selects_the_initial_packet_format() {
+    use support::{DEADLINE, LOOPBACK, quic_outbound};
+    use tokio::{net::UdpSocket, time::timeout};
+
+    let work = tempfile::tempdir().unwrap();
+    for (label, disable, expected_size, expected_source_id_len) in [
+        ("default", None, 1250, 0),
+        ("enabled", Some(false), 1250, 0),
+        ("disabled", Some(true), 1200, 8),
+    ] {
+        let peer = UdpSocket::bind(LOOPBACK).await.unwrap();
+        let mut outbound = quic_outbound("hysteria2", peer.local_addr().unwrap());
+        if let Some(disable) = disable {
+            outbound["disable_chrome_parrot"] = json!(disable);
+        }
+        let config = json!({"outbounds":[outbound]});
+        let request = fetch(
+            Command::new(CHEESE_BOX),
+            work.path(),
+            label,
+            &config,
+            Some("quic-out"),
+            "http://127.0.0.1:1/",
+        );
+        tokio::pin!(request);
+        let mut datagram = [0; 1500];
+        let size = tokio::select! {
+            output = &mut request => panic!("{label}: fetch exited before sending QUIC: {output:?}"),
+            received = timeout(DEADLINE, peer.recv_from(&mut datagram)) => received.unwrap().unwrap().0,
+        };
+        assert_eq!(size, expected_size, "{label}");
+        let destination_id_len = usize::from(datagram[5]);
+        assert_eq!(
+            datagram[6 + destination_id_len],
+            expected_source_id_len,
+            "{label}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn quic_inbounds_release_live_streams_associations_and_listeners_on_shutdown() {
     use tokio::{task::LocalSet, time::timeout};
 

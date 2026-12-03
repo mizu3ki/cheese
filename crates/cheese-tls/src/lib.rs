@@ -1,6 +1,9 @@
 //! Certificate configuration and TLS handshakes over existing byte streams.
 
 mod key_exchange;
+mod utls;
+pub use utls::Fingerprint as UtlsFingerprint;
+pub use utls::quic::configure_chrome_quic;
 mod verify;
 
 use std::{
@@ -116,6 +119,8 @@ pub struct CryptoOptions {
     pub key_exchange: Vec<NamedGroup>,
     /// Optional client ECH configuration list. ECH requires TLS 1.3.
     pub ech: Option<EchConfig>,
+    /// Optional uTLS-style ClientHello profile for stream TLS.
+    pub utls: Option<UtlsFingerprint>,
 }
 
 /// Source of a PEM-encoded ECH configuration list for a TLS client.
@@ -244,6 +249,20 @@ pub fn client_config_with_crypto(
             "certificate pins conflict with custom certificate roots",
         ));
     }
+    let versions = if let Some(fingerprint) = crypto.utls {
+        if crypto.ech.is_some()
+            || !crypto.key_exchange.is_empty()
+            || !crypto.cipher_suites.is_empty()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "uTLS presets cannot be combined with explicit ECH, curve preferences or cipher suites",
+            ));
+        }
+        fingerprint.versions(versions)?
+    } else {
+        versions
+    };
     let provider = crypto.provider()?;
     let builder = match clock {
         Some(clock) => ClientConfig::builder_with_details(provider.clone(), clock),
@@ -261,35 +280,40 @@ pub fn client_config_with_crypto(
         builder.with_protocol_versions(versions.protocols())
     }
     .map_err(io::Error::other)?;
-    if insecure || !pins.is_empty() {
-        return Ok(builder
+    let mut config = if insecure || !pins.is_empty() {
+        builder
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(verify::Custom { provider, pins }))
-            .with_no_client_auth());
-    }
-    let roots = match certificate {
-        Some(pem) => {
-            let mut roots = RootCertStore::empty();
-            for cert in certificates(pem)? {
+            .with_no_client_auth()
+    } else {
+        let roots = match certificate {
+            Some(pem) => {
+                let mut roots = RootCertStore::empty();
+                for cert in certificates(pem)? {
+                    roots
+                        .add(cert)
+                        .map_err(|error| pem.context(io::Error::other(error)))?;
+                }
                 roots
-                    .add(cert)
-                    .map_err(|error| pem.context(io::Error::other(error)))?;
             }
-            roots
-        }
-        None => {
-            let native = rustls_native_certs::load_native_certs();
-            let mut roots = RootCertStore::empty();
-            roots.add_parsable_certificates(native.certs);
-            if roots.is_empty() {
-                return Err(io::Error::other(
-                    "no usable certificates in the system trust store",
-                ));
+            None => {
+                let native = rustls_native_certs::load_native_certs();
+                let mut roots = RootCertStore::empty();
+                roots.add_parsable_certificates(native.certs);
+                if roots.is_empty() {
+                    return Err(io::Error::other(
+                        "no usable certificates in the system trust store",
+                    ));
+                }
+                roots
             }
-            roots
-        }
+        };
+        builder.with_root_certificates(roots).with_no_client_auth()
     };
-    Ok(builder.with_root_certificates(roots).with_no_client_auth())
+    if let Some(fingerprint) = crypto.utls {
+        fingerprint.apply(&mut config);
+    }
+    Ok(config)
 }
 
 /// Builds a TLS server configuration from a PEM certificate chain and private-key file.

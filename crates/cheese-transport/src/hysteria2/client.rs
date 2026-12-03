@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    future::poll_fn,
     io,
     net::SocketAddr,
     pin::Pin,
@@ -13,7 +14,8 @@ use std::{
 
 use bytes::Bytes;
 use hyper::{Request, header::HeaderValue};
-use quinn::{Connection, Endpoint, crypto::rustls::QuicClientConfig};
+use quinn::{ClientFlight, Connection, Endpoint, EndpointConfig, crypto::rustls::QuicClientConfig};
+use quinn_proto::{ConnectionIdGenerator, RandomConnectionIdGenerator};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     sync::{Mutex as AsyncMutex, mpsc},
@@ -31,7 +33,7 @@ use crate::{
 
 use super::{
     ALPN, AUTH, AUTH_OK, AUTH_URL, BANDWIDTH, Bandwidth, Obfuscation, PortHopping, QuicOptions,
-    UDP, invalid, packet, wire,
+    UDP, chrome_parrot, invalid, packet, wire,
 };
 
 /// Settings for authenticating and reaching a Hysteria 2 server over QUIC.
@@ -48,6 +50,8 @@ pub struct ClientOptions {
     pub bandwidth: Bandwidth,
     /// QUIC connection and transport limits.
     pub quic: QuicOptions,
+    /// Use the Chrome QUIC handshake for this client.
+    pub chrome_parrot: bool,
     /// Optional packet obfuscation, which must match the server settings.
     pub obfs: Option<Obfuscation>,
     /// Optional rotation of the server's UDP destination port.
@@ -61,6 +65,8 @@ pub struct Client {
     server: Destination,
     lower: Arc<dyn DatagramDialer>,
     config: quinn::ClientConfig,
+    ipv6_config: Option<quinn::ClientConfig>,
+    endpoint_config: EndpointConfig,
     server_name: String,
     handshake_timeout: Option<Duration>,
     password: HeaderValue,
@@ -76,7 +82,13 @@ type UdpChannels = Arc<Mutex<HashMap<u32, mpsc::Sender<packet::Packet>>>>;
 
 enum Carrier {
     Path(udp::DatagramPath),
-    Connected((Endpoint, Connection)),
+    Connected(Connected),
+}
+
+struct Connected {
+    endpoint: Endpoint,
+    conn: Connection,
+    flight: Option<ClientFlight>,
 }
 
 struct Link {
@@ -108,19 +120,41 @@ impl Client {
             password,
             bandwidth,
             quic,
+            chrome_parrot,
             obfs,
             hopping,
         } = options;
         tls.alpn_protocols = vec![ALPN.to_vec()];
+        if chrome_parrot {
+            cheese_tls::configure_chrome_quic(&mut tls);
+        }
         let mut config =
             quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).map_err(invalid)?));
-        config.transport_config(Arc::new(quic.transport()?));
+        let mut endpoint_config = EndpointConfig::default();
+        let ipv6_config = if chrome_parrot {
+            endpoint_config.cid_generator(|| Box::new(RandomConnectionIdGenerator::new(0)));
+            endpoint_config
+                .max_udp_payload_size(1472)
+                .map_err(invalid)?;
+            config.initial_dst_cid_provider(Arc::new(|| {
+                RandomConnectionIdGenerator::new(8).generate_cid()
+            }));
+            let mut ipv6 = config.clone();
+            config.transport_config(Arc::new(chrome_parrot::transport(&quic, false)?));
+            ipv6.transport_config(Arc::new(chrome_parrot::transport(&quic, true)?));
+            Some(ipv6)
+        } else {
+            config.transport_config(Arc::new(quic.transport()?));
+            None
+        };
         let mut password = HeaderValue::from_str(&password).map_err(invalid)?;
         password.set_sensitive(true);
         Ok(Self {
             server,
             lower,
             config,
+            ipv6_config,
+            endpoint_config,
             server_name,
             handshake_timeout,
             password,
@@ -158,13 +192,20 @@ impl Client {
             .max(self.handshake_timeout.unwrap_or_default());
         let link = timeout(budget, async {
             let (socket, peer, mapping) = realm.connect(&*self.lower, opts).await?;
-            let endpoint = super::socket::endpoint(socket, None, self.obfs.clone(), None)?;
+            let endpoint = super::socket::endpoint(
+                socket,
+                self.endpoint_config.clone(),
+                None,
+                self.obfs.clone(),
+                None,
+            )?;
             let pair = connect(
                 endpoint,
-                self.config.clone(),
+                self.config_for(peer),
                 peer,
                 &self.server_name,
                 self.handshake_timeout,
+                self.ipv6_config.is_some(),
             )
             .await?;
             let mut link = self.authenticate(Carrier::Connected(pair)).await?;
@@ -276,10 +317,44 @@ impl Client {
     }
 
     async fn authenticate(&self, carrier: Carrier) -> io::Result<Link> {
-        let (endpoint, conn) = match carrier {
+        let Connected {
+            endpoint,
+            conn,
+            mut flight,
+        } = match carrier {
             Carrier::Path(path) => self.connect(path).await?,
             Carrier::Connected(connection) => connection,
         };
+        let authenticate = self.authenticate_connected(endpoint, conn);
+        if flight.is_none() {
+            return authenticate.await;
+        }
+        // In loopback captures both clients sent HTTP/3 data before HANDSHAKE_DONE.
+        // h3 sent a 32-byte SETTINGS payload with GREASE and a max field section
+        // size of 2^62 - 1. sing-box 1.14.6 sent 5 bytes with only a 10 MiB max
+        // field section size. Our first STREAM packet bundled the control stream,
+        // both QPACK streams, and the request. The reference sent the control
+        // stream, the request, or both in its first STREAM packet.
+        //
+        // Let the endpoint dispatch the rest of the peer's flight before
+        // releasing our own. In particular, a first spare CID can follow Finished.
+        tokio::task::yield_now().await;
+        let mut authenticate = std::pin::pin!(authenticate);
+        poll_fn(|cx| {
+            let result = authenticate.as_mut().poll(cx);
+            // Give HTTP/3 one poll to queue its initial writes, then release
+            // the flight so authentication can receive a response.
+            drop(flight.take());
+            result
+        })
+        .await
+    }
+
+    async fn authenticate_connected(
+        &self,
+        endpoint: Endpoint,
+        conn: Connection,
+    ) -> io::Result<Link> {
         let (mut driver, mut sender) = h3::client::new(h3_quinn::Connection::new(conn.clone()))
             .await
             .map_err(io::Error::other)?;
@@ -344,21 +419,38 @@ impl Client {
         })
     }
 
-    async fn connect(&self, path: udp::DatagramPath) -> io::Result<(Endpoint, Connection)> {
+    async fn connect(&self, path: udp::DatagramPath) -> io::Result<Connected> {
         match ClientPath::from_outbound(path, self.hopping.is_some())? {
             ClientPath::Direct(addresses, options) => self.connect_direct(addresses, options).await,
             ClientPath::Proxied { socket, remote } => {
                 let hopping = self.hopping.clone().map(|ports| (remote, ports));
-                let endpoint = super::socket::endpoint(socket, None, self.obfs.clone(), hopping)?;
+                let endpoint = super::socket::endpoint(
+                    socket,
+                    self.endpoint_config.clone(),
+                    None,
+                    self.obfs.clone(),
+                    hopping,
+                )?;
                 connect(
                     endpoint,
-                    self.config.clone(),
+                    self.config_for(remote),
                     remote,
                     &self.server_name,
                     self.handshake_timeout,
+                    self.ipv6_config.is_some(),
                 )
                 .await
             }
+        }
+    }
+
+    fn config_for(&self, remote: SocketAddr) -> quinn::ClientConfig {
+        if remote.is_ipv6()
+            && let Some(config) = &self.ipv6_config
+        {
+            config.clone()
+        } else {
+            self.config.clone()
         }
     }
 
@@ -366,21 +458,32 @@ impl Client {
         &self,
         addresses: Vec<SocketAddr>,
         options: Arc<crate::socket::Options>,
-    ) -> io::Result<(Endpoint, Connection)> {
+    ) -> io::Result<Connected> {
         let mut attempts = JoinSet::new();
         for remote in addresses {
-            let config = self.config.clone();
+            let config = self.config_for(remote);
+            let endpoint_config = self.endpoint_config.clone();
             let name = self.server_name.clone();
             let obfs = self.obfs.clone();
             let hopping = self.hopping.clone().map(|ports| (remote, ports));
             let options = options.clone();
             let handshake_timeout = self.handshake_timeout;
+            let defer_client_flight = self.ipv6_config.is_some();
             attempts.spawn(async move {
                 let socket = super::socket::direct(
                     options.bind_std_udp_to(options.source_address(remote), remote)?,
                 )?;
-                let endpoint = super::socket::endpoint(socket, None, obfs, hopping)?;
-                connect(endpoint, config, remote, &name, handshake_timeout).await
+                let endpoint =
+                    super::socket::endpoint(socket, endpoint_config, None, obfs, hopping)?;
+                connect(
+                    endpoint,
+                    config,
+                    remote,
+                    &name,
+                    handshake_timeout,
+                    defer_client_flight,
+                )
+                .await
             });
         }
         let mut error = io::Error::new(
@@ -403,16 +506,22 @@ async fn connect(
     remote: SocketAddr,
     server_name: &str,
     handshake_timeout: Option<Duration>,
-) -> io::Result<(Endpoint, Connection)> {
+    defer_client_flight: bool,
+) -> io::Result<Connected> {
     let connecting = endpoint
         .connect_with(config, remote, server_name)
         .map_err(io::Error::other)?;
+    let flight = defer_client_flight.then(|| connecting.defer_client_flight());
     let conn = match handshake_timeout {
         Some(duration) => timeout(duration, connecting).await?,
         None => connecting.await,
     }
     .map_err(io::Error::other)?;
-    Ok((endpoint, conn))
+    Ok(Connected {
+        endpoint,
+        conn,
+        flight,
+    })
 }
 
 impl Link {

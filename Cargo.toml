@@ -17,7 +17,14 @@ members = [
     "crates/cheese-v2ray",
     "xtask",
 ]
+exclude = ["crates/quinn", "crates/rustls"]
 resolver = "3"
+
+[patch.crates-io]
+quinn = { path = "crates/quinn/quinn" }
+quinn-proto = { path = "crates/quinn/quinn-proto" }
+quinn-udp = { path = "crates/quinn/quinn-udp" }
+rustls = { path = "crates/rustls/rustls" }
 
 [workspace.package]
 license = "GPL-3.0-only"

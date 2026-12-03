@@ -13,6 +13,8 @@ Set `SING_BOX_BIN` to an existing sing-box `v1.14.6` executable to use a specifi
 
 The TUIC test covers TCP and both UDP relay modes in each direction, including overlapping associations and 4 KiB datagrams. The Hysteria 2 test covers TCP and UDP with Salamander enabled in both directions. Run only the TUIC cases with `cargo xtask test-compat tuic`.
 
+The Hysteria 2 CLI test checks the Initial datagram sent when `disable_chrome_parrot` is omitted or set to either Boolean value. The uTLS tests cover authenticated handshakes for the stream TLS presets and check the default and Firefox presets through a Trojan outbound.
+
 The Shadowsocks cases cover TCP and native UDP with each AEAD and Shadowsocks 2022 method and `none`, classic and SIP023 multi-user authentication, SIP023 relay chains, the SIP003 V2Ray QUIC carrier, UDP-over-TCP v1 and v2, and h2mux, smux, and yamux. Run them with `cargo xtask test-compat shadowsocks_`.
 
 Mihomo serves the eight legacy stream ciphers over TCP and native UDP, plus simple-obfs HTTP and TLS over TCP and UDP-over-TCP. The standalone V2Ray plugin serves WebSocket, WebSocket with VMess mux, and WebSocket over TLS. Each variant carries TCP and UDP-over-TCP.

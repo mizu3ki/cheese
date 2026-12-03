@@ -73,6 +73,7 @@ fn hysteria_client_options(
         password: options.password.clone(),
         bandwidth: options.bandwidth,
         quic: options.quic.clone(),
+        chrome_parrot: options.chrome_parrot,
         obfs: options.obfs.clone(),
         hopping: options.hopping.clone(),
     })

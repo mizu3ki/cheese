@@ -96,6 +96,7 @@ pub(super) fn direct(socket: std::net::UdpSocket) -> io::Result<Arc<dyn AsyncUdp
 
 pub(super) fn endpoint(
     socket: Arc<dyn AsyncUdpSocket>,
+    config: quinn::EndpointConfig,
     server: Option<quinn::ServerConfig>,
     obfs: Option<Obfuscation>,
     hopping: Option<(SocketAddr, PortHopping)>,
@@ -131,7 +132,7 @@ pub(super) fn endpoint(
             }),
         })
     };
-    Endpoint::new_with_abstract_socket(Default::default(), server, socket, Arc::new(TokioRuntime))
+    Endpoint::new_with_abstract_socket(config, server, socket, Arc::new(TokioRuntime))
 }
 
 struct FragmentBatch {
