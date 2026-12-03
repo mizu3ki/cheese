@@ -1,4 +1,10 @@
 //! Composable outbound byte streams.
+//!
+//! In a TCP → TLS → proxy chain, the proxy asks its lower TLS dialer for a
+//! stream to the proxy server. The TLS dialer opens TCP to that server and
+//! authenticates it. The proxy handshake then carries the final destination.
+//! This keeps the certificate identity tied to the current TLS peer and gives
+//! the caller control over how each proxy server is reached.
 use crate::tcp::{Destination, Session};
 use std::{future::Future, io, pin::Pin, time::Duration};
 
@@ -21,8 +27,9 @@ pub async fn with_route_revision<T>(revision: u64, dial: impl Future<Output = T>
 
 /// Time budgets for the socket and handshake stages of an outbound operation.
 ///
-/// Each layer applies the relevant timeout to its own work. Callers can apply
-/// a separate deadline to the entire chain.
+/// Each layer applies the relevant timeout to its own work so an additional
+/// proxy or TLS handshake gets its own budget. A caller that needs an overall
+/// bound can put a separate deadline around the chain.
 #[derive(Clone, Copy)]
 pub struct DialOptions {
     /// Budget for a socket dial or establishment of the underlying path.

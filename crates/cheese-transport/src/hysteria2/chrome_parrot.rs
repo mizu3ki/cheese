@@ -1,3 +1,10 @@
+//! Transport settings for the optional ChromeParrot handshake.
+//!
+//! Selects the Initial UDP payload budget for the IP family and enables
+//! ChromeParrot's packet layout and transport parameter encoding in Quinn.
+//! The [Hysteria 2 module documentation](super) records how the profile
+//! compares to the tested reference.
+
 use std::{io, time::Duration};
 
 use super::QuicOptions;
@@ -5,12 +12,6 @@ use super::QuicOptions;
 const INITIAL_PACKET_SIZE_V4: u16 = 1250;
 const INITIAL_PACKET_SIZE_V6: u16 = 1230;
 
-// Loopback captures against sing-box 1.14.6 (eight handshakes per IP family)
-// matched the first two Initial packet number widths. Later Initial ACKs
-// still differ in how they are split across packets and in packet number width.
-// Both clients led with ACK + RETIRE_CONNECTION_ID in 1-RTT. The ACK delay
-// needed an extra byte in 10 of our 16 samples, making those packets 34 bytes
-// long. The reference sent 33 bytes in all 16 samples.
 pub(super) fn transport(options: &QuicOptions, ipv6: bool) -> io::Result<quinn::TransportConfig> {
     let initial_mtu = if ipv6 {
         INITIAL_PACKET_SIZE_V6

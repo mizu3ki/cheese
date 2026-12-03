@@ -1,4 +1,10 @@
 //! Direct and proxied datagram paths for ordinary UDP and QUIC clients.
+//!
+//! A QUIC client can ask for candidates before opening a path, so it can
+//! try different addresses and choose one that completes the handshake. A
+//! proxy dialer can keep a name intact when resolution belongs to the relay.
+//! Stream-backed associations preserve frame boundaries even if a pending
+//! receive is canceled, so a later read can continue from a partial frame.
 use crate::{
     socks5::UdpAssociation,
     stream::{DialOptions, Open},

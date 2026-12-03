@@ -1,4 +1,40 @@
 //! Hysteria 2 TCP and UDP proxying over QUIC.
+//!
+//! The [Hysteria 2 protocol] uses an [HTTP/3] `POST /auth` exchange to
+//! authenticate one [QUIC] connection. Status `233` enables proxy traffic on
+//! that connection. Each TCP tunnel uses a bidirectional stream. UDP sessions
+//! share the connection's [QUIC DATAGRAM] channel, with Hysteria session IDs for
+//! demultiplexing. Oversized UDP payloads are split at the Hysteria layer and
+//! delivered only after all fragments have arrived.
+//!
+//! Keeping the application and transport state on the same connection lets
+//! later tunnels reuse authentication while QUIC handles stream ordering and
+//! transport flow control. [`Client`] obtains the underlying packet path
+//! through [`crate::udp::DatagramDialer`], so the same authentication and proxy
+//! logic works with direct UDP or a proxied carrier. [`Bandwidth`] controls the
+//! rate negotiation specified by Hysteria.
+//!
+//! Use `cargo xtask test-compat hysteria2` for TCP and UDP interoperability
+//! against the pinned sing-box reference.
+//!
+//! # ChromeParrot
+//!
+//! [`ClientOptions::chrome_parrot`] selects the client's QUIC handshake profile.
+//! The CLI test `hysteria2_chrome_parrot_selects_the_initial_packet_format`
+//! checks the first Initial's UDP payload size and source connection ID length
+//! with the option enabled and disabled.
+//!
+//! Loopback captures against sing-box 1.14.6 matched the packet number widths
+//! of the first two Initials across eight connections per IP family. Later
+//! Initial ACKs differed in packet splitting and packet number width. Both
+//! clients led with ACK and RETIRE_CONNECTION_ID in 1-RTT. An extra byte of
+//! ACK delay made Cheese's packet 34 bytes in 10 of 16 samples. The reference
+//! sent 33 bytes in all 16 samples.
+//!
+//! [Hysteria 2 protocol]: https://v2.hysteria.network/docs/developers/Protocol/
+//! [HTTP/3]: https://www.rfc-editor.org/rfc/rfc9114.html
+//! [QUIC]: https://www.rfc-editor.org/rfc/rfc9000.html
+//! [QUIC DATAGRAM]: https://www.rfc-editor.org/rfc/rfc9221.html
 
 mod chrome_parrot;
 mod client;

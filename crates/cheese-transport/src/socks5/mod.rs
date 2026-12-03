@@ -1,4 +1,23 @@
 //! SOCKS5 authentication, TCP CONNECT and UDP ASSOCIATE.
+//!
+//! [RFC 1928 §3–6] defines method negotiation, requests and replies.
+//! [RFC 1929 §2] defines the username/password exchange. For a UDP association,
+//! the TCP connection carries this negotiation and stays open for the lifetime
+//! of the relay. Keeping it in the association lets a TCP close end UDP I/O
+//! even while the UDP socket is idle.
+//!
+//! [RFC 1928 §7] makes SOCKS-level fragmentation optional. Cheese accepts
+//! standalone datagrams and drops packets with a nonzero `FRAG` field, as
+//! required for an implementation without SOCKS fragment reassembly.
+//!
+//! The outbound relay uses the TCP peer's IP if the server returns an
+//! unspecified bind address. For a relay named by domain, [`RelayResolver`]
+//! lets the caller apply the same DNS policy it uses for other outbound
+//! destinations.
+//!
+//! [RFC 1928 §3–6]: https://www.rfc-editor.org/rfc/rfc1928.html#section-3
+//! [RFC 1928 §7]: https://www.rfc-editor.org/rfc/rfc1928.html#section-7
+//! [RFC 1929 §2]: https://www.rfc-editor.org/rfc/rfc1929.html#section-2
 
 mod client;
 mod v4;
