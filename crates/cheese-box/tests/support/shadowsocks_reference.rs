@@ -27,7 +27,13 @@ struct Reference {
 }
 
 impl Reference {
-    async fn start(mut command: Command, address: SocketAddr, work: &Path, label: &str) -> Self {
+    async fn start(
+        mut command: Command,
+        address: SocketAddr,
+        work: &Path,
+        label: &str,
+        ready_file: Option<&Path>,
+    ) -> Self {
         let log = work.join(format!("{label}.log"));
         let file = File::create(&log).unwrap();
         let mut child = command
@@ -45,13 +51,14 @@ impl Reference {
                         std::fs::read_to_string(&log).unwrap()
                     );
                 }
-                match TcpStream::connect(address).await {
-                    Ok(_) => break,
-                    Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
-                        sleep(Duration::from_millis(20)).await;
+                if ready_file.is_none_or(Path::is_file) {
+                    match TcpStream::connect(address).await {
+                        Ok(_) => break,
+                        Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {}
+                        Err(error) => panic!("{label}: {error}"),
                     }
-                    Err(error) => panic!("{label}: {error}"),
                 }
+                sleep(Duration::from_millis(20)).await;
             }
         })
         .await
@@ -120,7 +127,7 @@ async fn shadowsocks_legacy_outbounds_match_sing_box() {
                 "loopback-test",
                 "-U",
             ]);
-            Reference::start(command, address, work.path(), method).await
+            Reference::start(command, address, work.path(), method, None).await
         } else {
             start_mihomo(work.path(), address, method, None).await
         };
@@ -156,7 +163,7 @@ async fn shadowsocks_simple_obfs_outbounds_match_sing_box() {
                 backend.address("remote"),
                 &format!("obfs={mode}"),
             );
-            Reference::start(command, address, work.path(), mode).await
+            Reference::start(command, address, work.path(), mode, None).await
         } else {
             start_mihomo(work.path(), address, "aes-128-gcm", Some(mode)).await
         };
@@ -204,7 +211,7 @@ async fn shadowsocks_v2ray_plugin_outbounds_match_sing_box() {
                 .arg(&key);
             options.push_str(";tls;cert=ca.pem");
         }
-        let target = Reference::start(command, address, work.path(), label).await;
+        let target = Reference::start(command, address, work.path(), label, None).await;
         let mut outbound = shadowsocks_outbound(target.address, "aes-128-gcm", "loopback-test");
         outbound["plugin"] = json!("v2ray-plugin");
         outbound["plugin_opts"] = json!(options);
@@ -253,13 +260,22 @@ async fn start_mihomo(
         json!({"mode":"direct", "listeners":[inbound]}).to_string(),
     )
     .unwrap();
+    let ready_file = home.join("mihomo-ready");
     let mut command = Command::new(mihomo);
-    command.arg("-d").arg(&home).arg("-f").arg(&config);
+    // Mihomo binds listeners before it enables forwarding. The hook runs after both.
+    command
+        .current_dir(&home)
+        .arg("-d")
+        .arg(&home)
+        .arg("-f")
+        .arg(&config)
+        .args(["-post-up", "echo ready > mihomo-ready"]);
     Reference::start(
         command,
         address,
         work,
         &format!("mihomo-{}", address.port()),
+        Some(&ready_file),
     )
     .await
 }

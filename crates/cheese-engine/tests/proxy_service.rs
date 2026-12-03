@@ -233,6 +233,31 @@ async fn relays_socks5_udp_to_two_targets_and_releases_the_association() {
         .expect("UDP lifecycle timed out");
 }
 
+#[tokio::test]
+async fn shared_listener_reports_fixed_udp_collision_and_releases_tcp_port() {
+    let udp = UdpSocket::bind(LOOPBACK).await.unwrap();
+    let address = udp.local_addr().unwrap();
+    let config = Config::parse(
+        serde_json::json!({
+            "inbounds": [{"type":"direct", "tag":"shared", "listen":address.ip(),
+                          "listen_port":address.port()}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let error = Service::bind(&config)
+        .await
+        .err()
+        .expect("UDP port is occupied");
+    assert!(
+        error.to_string().contains(&format!(
+            "bind UDP for direct inbound \"shared\" at {address}"
+        )),
+        "{error}"
+    );
+    TcpListener::bind(address).await.unwrap();
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[tokio::test]
 async fn direct_tcp_and_udp_use_configured_socket_options() {

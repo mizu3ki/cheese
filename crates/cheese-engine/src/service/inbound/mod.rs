@@ -794,26 +794,54 @@ impl Inbound {
         protocol: TcpProtocol,
         bind_udp: impl FnOnce(tokio::net::UdpSocket, SocketAddr) -> UdpProtocol,
     ) -> io::Result<Self> {
-        let mut address = options.listen;
-        let tcp = if network != Socks5Network::Udp {
-            let bound = TcpInbound::bind(address, options.tag.clone(), protocol, &options.socket)?;
-            address = bound.listener.local_addr()?;
-            Some(bound)
+        const MAX_SHARED_PORT_RETRIES: usize = 7;
+        let name = protocol.name();
+        let mut retries = if options.listen.port() == 0 && network == Socks5Network::Both {
+            MAX_SHARED_PORT_RETRIES
         } else {
-            None
+            0
         };
-        let udp = if network != Socks5Network::Tcp {
-            let socket = options.socket.bind_udp(address)?;
-            address = socket.local_addr()?;
-            Some(bind_udp(socket, address))
-        } else {
-            None
+        let (tcp, udp, address) = loop {
+            let mut address = options.listen;
+            let tcp = if network != Socks5Network::Udp {
+                let listener = TcpInbound::listen(address, &options.tag, name, &options.socket)?;
+                address = listener.local_addr()?;
+                Some(listener)
+            } else {
+                None
+            };
+            let udp = if network != Socks5Network::Tcp {
+                match options.socket.bind_udp(address) {
+                    Ok(socket) => {
+                        address = socket.local_addr()?;
+                        Some(socket)
+                    }
+                    // A TCP ephemeral port can be unavailable in the separate UDP port space.
+                    Err(error) if retries > 0 && shared_port_unavailable(&error) => {
+                        retries -= 1;
+                        continue;
+                    }
+                    Err(error) => {
+                        return Err(inbound_bind_error(
+                            error,
+                            "UDP",
+                            name,
+                            &options.tag,
+                            address,
+                        ));
+                    }
+                }
+            } else {
+                None
+            };
+            break (tcp, udp, address);
         };
+        let tag: Arc<str> = options.tag.into();
         Ok(Self::TcpUdp(Box::new(TcpUdpInbound {
-            tcp,
-            udp,
+            tcp: tcp.map(|listener| TcpInbound::from_listener(listener, tag.clone(), protocol)),
+            udp: udp.map(|socket| bind_udp(socket, address)),
             address,
-            tag: options.tag.into(),
+            tag,
         })))
     }
 
@@ -1123,6 +1151,25 @@ fn enable_system_proxy(address: SocketAddr, socks: bool) -> io::Result<system_pr
     system_proxy::SystemProxy::enable(address, socks)
 }
 
+fn shared_port_unavailable(error: &io::Error) -> bool {
+    // Winsock can report WSAEACCES when an exclusive UDP bind already exists.
+    error.kind() == io::ErrorKind::AddrInUse
+        || (cfg!(windows) && error.raw_os_error() == Some(10013))
+}
+
+fn inbound_bind_error(
+    error: io::Error,
+    transport: &str,
+    name: &str,
+    tag: &str,
+    address: SocketAddr,
+) -> io::Error {
+    io::Error::new(
+        error.kind(),
+        format!("bind {transport} for {name} inbound {tag:?} at {address}: {error}"),
+    )
+}
+
 impl TcpInbound {
     fn bind(
         listen: SocketAddr,
@@ -1130,24 +1177,26 @@ impl TcpInbound {
         protocol: TcpProtocol,
         socket: &cheese_transport::socket::Options,
     ) -> io::Result<Self> {
-        let listener = socket.listen_tcp(listen).map_err(|error| {
-            io::Error::new(
-                error.kind(),
-                format!(
-                    "bind {} inbound {:?} at {}: {error}",
-                    protocol.name(),
-                    tag,
-                    listen
-                ),
-            )
-        })?;
-        Ok(Self {
+        let listener = Self::listen(listen, &tag, protocol.name(), socket)?;
+        Ok(Self::from_listener(listener, tag.into(), protocol))
+    }
+
+    fn listen(
+        address: SocketAddr,
+        tag: &str,
+        name: &str,
+        socket: &cheese_transport::socket::Options,
+    ) -> io::Result<TcpListener> {
+        socket
+            .listen_tcp(address)
+            .map_err(|error| inbound_bind_error(error, "TCP", name, tag, address))
+    }
+
+    fn from_listener(listener: TcpListener, tag: Arc<str>, protocol: TcpProtocol) -> Self {
+        Self {
             listener,
-            settings: Arc::new(InboundSettings {
-                protocol,
-                tag: tag.into(),
-            }),
-        })
+            settings: Arc::new(InboundSettings { protocol, tag }),
+        }
     }
 
     async fn run(self, state: Arc<State>, mut shutdown: watch::Receiver<()>) -> io::Result<()> {

@@ -857,7 +857,7 @@ async fn native_socks_udp_can_use_a_trojan_detour() {
             }),
         )
         .await;
-        udp_echo_through_socks(outer.address("entry"), 0x37).await;
+        udp_echo_through_socks(outer.address("entry"), direction, 0x37).await;
         outer.stop().await;
         remote.stop().await;
     }
@@ -1007,8 +1007,8 @@ async fn assert_proxy_traffic(client_bin: &Path, work: &Path, case: &str, outbou
     });
     let (response, (), ()) = tokio::join!(
         fetch(Command::new(CHEESE_BOX), work, case, &config, None, &url),
-        udp_echo_through_socks(entry, 0x51),
-        udp_echo_through_socks(entry, 0x27),
+        udp_echo_through_socks(entry, case, 0x51),
+        udp_echo_through_socks(entry, case, 0x27),
     );
     assert!(
         response.status.success(),
@@ -1020,36 +1020,36 @@ async fn assert_proxy_traffic(client_bin: &Path, work: &Path, case: &str, outbou
     socks.stop().await;
 }
 
-async fn udp_echo_through_socks(entry: SocketAddr, marker: u8) {
-    use tokio::time::timeout;
+async fn udp_echo_through_socks(entry: SocketAddr, case: &str, marker: u8) {
+    use tokio::time::{Instant, timeout_at};
 
-    timeout(support::DEADLINE, async {
-        let origin = UdpSocket::bind(LOOPBACK).await.unwrap();
-        let target = origin.local_addr().unwrap();
-        let echo = tokio::spawn(async move {
-            let mut buffer = [0u8; 8192];
-            for _ in 0..2 {
-                let (length, peer) = origin.recv_from(&mut buffer).await.unwrap();
-                origin.send_to(&buffer[..length], peer).await.unwrap();
-            }
-        });
-
-        let datagrams = UdpSocket::bind(LOOPBACK).await.unwrap();
-        let (_control, relay) = socks_command(entry, 3, datagrams.local_addr().unwrap()).await;
-        datagrams.connect(relay).await.unwrap();
-        let mut packet = vec![0, 0, 0, 1, 127, 0, 0, 1];
-        packet.extend_from_slice(&target.port().to_be_bytes());
-        let mut response = [0; 8192];
-        for size in [17, 4096] {
-            packet.resize(10 + size, marker);
-            datagrams.send(&packet).await.unwrap();
-            let received = datagrams.recv(&mut response).await.unwrap();
-            assert_eq!(&response[..received], &packet);
-        }
-        echo.await.unwrap();
-    })
-    .await
-    .expect("UDP echo through the SOCKS5 frontend timed out");
+    let deadline = Instant::now() + support::DEADLINE;
+    let origin = UdpSocket::bind(LOOPBACK).await.unwrap();
+    let target = origin.local_addr().unwrap();
+    let datagrams = UdpSocket::bind(LOOPBACK).await.unwrap();
+    let client = datagrams.local_addr().unwrap();
+    let (_control, relay) = timeout_at(deadline, socks_command(entry, 3, client))
+        .await
+        .unwrap_or_else(|_| panic!("{case} UDP association {marker:#04x} to {entry} timed out"));
+    datagrams.connect(relay).await.unwrap();
+    let mut packet = vec![0, 0, 0, 1, 127, 0, 0, 1];
+    packet.extend_from_slice(&target.port().to_be_bytes());
+    let mut buffer = [0; 8192];
+    for size in [17, 4096] {
+        let context = format!("{case} UDP association {marker:#04x}, {size} bytes via {relay}");
+        packet.resize(10 + size, marker);
+        datagrams.send(&packet).await.unwrap();
+        let (length, peer) = timeout_at(deadline, origin.recv_from(&mut buffer))
+            .await
+            .unwrap_or_else(|_| panic!("{context}: origin {target} did not receive the packet"))
+            .unwrap();
+        origin.send_to(&buffer[..length], peer).await.unwrap();
+        let received = timeout_at(deadline, datagrams.recv(&mut buffer))
+            .await
+            .unwrap_or_else(|_| panic!("{context}: client {client} did not receive the echo"))
+            .unwrap();
+        assert_eq!(&buffer[..received], &packet, "{context}");
+    }
 }
 
 #[tokio::test]
