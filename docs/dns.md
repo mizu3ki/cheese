@@ -72,6 +72,15 @@ by default. Its `listen` and `listen_port` fields override these defaults. Point
 
 ## Rules and cache
 
+To resolve proxy destinations through a specific DNS server, add a `resolve` action to
+`route.rules` before the terminal routing rule for those requests. Match the tag of the
+SOCKS, HTTP, or Mixed inbound in `inbound`. Use the DNS server tag in `server`.
+These inbounds reject nonempty `domain_resolver` settings.
+
+```json
+{"inbound": ["local-proxy"], "action": "resolve", "server": "remote"}
+```
+
 DNS and route rules share the same `route.rule_set` declarations. Set a local `path` or
 remote `url` to load a JSON source or binary SRS rule set. The runtime reloads local files
 and checks remote sources at their `update_interval` (one day by default). It keeps the

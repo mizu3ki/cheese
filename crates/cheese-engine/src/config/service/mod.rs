@@ -307,22 +307,19 @@ enum InboundProtocol {
     },
     Socks {
         users: Option<Vec<AuthInput>>,
-        #[serde(rename = "domain_resolver")]
-        _domain_resolver: Option<ResolverInput>,
+        domain_resolver: Option<ResolverInput>,
     },
     Http {
         users: Option<Vec<AuthInput>>,
         tls: Option<Box<proxy_tls::ServerTlsInput>>,
         set_system_proxy: Option<bool>,
-        #[serde(rename = "domain_resolver")]
-        _domain_resolver: Option<ResolverInput>,
+        domain_resolver: Option<ResolverInput>,
     },
     Mixed {
         users: Option<Vec<AuthInput>>,
         tls: Option<Box<proxy_tls::ServerTlsInput>>,
         set_system_proxy: Option<bool>,
-        #[serde(rename = "domain_resolver")]
-        _domain_resolver: Option<ResolverInput>,
+        domain_resolver: Option<ResolverInput>,
     },
     Tun(Box<tun::Input>),
     Redirect {},
@@ -362,6 +359,24 @@ impl TproxyInput {
 impl InboundInput {
     pub(super) fn build(self, index: usize) -> DecodeResult<InboundConfig> {
         let path = format!("inbounds[{index}]");
+        if let InboundProtocol::Socks {
+            domain_resolver, ..
+        }
+        | InboundProtocol::Http {
+            domain_resolver, ..
+        }
+        | InboundProtocol::Mixed {
+            domain_resolver, ..
+        } = &self.protocol
+            && domain_resolver.as_ref().is_some_and(|input| match input {
+                ResolverInput::Tag(tag) => !tag.is_empty(),
+                ResolverInput::Options(_) => true,
+            })
+        {
+            return Err(invalid(format!(
+                "{path}.domain_resolver: use a route.rules entry matching this inbound with action \"resolve\" and a DNS server tag"
+            )));
+        }
         let udp_timeout = self
             .udp_timeout
             .map(|timeout| timeout.build(&path))
@@ -1049,6 +1064,31 @@ mod tests {
             ]
         );
         assert!(options.outbounds.is_empty());
+    }
+
+    #[test]
+    fn rejects_inbound_resolver_settings_with_a_route_hint() {
+        for protocol in ["socks", "http", "mixed"] {
+            for resolver in [
+                r#""dns-tag""#,
+                r#"{"server":"dns-tag","strategy":"ipv4_only"}"#,
+            ] {
+                let source = format!(
+                    r#"{{"inbounds":[{{"type":"{protocol}","domain_resolver":{resolver}}}]}}"#
+                );
+                let error = Config::parse(source).unwrap_err().to_string();
+                assert!(
+                    error.contains("inbounds[0].domain_resolver: use a route.rules entry"),
+                    "{error}"
+                );
+            }
+            for resolver in ["null", r#""""#] {
+                let source = format!(
+                    r#"{{"inbounds":[{{"type":"{protocol}","domain_resolver":{resolver}}}]}}"#
+                );
+                Config::parse(source).unwrap();
+            }
+        }
     }
 
     #[test]
