@@ -61,15 +61,24 @@ impl Listener {
         options: &crate::socket::Options,
         handshake_timeout: Option<std::time::Duration>,
     ) -> io::Result<Self> {
+        let (mut tcp, mut udp) = match protocols {
+            [first, second] if address.port() == 0 && first.datagram() != second.datagram() => {
+                let (tcp, udp) = options.listen_tcp_udp_ephemeral(address)?;
+                (Some(tcp), Some(udp))
+            }
+            _ => (None, None),
+        };
+        let mut listen_tcp = |address| tcp.take().map_or_else(|| options.listen_tcp(address), Ok);
+        let mut bind_udp = |address| udp.take().map_or_else(|| options.bind_std_udp(address), Ok);
         let mut sockets = Vec::new();
         for &protocol in protocols {
             let socket = match protocol {
-                Protocol::Udp => Socket::Udp(options.bind_udp(address)?),
-                Protocol::Tcp => Socket::Tcp(options.listen_tcp(address)?, protocol, None),
+                Protocol::Udp => Socket::Udp(UdpSocket::from_std(bind_udp(address)?)?),
+                Protocol::Tcp => Socket::Tcp(listen_tcp(address)?, protocol, None),
                 Protocol::Tls | Protocol::Https => {
                     let config = configure_tls(tls.clone(), protocol)?;
                     Socket::Tcp(
-                        options.listen_tcp(address)?,
+                        listen_tcp(address)?,
                         protocol,
                         Some(
                             cheese_tls::Server::new(config)
@@ -85,7 +94,7 @@ impl Listener {
                         Endpoint::new(
                             Default::default(),
                             Some(config),
-                            options.bind_std_udp(address)?,
+                            bind_udp(address)?,
                             Arc::new(quinn::TokioRuntime),
                         )?,
                         protocol,

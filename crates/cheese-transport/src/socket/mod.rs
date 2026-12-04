@@ -107,6 +107,30 @@ impl Options {
         TcpListener::from_std(listener)
     }
 
+    /// Binds TCP and UDP listeners to the same available ephemeral port.
+    pub fn listen_tcp_udp_ephemeral(
+        &self,
+        mut address: SocketAddr,
+    ) -> io::Result<(TcpListener, std::net::UdpSocket)> {
+        const MAX_ATTEMPTS: usize = 128;
+        address.set_port(0);
+        let mut attempts = 0;
+        loop {
+            // In particular, Windows can reserve different port ranges for each transport.
+            let udp = self.bind_std_udp(address)?;
+            let shared = udp.local_addr()?;
+            attempts += 1;
+            match self.listen_tcp(shared) {
+                Ok(tcp) => return Ok((tcp, udp)),
+                Err(error)
+                    if attempts < MAX_ATTEMPTS
+                        && (error.kind() == io::ErrorKind::AddrInUse
+                            || (cfg!(windows) && error.raw_os_error() == Some(10013))) => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
     /// Connects a TCP stream while applying the configured local socket options.
     pub async fn connect_tcp(&self, address: SocketAddr) -> io::Result<TcpStream> {
         use futures_util::{StreamExt, stream::FuturesUnordered};

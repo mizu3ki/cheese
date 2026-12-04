@@ -846,14 +846,21 @@ impl Inbound {
         protocol: TcpProtocol,
         bind_udp: impl FnOnce(tokio::net::UdpSocket, SocketAddr) -> io::Result<UdpProtocol>,
     ) -> io::Result<Self> {
-        const MAX_SHARED_PORT_RETRIES: usize = 7;
         let name = protocol.name();
-        let mut retries = if options.listen.port() == 0 && network == Socks5Network::Both {
-            MAX_SHARED_PORT_RETRIES
+        let (tcp, udp, address) = if options.listen.port() == 0 && network == Socks5Network::Both {
+            let (tcp, udp) = options
+                .socket
+                .listen_tcp_udp_ephemeral(options.listen)
+                .map_err(|error| {
+                    inbound_bind_error(error, "TCP/UDP", name, &options.tag, options.listen)
+                })?;
+            let address = tcp.local_addr()?;
+            (
+                Some(tcp),
+                Some(tokio::net::UdpSocket::from_std(udp)?),
+                address,
+            )
         } else {
-            0
-        };
-        let (tcp, udp, address) = loop {
             let mut address = options.listen;
             let tcp = if network != Socks5Network::Udp {
                 let listener = TcpInbound::listen(address, &options.tag, name, &options.socket)?;
@@ -863,30 +870,15 @@ impl Inbound {
                 None
             };
             let udp = if network != Socks5Network::Tcp {
-                match options.socket.bind_udp(address) {
-                    Ok(socket) => {
-                        address = socket.local_addr()?;
-                        Some(socket)
-                    }
-                    // A TCP ephemeral port can be unavailable in the separate UDP port space.
-                    Err(error) if retries > 0 && shared_port_unavailable(&error) => {
-                        retries -= 1;
-                        continue;
-                    }
-                    Err(error) => {
-                        return Err(inbound_bind_error(
-                            error,
-                            "UDP",
-                            name,
-                            &options.tag,
-                            address,
-                        ));
-                    }
-                }
+                let socket = options.socket.bind_udp(address).map_err(|error| {
+                    inbound_bind_error(error, "UDP", name, &options.tag, address)
+                })?;
+                address = socket.local_addr()?;
+                Some(socket)
             } else {
                 None
             };
-            break (tcp, udp, address);
+            (tcp, udp, address)
         };
         let tag: Arc<str> = options.tag.into();
         Ok(Self::TcpUdp(Box::new(TcpUdpInbound {
@@ -1212,12 +1204,6 @@ fn enable_system_proxy(address: SocketAddr, socks: bool) -> io::Result<system_pr
     }
     #[cfg(not(windows))]
     system_proxy::SystemProxy::enable(address, socks)
-}
-
-fn shared_port_unavailable(error: &io::Error) -> bool {
-    // Winsock can report WSAEACCES when an exclusive UDP bind already exists.
-    error.kind() == io::ErrorKind::AddrInUse
-        || (cfg!(windows) && error.raw_os_error() == Some(10013))
 }
 
 fn inbound_bind_error(
