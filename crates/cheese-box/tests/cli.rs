@@ -1,5 +1,9 @@
 mod support;
 
+#[cfg(feature = "naiveproxy")]
+#[path = "support/naive.rs"]
+mod naive;
+
 use serde_json::json;
 use support::{BODY, CHEESE_BOX, Origin, Server, fetch, trojan_inbound, trojan_outbound};
 use tokio::process::Command;

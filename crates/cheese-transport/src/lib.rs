@@ -33,6 +33,8 @@ mod quic;
 
 pub mod inbound;
 pub mod multiplex;
+#[cfg(feature = "naiveproxy")]
+pub mod naiveproxy;
 pub mod shadowsocks;
 pub mod socket;
 pub mod socks5;

@@ -5,7 +5,7 @@ use hyper::header::{self, HeaderMap, HeaderValue};
 
 use crate::auth::{Credentials, authenticate};
 
-pub(super) fn authenticate_request<'a>(
+pub(crate) fn authenticate_request<'a>(
     headers: &HeaderMap,
     users: &'a [Credentials],
 ) -> Option<&'a str> {
@@ -27,7 +27,7 @@ pub(super) fn authenticate_request<'a>(
     authenticate(users, &decoded[..separator], &decoded[separator + 1..])
 }
 
-pub(super) fn authorization(credentials: &Credentials) -> io::Result<HeaderValue> {
+pub(crate) fn authorization(credentials: &Credentials) -> io::Result<HeaderValue> {
     credentials.validate_http_basic()?;
     encode_authorization(credentials.username.bytes(), credentials.password.bytes())
 }

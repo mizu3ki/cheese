@@ -2,8 +2,11 @@
 
 Run `just check` for formatting, unit tests, local integration tests, compilation, and Clippy. Unit tests live with their modules. The local integration tests use loopback sockets and ephemeral ports.
 
+The default `cheese-box` build includes NaiveProxy. On the first build, `cheese-cronet-sys` downloads and verifies a prebuilt static Cronet library for Cargo's target from the pinned [Cheese Cronet release](https://github.com/mizu3ki/cheese-cronet/releases). It caches the library under Cargo home. To use an unpacked matching library for an offline build, set `CHEESE_CRONET_LIB_DIR`. Use `cargo build -p cheese-box --no-default-features` for a build without NaiveProxy.
+
 - `crates/cheese-engine/tests/proxy_service.rs` drives the public service API and checks SOCKS5 TCP and UDP forwarding and shutdown.
 - `crates/cheese-box/tests/cli.rs` starts the CLI as a subprocess and checks multi-hop fetch, TLS verification at each Trojan hop, the DNS listeners, upstreams, rules, and cache lifecycle, and shutdown with live TCP and UDP traffic over TUIC and Hysteria 2.
+- The NaiveProxy CLI test checks concurrent HTTP/2 TCP streams through a SOCKS detour, TLS with a short-lived test CA, TCP half-close, and rejected credentials.
 
 Run `just test-compat` or `cargo xtask test-compat` for DNS behavior comparisons, all six DNS listeners with an independent upstream client, and bidirectional Trojan, TUIC, Hysteria 2, and Shadowsocks interoperability against sing-box `v1.14.6`.
 
@@ -25,7 +28,9 @@ The TLS certificates and leaf private keys in `crates/cheese-box/tests/support/t
 
 ## CI release builds
 
-After the tests pass for a target, CI builds `cheese-box` with Cargo's release profile and uploads `cheese-box-<target>` to the workflow run's Artifacts section. Linux, macOS, and Windows each have AMD64 and ARM64 builds. Each artifact includes the source for the checked-out commit and the license. The Linux and macOS bundles use a `.tar.gz` to preserve the executable bit. On Windows, run `cheese-box.exe` from the extracted artifact.
+CI builds `cheese-box` with Cargo's release profile and uploads `cheese-box-<target>` to the workflow run's Artifacts section. Linux, macOS, and Windows each have AMD64 and ARM64 builds. Both macOS targets build on Intel runners. The macOS ARM64 job cross-compiles and packages the executable, with workspace and compatibility test execution temporarily skipped. Each artifact includes the source for the checked-out commit and the license. The Linux and macOS bundles use a `.tar.gz` to preserve the executable bit. On Windows, run `cheese-box.exe` from the extracted artifact.
+
+The artifact includes `cheese-cronet-source.tar.gz` and the matching SagerNet NaiveProxy source archive as `cheese-box-cronet-source.tar.gz`. CI downloads both from the same release that supplies the linked static library.
 
 ## Windows single-executable builds
 

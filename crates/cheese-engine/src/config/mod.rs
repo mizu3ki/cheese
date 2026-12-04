@@ -26,6 +26,8 @@ pub(crate) use cheese_rules::config_json::parse_duration;
 pub use log::{LogConfig, LogConfigError, LogLevel, LogOutput};
 pub use merge::MergeError;
 use serde_json::{Map, Value};
+#[cfg(feature = "naiveproxy")]
+pub use service::NaiveOutbound;
 pub(crate) use service::NtpConfig;
 pub use service::{
     GroupConfig, Hysteria2Inbound, Hysteria2Outbound, InboundConfig, InboundKind, InboundTlsConfig,

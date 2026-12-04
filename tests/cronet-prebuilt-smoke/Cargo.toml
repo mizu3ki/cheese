@@ -1,0 +1,15 @@
+[workspace]
+
+[package]
+name = "cronet-prebuilt-smoke"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dev-dependencies]
+cheese-naive = { version = "0.1.1", features = ["download-binaries"] }
+rcgen = "0.14"
+rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs"] }
+time = "0.3"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false }

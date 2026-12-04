@@ -7,7 +7,7 @@ use hyper::{
 
 use crate::tcp::Destination;
 
-pub(super) fn target(uri: &Uri, tunnel: bool) -> Option<Destination> {
+pub(crate) fn target(uri: &Uri, tunnel: bool) -> Option<Destination> {
     let default_port = if tunnel {
         if uri.scheme().is_some() || uri.path_and_query().is_some() {
             return None;

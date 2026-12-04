@@ -9,6 +9,7 @@ workspace = true
 
 [features]
 logging = ["dep:tracing-subscriber"]
+naiveproxy = ["cheese-transport/naiveproxy"]
 
 [dependencies]
 cheese-platform = { path = "../cheese-platform" }

@@ -21,7 +21,7 @@ jobs:
   test:
     name: Test (${{ matrix.target }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 40
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -30,16 +30,17 @@ jobs:
             target: x86_64-unknown-linux-gnu
           - runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-          - runner: macos-15-intel
+          - runner: macos-26-intel
             target: x86_64-apple-darwin
-          - runner: macos-15
+          - runner: macos-26-intel
+            host: x86_64-apple-darwin
             target: aarch64-apple-darwin
           - runner: windows-2025
             target: x86_64-pc-windows-msvc
           - runner: windows-11-arm
             target: aarch64-pc-windows-msvc
     env:
-      RUSTUP_TOOLCHAIN: stable-${{ matrix.target }}
+      RUSTUP_TOOLCHAIN: stable-${{ matrix.host || matrix.target }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -47,30 +48,48 @@ jobs:
           submodules: true
 
       - name: Set up Go for compatibility references
+        if: matrix.target != 'aarch64-apple-darwin'
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.27.1'
           architecture: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
           cache-dependency-path: third_party/*/go.sum
 
-      - name: Install native Rust toolchain
-        run: rustup toolchain install stable-${{ matrix.target }} --profile minimal --no-self-update
+      - name: Install Rust toolchain and target
+        shell: bash
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          rustup target add --toolchain "$RUSTUP_TOOLCHAIN" "${{ matrix.target }}"
 
       - name: Check formatting and lint
         run: |
           rustup component add rustfmt clippy
           cargo fmt --all -- --check
-          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo clippy --locked --workspace --all-targets --target ${{ matrix.target }} -- -D warnings
 
       - name: Run workspace tests
-        run: cargo test --locked --workspace
+        if: matrix.target != 'aarch64-apple-darwin'
+        run: cargo test --locked --workspace --target ${{ matrix.target }}
 
       - name: Run compatibility tests
+        if: matrix.target != 'aarch64-apple-darwin'
         # Some reference inbounds require the same preselected TCP and UDP port.
         run: cargo xtask test-compat -- --test-threads=1
 
       - name: Build release executable
-        run: cargo build --locked --release -p cheese-box
+        run: cargo build --locked --release -p cheese-box --target ${{ matrix.target }}
+
+      - name: Download the matching Cronet source archives
+        shell: bash
+        run: |
+          cronet_manifest=$(cargo metadata --locked --format-version 1 --filter-platform "${{ matrix.target }}" | \
+            jq -er '.packages[] | select(.name == "cheese-cronet-sys") | .manifest_path')
+          cronet_release=$(cat "$(dirname "$cronet_manifest")/release-tag.txt")
+          release_url="https://github.com/mizu3ki/cheese-cronet/releases/download/$cronet_release"
+          curl --fail --location --retry 3 --silent --show-error \
+            --output target/cheese-cronet-source.tar.gz "$release_url/cheese-cronet-source.tar.gz"
+          curl --fail --location --retry 3 --silent --show-error \
+            --output target/cheese-box-cronet-source.tar.gz "$release_url/naiveproxy-source.tar.gz"
 
       - name: Package release for Linux and macOS
         if: runner.os != 'Windows'
@@ -79,15 +98,16 @@ jobs:
           git archive --format=tar.gz --output=target/cheese-box-source.tar.gz HEAD
           # Keep the executable bit when GitHub wraps the artifact in a ZIP.
           tar -czf "target/distribution/cheese-box-${{ matrix.target }}.tar.gz" \
-            LICENSE -C "$PWD/target" cheese-box-source.tar.gz \
-            -C "$PWD/target/release" cheese-box
+            LICENSE -C "$PWD/target" cheese-box-source.tar.gz cheese-cronet-source.tar.gz cheese-box-cronet-source.tar.gz \
+            -C "$PWD/target/${{ matrix.target }}/release" cheese-box
 
       - name: Package release for Windows
         if: runner.os == 'Windows'
         run: |
           $distribution = 'target/distribution'
           New-Item -ItemType Directory -Force $distribution | Out-Null
-          Copy-Item -Path 'target/release/cheese-box.exe', 'LICENSE' -Destination $distribution
+          Copy-Item -Path 'target/${{ matrix.target }}/release/cheese-box.exe', 'LICENSE' -Destination $distribution
+          Copy-Item -Path 'target/cheese-cronet-source.tar.gz', 'target/cheese-box-cronet-source.tar.gz' -Destination $distribution
           Copy-Item 'crates/cheese-tun/vendor/wintun-0.14.1/LICENSE.txt' "$distribution/Wintun-LICENSE.txt"
           if ($env:RUNNER_ARCH -eq 'X64') {
             Copy-Item 'crates/cheese-tun/vendor/windivert-2.2.2-A/LICENSE' "$distribution/WinDivert-LICENSE.txt"

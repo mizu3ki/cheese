@@ -1,6 +1,6 @@
 //! HTTP proxy handshakes, forwarding and fetch clients.
 
-mod basic;
+pub(crate) mod basic;
 mod client;
 mod fetch;
 pub(crate) mod request;

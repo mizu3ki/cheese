@@ -14,6 +14,8 @@ use super::input::{OneOrMany, Unsupported, present, reject_extra};
 mod group;
 mod hysteria2;
 mod multiplex;
+#[cfg(feature = "naiveproxy")]
+mod naiveproxy;
 mod ntp;
 pub(super) mod proxy_tls;
 mod quic;
@@ -25,6 +27,8 @@ mod tuic;
 mod tun;
 pub use group::{GroupConfig, UrlTestConfig};
 pub use hysteria2::{Hysteria2Inbound, Hysteria2Outbound};
+#[cfg(feature = "naiveproxy")]
+pub use naiveproxy::NaiveOutbound;
 pub(crate) use ntp::NtpConfig;
 pub(super) use ntp::NtpInput;
 pub use shadowsocks::{ShadowsocksInbound, ShadowsocksOutbound};
@@ -113,6 +117,16 @@ pub enum InboundKind {
     Shadowsocks(Box<ShadowsocksInbound>),
     /// Standalone DNS listener over plain or encrypted transports.
     Dns(Box<super::dns::InboundDns>),
+    /// NaiveProxy authenticated CONNECT over TLS or QUIC.
+    #[cfg(feature = "naiveproxy")]
+    Naive {
+        /// Permitted HTTP Basic users.
+        users: Vec<Credentials>,
+        /// Server certificate, key and TLS settings.
+        tls: Box<InboundTlsConfig>,
+        /// Whether to listen for HTTP/2, HTTP/3, or both.
+        network: Socks5Network,
+    },
 }
 impl InboundKind {
     /// Returns the protocol name used in the configuration.
@@ -130,6 +144,8 @@ impl InboundKind {
             Self::Trojan(_) => "trojan",
             Self::Shadowsocks(_) => "shadowsocks",
             Self::Dns(_) => "dns",
+            #[cfg(feature = "naiveproxy")]
+            Self::Naive { .. } => "naive",
         }
     }
 }
@@ -232,6 +248,9 @@ pub enum OutboundKind {
         /// Trojan authentication, network, and TLS settings.
         options: Box<TrojanOutbound>,
     },
+    /// Reach a TCP destination through a NaiveProxy server.
+    #[cfg(feature = "naiveproxy")]
+    Naive(Box<NaiveOutbound>),
 }
 
 impl OutboundKind {
@@ -255,6 +274,8 @@ impl OutboundKind {
             Self::Tuic { .. } => "TUIC",
             Self::Trojan { .. } => "Trojan",
             Self::Shadowsocks { .. } => "Shadowsocks",
+            #[cfg(feature = "naiveproxy")]
+            Self::Naive(_) => "Naive",
         }
     }
 }
@@ -329,6 +350,8 @@ enum InboundProtocol {
     Trojan(Box<trojan::InboundInput>),
     Shadowsocks(Box<shadowsocks::InboundInput>),
     Dns(Box<super::dns::InboundDnsInput>),
+    #[cfg(feature = "naiveproxy")]
+    Naive(Box<naiveproxy::InboundInput>),
 }
 
 #[derive(Deserialize)]
@@ -356,9 +379,8 @@ impl TproxyInput {
     }
 }
 
-impl InboundInput {
-    pub(super) fn build(self, index: usize) -> DecodeResult<InboundConfig> {
-        let path = format!("inbounds[{index}]");
+impl InboundProtocol {
+    fn validate_domain_resolver(&self, path: &str) -> DecodeResult<()> {
         if let InboundProtocol::Socks {
             domain_resolver, ..
         }
@@ -367,7 +389,7 @@ impl InboundInput {
         }
         | InboundProtocol::Mixed {
             domain_resolver, ..
-        } = &self.protocol
+        } = self
             && domain_resolver.as_ref().is_some_and(|input| match input {
                 ResolverInput::Tag(tag) => !tag.is_empty(),
                 ResolverInput::Options(_) => true,
@@ -377,6 +399,14 @@ impl InboundInput {
                 "{path}.domain_resolver: use a route.rules entry matching this inbound with action \"resolve\" and a DNS server tag"
             )));
         }
+        Ok(())
+    }
+}
+
+impl InboundInput {
+    pub(super) fn build(self, index: usize) -> DecodeResult<InboundConfig> {
+        let path = format!("inbounds[{index}]");
+        self.protocol.validate_domain_resolver(&path)?;
         let udp_timeout = self
             .udp_timeout
             .map(|timeout| timeout.build(&path))
@@ -436,6 +466,8 @@ impl InboundInput {
                 InboundKind::Shadowsocks(Box::new(options.build(&path)?))
             }
             InboundProtocol::Dns(options) => InboundKind::Dns(Box::new(options.build(&path)?)),
+            #[cfg(feature = "naiveproxy")]
+            InboundProtocol::Naive(options) => options.build(&path)?,
         };
         Ok(InboundConfig {
             kind,
@@ -543,6 +575,8 @@ enum OutboundProtocol {
     Shadowsocks(Box<shadowsocks::OutboundInput>),
     Hysteria2(Box<hysteria2::OutboundInput>),
     Tuic(Box<tuic::OutboundInput>),
+    #[cfg(feature = "naiveproxy")]
+    Naive(Box<naiveproxy::OutboundInput>),
 }
 
 #[derive(Deserialize)]
@@ -663,6 +697,8 @@ impl OutboundProtocol {
             Self::Shadowsocks(options) => options.build(path)?,
             Self::Hysteria2(options) => options.build(path)?,
             Self::Tuic(options) => options.build(path)?,
+            #[cfg(feature = "naiveproxy")]
+            Self::Naive(options) => OutboundKind::Naive(Box::new(options.build(path)?)),
         })
     }
 }

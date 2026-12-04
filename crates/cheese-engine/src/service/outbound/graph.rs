@@ -47,6 +47,8 @@ impl Carrier {
     fn for_protocol(kind: &OutboundKind) -> Self {
         match kind {
             OutboundKind::Hysteria2 { .. } | OutboundKind::Tuic { .. } => Self::Datagram,
+            #[cfg(feature = "naiveproxy")]
+            OutboundKind::Naive(options) if options.quic.is_some() => Self::Datagram,
             OutboundKind::Trojan { options, .. }
                 if matches!(options.transport, Some(cheese_v2ray::Transport::Quic)) =>
             {
@@ -656,6 +658,40 @@ impl<D: Dialer + 'static> Layers<'_, D> {
         })
     }
 
+    #[cfg(feature = "naiveproxy")]
+    fn naive(&self, options: crate::config::NaiveOutbound) -> io::Result<Access> {
+        use cheese_transport::naiveproxy::{Carrier, Client};
+
+        let roots = options
+            .certificate
+            .map(|material| match material.as_pem() {
+                cheese_tls::Pem::File(path) => std::fs::read(path),
+                cheese_tls::Pem::Inline(pem) => Ok(pem.to_vec()),
+            })
+            .transpose()
+            .map_err(|error| hop_error(error, self.policy.tag(), "Naive trust roots"))?;
+        let carrier = match options.quic {
+            Some(quic) => Carrier::Http3(self.datagram()?, quic),
+            None => Carrier::Http2(self.stream()?),
+        };
+        let client = Client::new(
+            carrier,
+            options.server,
+            options.server_name.as_deref(),
+            &options.credentials,
+            roots,
+            options.handshake_timeout,
+        )
+        .map_err(|error| hop_error(error, self.policy.tag(), "Naive configuration"))?
+        .with_udp_over_tcp(options.udp_over_tcp);
+        let network = if options.udp_over_tcp.is_some() {
+            Socks5Network::Both
+        } else {
+            Socks5Network::Tcp
+        };
+        Ok(Access::dual(stage(client, self.policy, "Naive"), network))
+    }
+
     fn trojan(
         &self,
         server: Destination,
@@ -828,6 +864,8 @@ fn assemble_protocol<D: Dialer + 'static>(
                 "HTTP CONNECT",
             )))
         }
+        #[cfg(feature = "naiveproxy")]
+        OutboundKind::Naive(options) => layers.naive(*options)?,
         OutboundKind::Trojan { server, options } => layers.trojan(server, *options, clock)?,
         OutboundKind::Shadowsocks { server, options } => {
             layers.shadowsocks(server, *options, clock)?

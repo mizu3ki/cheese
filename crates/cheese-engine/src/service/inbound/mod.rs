@@ -49,6 +49,8 @@ pub(super) struct TcpUdpInbound {
 
 enum UdpProtocol {
     Direct(direct::Association),
+    #[cfg(feature = "naiveproxy")]
+    Naive(cheese_transport::naiveproxy::QuicServer),
     #[cfg(target_os = "linux")]
     Tproxy(cheese_transport::socket::tproxy::Association),
     Shadowsocks {
@@ -122,6 +124,8 @@ enum TcpProtocol {
         Option<std::time::Duration>,
     ),
     Http(Vec<Credentials>, Option<Server>, bool),
+    #[cfg(feature = "naiveproxy")]
+    Naive(Arc<[Credentials]>, Server, Option<std::time::Duration>),
     Mixed {
         users: Vec<Credentials>,
         socket: Box<cheese_transport::socket::Options>,
@@ -146,6 +150,8 @@ impl TcpProtocol {
             Self::Tproxy => "tproxy",
             Self::Socks(..) => "socks",
             Self::Http(..) => "http",
+            #[cfg(feature = "naiveproxy")]
+            Self::Naive(..) => "naive",
             Self::Mixed { .. } => "mixed",
             Self::Trojan(_) => "trojan",
             Self::Shadowsocks(..) => "shadowsocks",
@@ -181,6 +187,24 @@ impl InboundSettings {
                 TcpProtocol::Http(users, tls, _) => {
                     let (stream, _) = accept_stream(client, tls.as_ref()).await?;
                     http::serve_with_auth(stream, users, connect).await
+                }
+                #[cfg(feature = "naiveproxy")]
+                TcpProtocol::Naive(users, tls, idle) => {
+                    let (stream, alpn) = accept_stream(client, Some(tls)).await?;
+                    if alpn.as_deref() != Some(b"h2") {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "Naive requires h2",
+                        ));
+                    }
+                    cheese_transport::naiveproxy::serve(
+                        stream,
+                        peer,
+                        users.clone(),
+                        handler.clone(),
+                        *idle,
+                    )
+                    .await
                 }
                 TcpProtocol::Mixed {
                     users,
@@ -587,21 +611,13 @@ impl Inbound {
         clock: Option<Arc<dyn TimeProvider>>,
         updates: Option<watch::Receiver<cheese_tun::RoutePrefixes>>,
     ) -> io::Result<Self> {
-        let InboundConfig {
-            listen,
-            tag,
-            udp_timeout,
-            socket,
-            kind,
-            detour: _,
-        } = options;
         let common = Bind {
-            listen,
-            tag,
-            udp_timeout,
-            socket,
+            listen: options.listen,
+            tag: options.tag,
+            udp_timeout: options.udp_timeout,
+            socket: options.socket,
         };
-        let protocol = match kind {
+        let protocol = match options.kind {
             InboundKind::Direct {
                 network,
                 override_address,
@@ -618,6 +634,12 @@ impl Inbound {
                 let tls = listener_tls(tls.map(|tls| *tls), clock, &common.tag)?;
                 TcpProtocol::Http(users, tls, set_system_proxy)
             }
+            #[cfg(feature = "naiveproxy")]
+            InboundKind::Naive {
+                users,
+                tls,
+                network,
+            } => return Self::bind_naive(common, users, *tls, network, clock),
             InboundKind::Redirect => TcpProtocol::Redirect,
             InboundKind::Tproxy {
                 network,
@@ -665,6 +687,34 @@ impl Inbound {
             }
         };
         TcpInbound::bind(common.listen, common.tag, protocol, &common.socket).map(Self::Tcp)
+    }
+
+    #[cfg(feature = "naiveproxy")]
+    fn bind_naive(
+        common: Bind,
+        users: Vec<Credentials>,
+        tls: crate::config::InboundTlsConfig,
+        network: Socks5Network,
+        clock: Option<Arc<dyn TimeProvider>>,
+    ) -> io::Result<Self> {
+        let timeout = tls.handshake_timeout;
+        let server = server_config(tls, clock).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("inbound {:?} TLS: {error}", common.tag),
+            )
+        })?;
+        let users: Arc<[_]> = users.into();
+        let idle = common.udp_timeout;
+        let tcp = TcpProtocol::Naive(
+            users.clone(),
+            Server::new(server.clone()).with_handshake_timeout(timeout),
+            idle,
+        );
+        Self::bind_tcp_udp(common, network, tcp, |socket, _| {
+            cheese_transport::naiveproxy::QuicServer::new(socket, server, users, timeout, idle)
+                .map(UdpProtocol::Naive)
+        })
     }
 
     fn bind_tun(
@@ -723,12 +773,14 @@ impl Inbound {
         let socket_options = options.socket.clone();
         let idle = options.udp_timeout;
         Self::bind_tcp_udp(options, network, TcpProtocol::Tproxy, |socket, _| {
-            UdpProtocol::Tproxy(cheese_transport::socket::tproxy::Association::new(
-                socket,
-                &socket_options,
-                idle,
-                limit,
-                nat,
+            Ok(UdpProtocol::Tproxy(
+                cheese_transport::socket::tproxy::Association::new(
+                    socket,
+                    &socket_options,
+                    idle,
+                    limit,
+                    nat,
+                ),
             ))
         })
     }
@@ -762,11 +814,11 @@ impl Inbound {
             network,
             TcpProtocol::Direct(target.clone()),
             |socket, address| {
-                UdpProtocol::Direct(direct::Association {
+                Ok(UdpProtocol::Direct(direct::Association {
                     socket,
                     target: target.destination(address),
                     idle,
-                })
+                }))
             },
         )
     }
@@ -780,11 +832,11 @@ impl Inbound {
         let server = settings.mode.with_clock(clock);
         let tcp = TcpProtocol::Shadowsocks(server.clone(), idle, settings.multiplex);
         Self::bind_tcp_udp(options, settings.network, tcp, |socket, _| {
-            UdpProtocol::Shadowsocks {
+            Ok(UdpProtocol::Shadowsocks {
                 socket,
                 server,
                 idle,
-            }
+            })
         })
     }
 
@@ -792,7 +844,7 @@ impl Inbound {
         options: Bind,
         network: Socks5Network,
         protocol: TcpProtocol,
-        bind_udp: impl FnOnce(tokio::net::UdpSocket, SocketAddr) -> UdpProtocol,
+        bind_udp: impl FnOnce(tokio::net::UdpSocket, SocketAddr) -> io::Result<UdpProtocol>,
     ) -> io::Result<Self> {
         const MAX_SHARED_PORT_RETRIES: usize = 7;
         let name = protocol.name();
@@ -839,7 +891,7 @@ impl Inbound {
         let tag: Arc<str> = options.tag.into();
         Ok(Self::TcpUdp(Box::new(TcpUdpInbound {
             tcp: tcp.map(|listener| TcpInbound::from_listener(listener, tag.clone(), protocol)),
-            udp: udp.map(|socket| bind_udp(socket, address)),
+            udp: udp.map(|socket| bind_udp(socket, address)).transpose()?,
             address,
             tag,
         })))
@@ -1002,6 +1054,8 @@ impl TcpUdpInbound {
             };
             let name = match &udp {
                 UdpProtocol::Direct(_) => "direct",
+                #[cfg(feature = "naiveproxy")]
+                UdpProtocol::Naive(_) => "naive",
                 #[cfg(target_os = "linux")]
                 UdpProtocol::Tproxy(_) => "tproxy",
                 UdpProtocol::Shadowsocks { .. } => "shadowsocks",
@@ -1013,6 +1067,15 @@ impl TcpUdpInbound {
             }
             let handler = InboundHandler::new(state, tag).with_origin(address);
             match udp {
+                #[cfg(feature = "naiveproxy")]
+                UdpProtocol::Naive(server) => {
+                    server
+                        .serve(handler, async {
+                            let _ = shutdown.changed().await;
+                        })
+                        .await;
+                    Ok(())
+                }
                 #[cfg(target_os = "linux")]
                 UdpProtocol::Tproxy(udp) => tokio::select! {
                     _ = shutdown.changed() => Ok(()),

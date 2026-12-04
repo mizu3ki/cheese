@@ -4,7 +4,11 @@ version = "0.1.0"
 edition = "2024"
 license.workspace = true
 
+[features]
+naiveproxy = ["dep:cheese-cronet"]
+
 [dependencies]
+cheese-cronet = { version = "0.1.1", features = ["download-binaries"], optional = true }
 cheese-platform = { path = "../cheese-platform" }
 cheese-multiplex = { path = "../cheese-multiplex" }
 cheese-v2ray = { path = "../cheese-v2ray" }

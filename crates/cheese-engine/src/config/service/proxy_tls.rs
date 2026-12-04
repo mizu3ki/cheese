@@ -285,7 +285,7 @@ impl ClientInput {
     }
 }
 
-fn handshake_timeout(value: Option<&str>, path: &str) -> DecodeResult<Option<Duration>> {
+pub(super) fn handshake_timeout(value: Option<&str>, path: &str) -> DecodeResult<Option<Duration>> {
     super::socket::duration(value, &format!("{path}.tls"), "handshake_timeout")
 }
 
@@ -391,7 +391,7 @@ fn pins(values: Option<OneOrMany<String>>, path: &str, key: &str) -> DecodeResul
         .collect()
 }
 
-fn pem(
+pub(super) fn pem(
     inline: Option<OneOrMany<String>>,
     file: Option<PathBuf>,
     path: &str,
