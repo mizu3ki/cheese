@@ -83,7 +83,7 @@ jobs:
         shell: bash
         run: |
           cronet_manifest=$(cargo metadata --locked --format-version 1 --filter-platform "${{ matrix.target }}" | \
-            jq -er '.packages[] | select(.name == "cheese-cronet-sys") | .manifest_path')
+            jq -er '.packages[] | select(.name == "cheese-cronet-sys") | .manifest_path | gsub("\\\\"; "/")')
           cronet_release=$(cat "$(dirname "$cronet_manifest")/release-tag.txt")
           release_url="https://github.com/mizu3ki/cheese-cronet/releases/download/$cronet_release"
           curl --fail --location --retry 3 --silent --show-error \

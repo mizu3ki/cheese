@@ -326,7 +326,8 @@ async fn clash_serves_and_upgrades_dashboard_and_checks_browser_auth() {
     assert!(headers.contains("access-control-allow-private-network: true"));
     assert!(headers.contains("access-control-allow-origin: https://dashboard.test"));
     assert_eq!(request(address, "GET", "/ui/", "").await.1, "old dashboard");
-    assert_eq!(request(address, "POST", "/upgrade/ui", "").await.0, 200);
+    let (status, response) = request(address, "POST", "/upgrade/ui", "").await;
+    assert_eq!(status, 200, "{response}");
     assert_eq!(request(address, "GET", "/ui/", "").await.1, "new dashboard");
     valid.store(false, std::sync::atomic::Ordering::Relaxed);
     assert_eq!(request(address, "POST", "/upgrade/ui", "").await.0, 500);

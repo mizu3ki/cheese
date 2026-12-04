@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, io, path::Path, sync::Arc, time::Duration};
 use cheese_control::clash::{Backend, Error, Log};
 use cheese_dns::{Message, Record, RecordType};
 use serde_json::{Map, Value, json};
-use tokio::sync::broadcast;
+use tokio::{io::AsyncWriteExt, sync::broadcast};
 
 use super::{State, fetch};
 use crate::config::{Config, LogLevel};
@@ -154,14 +154,9 @@ impl Backend for State {
             })
             .transpose()?
             .unwrap_or_else(|| self.outbounds.default_index());
-        let file = tokio::fs::File::create(file).await?;
-        fetch::download(
-            self.outbounds.clone(),
-            index,
-            url,
-            &mut LimitedWriter::new(file),
-        )
-        .await
+        let mut output = LimitedWriter::new(tokio::fs::File::create(file).await?);
+        fetch::download(self.outbounds.clone(), index, url, &mut output).await?;
+        output.flush().await
     }
 }
 
