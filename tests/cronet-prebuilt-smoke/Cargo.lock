@@ -161,9 +161,9 @@ dependencies = [
 
 [[package]]
 name = "cheese-cronet"
-version = "0.1.1"
+version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e1141a5bd361500e743fffc80396d678fa488dbee22fa830146070c489065d40"
+checksum = "0f59dcc152496815e115556c872d145a3f2c51518d7e0a31c1adfc4265cc3c52"
 dependencies = [
  "cheese-cronet-sys",
  "futures-util",
@@ -173,9 +173,9 @@ dependencies = [
 
 [[package]]
 name = "cheese-cronet-sys"
-version = "0.1.1"
+version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "53d015a2d4b5737740d5fe134b96ad44ca1a8a689dca1e5f1703f793f0f1f17f"
+checksum = "9fb66b77a6194ed8e9aaf8d64f1292093ac4d5e6517b31af7d1ca33c13ba6f73"
 dependencies = [
  "flate2",
  "serde",
@@ -187,9 +187,9 @@ dependencies = [
 
 [[package]]
 name = "cheese-naive"
-version = "0.1.1"
+version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ec35160ac031918d6229b0f5f9eedbf7bb1fe23c939dd90908ff00c9854be7f5"
+checksum = "8577979d21b5c25d8e92209e1086e1edb916104eddd975722ad88cd1a5637d52"
 dependencies = [
  "base64 0.22.1",
  "bytes",

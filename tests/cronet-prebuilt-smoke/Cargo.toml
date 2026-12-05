@@ -7,7 +7,7 @@ edition = "2024"
 publish = false
 
 [dev-dependencies]
-cheese-naive = { version = "0.1.1", features = ["download-binaries"] }
+cheese-naive = "0.1.4"
 rcgen = "0.14"
 rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs"] }
 time = "0.3"

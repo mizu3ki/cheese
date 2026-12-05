@@ -8,7 +8,7 @@ license.workspace = true
 naiveproxy = ["dep:cheese-cronet"]
 
 [dependencies]
-cheese-cronet = { version = "0.1.3", features = ["download-binaries"], optional = true }
+cheese-cronet = { version = "0.1.4", optional = true }
 cheese-platform = { path = "../cheese-platform" }
 cheese-multiplex = { path = "../cheese-multiplex" }
 cheese-v2ray = { path = "../cheese-v2ray" }

@@ -5,9 +5,9 @@ the static Cronet library downloaded from GitHub Releases. It opens authenticate
 HTTP/2 and HTTP/3 CONNECT tunnels over caller-supplied loopback sockets and
 verifies a payload round trip after the client half-closes the tunnel.
 
-The test uses `cheese-naive` from crates.io with the `download-binaries`
-feature. The lockfile selects version `0.1.1` and its `v154.0.8037.49-1`
-native release.
+The test uses `cheese-naive` from crates.io with its default features.
+The lockfile selects version `0.1.4`, which enables `download-binaries`
+and pins the native release `v154.0.8037.49-3`.
 
 Run from this directory with a fresh Cronet cache to exercise the download.
 
