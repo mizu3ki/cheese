@@ -30,6 +30,12 @@ jobs:
             target: x86_64-unknown-linux-gnu
           - runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
+          - runner: ubuntu-24.04
+            host: x86_64-unknown-linux-gnu
+            target: x86_64-unknown-linux-musl
+          - runner: ubuntu-24.04-arm
+            host: aarch64-unknown-linux-gnu
+            target: aarch64-unknown-linux-musl
           - runner: macos-26-intel
             target: x86_64-apple-darwin
           - runner: macos-26-intel
@@ -61,6 +67,20 @@ jobs:
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
           rustup target add --toolchain "$RUSTUP_TOOLCHAIN" "${{ matrix.target }}"
 
+      - name: Install the musl C toolchain
+        if: endsWith(matrix.target, '-linux-musl')
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          target_env=${TARGET//-/_}
+          echo "CC_${target_env}=musl-gcc" >> "$GITHUB_ENV"
+          # Use Rust's musl CRT with plain GCC to preserve static PIE on x86_64.
+          echo "CARGO_TARGET_${target_env^^}_LINKER=gcc" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_${target_env^^}_RUSTFLAGS=-C link-self-contained=yes" >> "$GITHUB_ENV"
+
       - name: Check formatting and lint
         run: |
           rustup component add rustfmt clippy
@@ -74,10 +94,24 @@ jobs:
       - name: Run compatibility tests
         if: matrix.target != 'aarch64-apple-darwin'
         # Some reference inbounds require the same preselected TCP and UDP port.
-        run: cargo xtask test-compat -- --test-threads=1
+        run: cargo xtask test-compat --target ${{ matrix.target }} -- --test-threads=1
 
       - name: Build release executable
         run: cargo build --locked --release -p cheese-box --target ${{ matrix.target }}
+
+      - name: Check the static musl executable
+        if: endsWith(matrix.target, '-linux-musl')
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          binary="target/$TARGET/release/cheese-box"
+          program_headers=$(readelf -lW "$binary")
+          if grep -qw INTERP <<< "$program_headers"; then
+            echo 'The musl executable has a dynamic interpreter.' >&2
+            exit 1
+          fi
+          "$binary" --version
 
       - name: Download the matching Cronet source archives
         shell: bash

@@ -28,7 +28,7 @@ The TLS certificates and leaf private keys in `crates/cheese-box/tests/support/t
 
 ## CI release builds
 
-CI builds `cheese-box` with Cargo's release profile and uploads `cheese-box-<target>` to the workflow run's Artifacts section. Linux, macOS, and Windows each have AMD64 and ARM64 builds. Both macOS targets build on Intel runners. The macOS ARM64 job cross-compiles and packages the executable, with workspace and compatibility test execution temporarily skipped. Each artifact includes the source for the checked-out commit and the license. The Linux and macOS bundles use a `.tar.gz` to preserve the executable bit. On Windows, run `cheese-box.exe` from the extracted artifact.
+CI builds `cheese-box` with Cargo's release profile and uploads `cheese-box-<target>` to the workflow run's Artifacts section. Linux has GNU and static musl builds for AMD64 and ARM64. Both macOS targets build on Intel runners. The macOS ARM64 job cross-compiles and packages the executable, with workspace and compatibility test execution temporarily skipped. Windows has AMD64 and ARM64 builds. Each artifact includes the source for the checked-out commit and the license. The Linux and macOS bundles use a `.tar.gz` to preserve the executable bit. On Windows, run `cheese-box.exe` from the extracted artifact.
 
 The artifact includes `cheese-cronet-source.tar.gz` and the matching SagerNet NaiveProxy source archive as `cheese-box-cronet-source.tar.gz`. CI downloads both from the same release that supplies the linked static library.
 

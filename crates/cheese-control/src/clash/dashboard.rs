@@ -248,6 +248,7 @@ fn publish(staging: TempDir, next: &Path, directory: &Path) -> io::Result<()> {
     let backup = staging.path().join("previous");
     match fs::symlink_metadata(directory) {
         Ok(metadata) if metadata.is_dir() => {
+            #[cfg(target_os = "macos")]
             if swap::directories(next, directory)? {
                 return Ok(());
             }
@@ -272,27 +273,15 @@ fn publish(staging: TempDir, next: &Path, directory: &Path) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
 mod swap {
     use std::{io, path::Path};
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(super) fn directories(next: &Path, current: &Path) -> io::Result<bool> {
         use std::{ffi::CString, os::unix::ffi::OsStrExt};
         let next = CString::new(next.as_os_str().as_bytes()).map_err(io::Error::other)?;
         let current = CString::new(current.as_os_str().as_bytes()).map_err(io::Error::other)?;
         // SAFETY: both pointers refer to valid, zero-terminated paths for the duration of the call.
-        #[cfg(target_os = "linux")]
-        let result = unsafe {
-            libc::renameat2(
-                libc::AT_FDCWD,
-                next.as_ptr(),
-                libc::AT_FDCWD,
-                current.as_ptr(),
-                libc::RENAME_EXCHANGE,
-            )
-        };
-        // SAFETY: both pointers refer to valid, zero-terminated paths for the duration of the call.
-        #[cfg(target_os = "macos")]
         let result =
             unsafe { libc::renamex_np(next.as_ptr(), current.as_ptr(), libc::RENAME_SWAP) };
         if result == 0 {
@@ -303,11 +292,6 @@ mod swap {
             Some(libc::ENOSYS | libc::ENOTSUP | libc::EINVAL) => Ok(false),
             _ => Err(error),
         }
-    }
-
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    pub(super) fn directories(_: &Path, _: &Path) -> io::Result<bool> {
-        Ok(false)
     }
 }
 
