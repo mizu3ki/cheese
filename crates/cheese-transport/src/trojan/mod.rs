@@ -1,4 +1,51 @@
 //! Trojan streams and framed datagrams over a TLS or TCP carrier.
+//!
+//! # Request and carrier
+//!
+//! The [Trojan protocol] defines a request on top of TLS. It starts with
+//! the 56-byte hex SHA-224 password digest, a CRLF, the command and
+//! [SOCKS5-style destination], then a second CRLF before the payload.
+//! The digest is the wire credential, so [`Key`] omits it from debug output.
+//!
+//! [`Client`] asks its lower [`StreamDialer`] for a connection to the Trojan
+//! server and puts the final destination in the request. The lower layer
+//! owns carrier setup, including TLS and the route to the server. This
+//! lets a Trojan hop reuse direct or detoured connections and the same
+//! authentication and framing across [V2Ray carriers](crate::v2ray).
+//! [`MultiplexClient`] layers sing-mux sessions over a Trojan connection.
+//!
+//! CONNECT goes directly into byte-stream relay. On the native carrier,
+//! Cheese tries to send the request with the first payload write to avoid
+//! a separate write for the header. A first read or flush can send the
+//! header alone, which lets a server-first protocol deliver its greeting.
+//!
+//! # UDP associations
+//!
+//! UDP ASSOCIATE uses the byte-stream carrier to carry framed datagrams.
+//! Each frame has its own address and a big-endian 16-bit payload length,
+//! so one association can carry traffic for multiple destinations.
+//! Cheese retains partial frames across canceled reads. After a canceled
+//! write, the next send finishes the pending frame before starting a new
+//! one. This keeps the peer's parser aligned with the next frame.
+//!
+//! # Inbound fallback
+//!
+//! The [upstream fallback design] lets an HTTPS service handle other traffic
+//! on the same listener. Cheese considers [`Fallback`] when the credential
+//! prefix fails authentication. It replays the inspected bytes so the
+//! fallback receives the original stream. Once the credential matches, an
+//! invalid request is handled as a Trojan protocol error.
+//!
+//! Fallback selection uses the negotiated [ALPN] when a protocol map is
+//! configured, allowing different backends for HTTP/1.1 and HTTP/2.
+//! An unmatched ALPN in a populated map leaves the connection without a
+//! fallback target. Use `cargo xtask test-compat trojan` to check interoperability
+//! with the pinned sing-box reference.
+//!
+//! [Trojan protocol]: https://trojan-gfw.github.io/trojan/protocol#valid-trojan-protocol
+//! [SOCKS5-style destination]: https://www.rfc-editor.org/rfc/rfc1928.html#section-5
+//! [upstream fallback design]: https://trojan-gfw.github.io/trojan/protocol#other-protocols
+//! [ALPN]: https://www.rfc-editor.org/rfc/rfc7301.html#section-3
 
 use crate::multiplex as mux;
 mod packet;
