@@ -168,6 +168,8 @@ async fn dns_listeners_interoperate_with_all_wire_upstreams() {
     )
     .await;
 
+    let mut front_inbound = dns_listener("front");
+    front_inbound["transport"] = json!("udp");
     for (protocol, method) in protocols
         .into_iter()
         .map(|protocol| (protocol, "POST"))
@@ -183,7 +185,7 @@ async fn dns_listeners_interoperate_with_all_wire_upstreams() {
             upstream["method"] = json!(method);
         }
         let config = json!({
-            "inbounds":[dns_listener("front")], "dns":{"servers":[upstream]},
+            "inbounds":[front_inbound], "dns":{"servers":[upstream]},
             "outbounds":[{"type":"direct","tag":"loopback"}]
         });
         let front = Server::start_config(
