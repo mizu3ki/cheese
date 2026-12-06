@@ -113,47 +113,87 @@ jobs:
           fi
           "$binary" --version
 
-      - name: Download the matching Cronet source archives
+      - name: Collect Cronet notices and source links
         shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
-          cronet_manifest=$(cargo metadata --locked --format-version 1 --filter-platform "${{ matrix.target }}" | \
+          cronet_manifest=$(cargo metadata --locked --format-version 1 --filter-platform "$TARGET" | \
             jq -er '.packages[] | select(.name == "cheese-cronet-sys") | .manifest_path | gsub("\\\\"; "/")')
-          cronet_release=$(cat "$(dirname "$cronet_manifest")/release-tag.txt")
+          cronet_release=$(tr -d '\r\n' < "$(dirname "$cronet_manifest")/release-tag.txt")
           release_url="https://github.com/mizu3ki/cheese-cronet/releases/download/$cronet_release"
-          curl --fail --location --retry 3 --silent --show-error \
-            --output target/cheese-cronet-source.tar.gz "$release_url/cheese-cronet-source.tar.gz"
-          curl --fail --location --retry 3 --silent --show-error \
-            --output target/cheese-box-cronet-source.tar.gz "$release_url/naiveproxy-source.tar.gz"
+          bundle="cheese-cronet-$TARGET.tar.gz"
+          metadata=target/distribution-metadata
+          mkdir -p "$metadata"
+          (
+            cd "$metadata"
+            curl --fail --location --retry 3 --silent --show-error --output SHA256SUMS "$release_url/SHA256SUMS"
+            curl --fail --location --retry 3 --silent --show-error --output "$bundle" "$release_url/$bundle"
+            awk -v bundle="$bundle" '$2 == bundle { print }' SHA256SUMS > bundle.sha256
+            test -s bundle.sha256
+            if command -v sha256sum >/dev/null; then
+              sha256sum --check bundle.sha256
+            else
+              shasum -a 256 --check bundle.sha256
+            fi
+            # Cargo's Cronet cache only stores the library and link metadata.
+            tar -xzf "$bundle" ./THIRD_PARTY_NOTICE ./LICENSE ./licenses/
+            mkdir -p licenses/cheese-cronet
+            mv LICENSE licenses/cheese-cronet/LICENSE
+            rm "$bundle" SHA256SUMS bundle.sha256
+          )
+          cat > "$metadata/source-links.md" <<EOF
+          **Corresponding source**
 
-      - name: Package release for Linux and macOS
-        if: runner.os != 'Windows'
-        run: |
-          mkdir -p target/distribution
-          git archive --format=tar.gz --output=target/cheese-box-source.tar.gz HEAD
-          # Keep the executable bit when GitHub wraps the artifact in a ZIP.
-          tar -czf "target/distribution/cheese-box-${{ matrix.target }}.tar.gz" \
-            LICENSE -C "$PWD/target" cheese-box-source.tar.gz cheese-cronet-source.tar.gz cheese-box-cronet-source.tar.gz \
-            -C "$PWD/target/${{ matrix.target }}/release" cheese-box
+          - Cheese Box source for this build is included in cheese-box-source.tar.gz.
+          - [Cheese Cronet $cronet_release source, patches, and build scripts]($release_url/cheese-cronet-source.tar.gz)
+          - [NaiveProxy / Chromium source for $cronet_release]($release_url/naiveproxy-source.tar.gz)
+          EOF
+          printf '\n' >> "$metadata/THIRD_PARTY_NOTICE"
+          cat "$metadata/source-links.md" >> "$metadata/THIRD_PARTY_NOTICE"
 
-      - name: Package release for Windows
-        if: runner.os == 'Windows'
+      - name: Package release
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
-          $distribution = 'target/distribution'
-          New-Item -ItemType Directory -Force $distribution | Out-Null
-          Copy-Item -Path 'target/${{ matrix.target }}/release/cheese-box.exe', 'LICENSE' -Destination $distribution
-          Copy-Item -Path 'target/cheese-cronet-source.tar.gz', 'target/cheese-box-cronet-source.tar.gz' -Destination $distribution
-          Copy-Item 'crates/cheese-tun/vendor/wintun-0.14.1/LICENSE.txt' "$distribution/Wintun-LICENSE.txt"
-          if ($env:RUNNER_ARCH -eq 'X64') {
-            Copy-Item 'crates/cheese-tun/vendor/windivert-2.2.2-A/LICENSE' "$distribution/WinDivert-LICENSE.txt"
-            # This commit is the source for the embedded WinDivert v2.2.2 release.
-            Invoke-WebRequest -Uri 'https://codeload.github.com/basil00/WinDivert/tar.gz/1789526ecfb9ff5397c94f9f54c1a3dc2fb60440' `
-              -OutFile "$distribution/WinDivert-2.2.2-source.tar.gz"
-          }
-          git archive --format=tar.gz --output="$distribution/cheese-box-source.tar.gz" HEAD
+          distribution=target/distribution
+          metadata=target/distribution-metadata
+          mkdir -p "$distribution"
+          git archive --format=tar.gz --output="$metadata/cheese-box-source.tar.gz" HEAD
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            cp LICENSE "target/$TARGET/release/cheese-box.exe" "$distribution/"
+            cp -R "$metadata/THIRD_PARTY_NOTICE" "$metadata/licenses" "$metadata/cheese-box-source.tar.gz" "$distribution/"
+            cp 'crates/cheese-tun/vendor/wintun-0.14.1/LICENSE.txt' "$distribution/Wintun-LICENSE.txt"
+            if [[ "$RUNNER_ARCH" == X64 ]]; then
+              cp 'crates/cheese-tun/vendor/windivert-2.2.2-A/LICENSE' "$distribution/WinDivert-LICENSE.txt"
+              # This commit is the source for the embedded WinDivert v2.2.2 release.
+              curl --fail --location --retry 3 --silent --show-error \
+                --output "$distribution/WinDivert-2.2.2-source.tar.gz" \
+                'https://codeload.github.com/basil00/WinDivert/tar.gz/1789526ecfb9ff5397c94f9f54c1a3dc2fb60440'
+            fi
+          else
+            # Keep the executable bit when GitHub wraps the artifact in a ZIP.
+            tar -czf "$distribution/cheese-box-$TARGET.tar.gz" LICENSE \
+              -C "$PWD/$metadata" THIRD_PARTY_NOTICE licenses cheese-box-source.tar.gz \
+              -C "$PWD/target/$TARGET/release" cheese-box
+          fi
 
       - name: Upload release artifact
+        id: release-artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cheese-box-${{ matrix.target }}
           path: target/distribution/
           if-no-files-found: error
+
+      - name: Link to the binary and its corresponding source
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          ARTIFACT_URL: ${{ steps.release-artifact.outputs.artifact-url }}
+        run: |
+          {
+            printf '### [Download cheese-box-%s](%s)\n\n' "$TARGET" "$ARTIFACT_URL"
+            cat target/distribution-metadata/source-links.md
+          } >> "$GITHUB_STEP_SUMMARY"
