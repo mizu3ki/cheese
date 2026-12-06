@@ -60,7 +60,7 @@ fuzz_target!(|input: (StreamParams, Vec<Operation>)| {
             Operation::ReceivedReset(rs) => {
                 let _ = Streams::new(&mut state, &conn_state)
                     .state()
-                    .received_reset(rs);
+                    .received_reset(std::time::Instant::now(), rs); // Cheese fork
             }
             Operation::Reset(id) => {
                 let _ =

@@ -6,9 +6,11 @@ license.workspace = true
 
 [features]
 naiveproxy = ["dep:cheese-cronet"]
+hysteria2-cronet = ["naiveproxy", "dep:cheese-cronet-sys"]
 
 [dependencies]
-cheese-cronet = { version = "0.1.4", optional = true }
+cheese-cronet = { version = "0.1.5", optional = true }
+cheese-cronet-sys = { version = "0.1.5", optional = true }
 cheese-platform = { path = "../cheese-platform" }
 cheese-multiplex = { path = "../cheese-multiplex" }
 cheese-v2ray = { path = "../cheese-v2ray" }

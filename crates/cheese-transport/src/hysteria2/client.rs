@@ -1,6 +1,5 @@
 use std::{
     collections::HashMap,
-    future::poll_fn,
     io,
     net::SocketAddr,
     pin::Pin,
@@ -14,7 +13,7 @@ use std::{
 
 use bytes::Bytes;
 use hyper::{Request, header::HeaderValue};
-use quinn::{ClientFlight, Connection, Endpoint, EndpointConfig, crypto::rustls::QuicClientConfig};
+use quinn::{Connection, Endpoint, EndpointConfig, crypto::rustls::QuicClientConfig};
 use quinn_proto::{ConnectionIdGenerator, RandomConnectionIdGenerator};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
@@ -50,7 +49,24 @@ pub struct ClientOptions {
     pub bandwidth: Bandwidth,
     /// QUIC connection and transport limits.
     pub quic: QuicOptions,
-    /// Use the Chrome QUIC handshake for this client.
+    /// Use the Chrome Parrot handshake profile based on sing-box 1.14.6 and its
+    /// quic-go fork.
+    ///
+    /// The profile sends Handshake and the first 1-RTT packet in separate UDP
+    /// datagrams. Chrome 154 can send them together and include an Initial ACK
+    /// if one is due. Initial ACK timing and the first 1-RTT packet's contents
+    /// also differ. The Hysteria 2 client advertises a 10 MiB field section
+    /// limit in its HTTP/3 SETTINGS, matching sing-box.
+    ///
+    /// Cold loopback handshakes can also differ from sing-box in the order of
+    /// the first 1-RTT frames. Cheese can send SETTINGS before the ACK and
+    /// connection ID retirement when it processes the server's new connection
+    /// ID after the HTTP/3 startup. The encoded ACK delay can differ as well.
+    ///
+    /// The client sends receive flow-control updates after consuming a
+    /// quarter of its window in both modes. With this option enabled, the
+    /// client starts with 6 MiB per stream and 15 MiB per connection and can
+    /// grow to the configured limits. The disabled mode uses fixed windows.
     pub chrome_parrot: bool,
     /// Optional packet obfuscation, which must match the server settings.
     pub obfs: Option<Obfuscation>,
@@ -88,7 +104,6 @@ enum Carrier {
 struct Connected {
     endpoint: Endpoint,
     conn: Connection,
-    flight: Option<ClientFlight>,
 }
 
 struct Link {
@@ -144,7 +159,10 @@ impl Client {
             ipv6.transport_config(Arc::new(chrome_parrot::transport(&quic, true)?));
             Some(ipv6)
         } else {
-            config.transport_config(Arc::new(quic.transport()?));
+            let (stream_window, connection_window) = quic.receive_windows()?;
+            let mut transport = quic.transport()?;
+            transport.quic_go_receive_window_limits(stream_window, connection_window);
+            config.transport_config(Arc::new(transport));
             None
         };
         let mut password = HeaderValue::from_str(&password).map_err(invalid)?;
@@ -205,7 +223,6 @@ impl Client {
                 peer,
                 &self.server_name,
                 self.handshake_timeout,
-                self.ipv6_config.is_some(),
             )
             .await?;
             let mut link = self.authenticate(Carrier::Connected(pair)).await?;
@@ -317,37 +334,11 @@ impl Client {
     }
 
     async fn authenticate(&self, carrier: Carrier) -> io::Result<Link> {
-        let Connected {
-            endpoint,
-            conn,
-            mut flight,
-        } = match carrier {
+        let Connected { endpoint, conn } = match carrier {
             Carrier::Path(path) => self.connect(path).await?,
             Carrier::Connected(connection) => connection,
         };
-        let authenticate = self.authenticate_connected(endpoint, conn);
-        if flight.is_none() {
-            return authenticate.await;
-        }
-        // In loopback captures both clients sent HTTP/3 data before HANDSHAKE_DONE.
-        // h3 sent a 32-byte SETTINGS payload with GREASE and a max field section
-        // size of 2^62 - 1. sing-box 1.14.6 sent 5 bytes with only a 10 MiB max
-        // field section size. Our first STREAM packet bundled the control stream,
-        // both QPACK streams, and the request. The reference sent the control
-        // stream, the request, or both in its first STREAM packet.
-        //
-        // Let the endpoint dispatch the rest of the peer's flight before
-        // releasing our own. In particular, a first spare CID can follow Finished.
-        tokio::task::yield_now().await;
-        let mut authenticate = std::pin::pin!(authenticate);
-        poll_fn(|cx| {
-            let result = authenticate.as_mut().poll(cx);
-            // Give HTTP/3 one poll to queue its initial writes, then release
-            // the flight so authentication can receive a response.
-            drop(flight.take());
-            result
-        })
-        .await
+        self.authenticate_connected(endpoint, conn).await
     }
 
     async fn authenticate_connected(
@@ -355,7 +346,12 @@ impl Client {
         endpoint: Endpoint,
         conn: Connection,
     ) -> io::Result<Link> {
-        let (mut driver, mut sender) = h3::client::new(h3_quinn::Connection::new(conn.clone()))
+        // Match the HTTP/3 settings used by sing-box's quic-go client.
+        let (mut driver, mut sender) = h3::client::builder()
+            .max_field_section_size(10 * 1024 * 1024)
+            .send_grease(false)
+            .omit_disabled_settings(true)
+            .build(h3_quinn::Connection::new(conn.clone()))
             .await
             .map_err(io::Error::other)?;
         let auth = async {
@@ -437,7 +433,6 @@ impl Client {
                     remote,
                     &self.server_name,
                     self.handshake_timeout,
-                    self.ipv6_config.is_some(),
                 )
                 .await
             }
@@ -468,22 +463,13 @@ impl Client {
             let hopping = self.hopping.clone().map(|ports| (remote, ports));
             let options = options.clone();
             let handshake_timeout = self.handshake_timeout;
-            let defer_client_flight = self.ipv6_config.is_some();
             attempts.spawn(async move {
                 let socket = super::socket::direct(
                     options.bind_std_udp_to(options.source_address(remote), remote)?,
                 )?;
                 let endpoint =
                     super::socket::endpoint(socket, endpoint_config, None, obfs, hopping)?;
-                connect(
-                    endpoint,
-                    config,
-                    remote,
-                    &name,
-                    handshake_timeout,
-                    defer_client_flight,
-                )
-                .await
+                connect(endpoint, config, remote, &name, handshake_timeout).await
             });
         }
         let mut error = io::Error::new(
@@ -506,22 +492,16 @@ async fn connect(
     remote: SocketAddr,
     server_name: &str,
     handshake_timeout: Option<Duration>,
-    defer_client_flight: bool,
 ) -> io::Result<Connected> {
     let connecting = endpoint
         .connect_with(config, remote, server_name)
         .map_err(io::Error::other)?;
-    let flight = defer_client_flight.then(|| connecting.defer_client_flight());
     let conn = match handshake_timeout {
         Some(duration) => timeout(duration, connecting).await?,
         None => connecting.await,
     }
     .map_err(io::Error::other)?;
-    Ok(Connected {
-        endpoint,
-        conn,
-        flight,
-    })
+    Ok(Connected { endpoint, conn })
 }
 
 impl Link {

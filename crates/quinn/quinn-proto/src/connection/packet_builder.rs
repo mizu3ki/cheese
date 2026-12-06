@@ -78,6 +78,7 @@ impl PacketBuilder {
             }
         }
 
+        // Cheese fork: size packet numbers using the quic-go ChromeParrot rule.
         let chrome_cwnd_packets = conn.chrome_cwnd_packets();
         let space = &mut conn.spaces[space_id];
         let exact_number = match space_id {
@@ -264,7 +265,7 @@ impl PacketBuilder {
         }
     }
 
-    /// Rewrites a ChromeParrot client's Initial packet that carries CRYPTO data
+    /// Cheese fork: rewrites a ChromeParrot client's Initial packet that carries CRYPTO data
     /// and padding with quic-go's chaos protection: same size, the ACK first,
     /// the rest cut up, mixed with PINGs and padding runs, and shuffled.
     ///

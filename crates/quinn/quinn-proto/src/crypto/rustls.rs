@@ -374,6 +374,7 @@ impl crypto::ClientConfig for QuicClientConfig {
                         .to_owned(),
                     to_vec(params),
                 )
+                // Cheese fork: report errors from the custom ClientHello configuration.
                 .map_err(|error| ConnectError::InvalidCryptoConfig(error.to_string()))?,
             ),
             suite: self.initial,

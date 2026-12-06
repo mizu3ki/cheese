@@ -327,6 +327,7 @@ impl RttEstimator {
         self.min
     }
 
+    // Cheese fork: distinguish the first ChromeParrot PTO from a measured RTT.
     pub(super) fn has_sample(&self) -> bool {
         self.smoothed.is_some()
     }

@@ -18,6 +18,7 @@ pub(super) fn transport(options: &QuicOptions, ipv6: bool) -> io::Result<quinn::
     } else {
         INITIAL_PACKET_SIZE_V4
     };
+    let (stream_limit, connection_limit) = options.receive_windows()?;
     let mut options = options.clone();
     options.idle_timeout = Duration::from_secs(30);
     options.stream_receive_window = 6 * 1024 * 1024;
@@ -29,6 +30,7 @@ pub(super) fn transport(options: &QuicOptions, ipv6: bool) -> io::Result<quinn::
         .max_concurrent_uni_streams(103u32.into())
         .min_mtu(initial_mtu)
         .initial_rtt(Duration::from_millis(100))
+        .quic_go_receive_window_limits(stream_limit, connection_limit)
         .chrome_parrot(true);
     Ok(transport)
 }

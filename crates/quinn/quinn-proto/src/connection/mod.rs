@@ -15,12 +15,12 @@ use thiserror::Error;
 use tracing::{debug, error, trace, trace_span, warn};
 
 use crate::{
-    Dir, Duration, EndpointConfig, Frame, Instant, INITIAL_MTU, MAX_CID_SIZE, MAX_STREAM_COUNT,
+    Dir, Duration, EndpointConfig, Frame, INITIAL_MTU, Instant, MAX_CID_SIZE, MAX_STREAM_COUNT,
     MIN_INITIAL_SIZE, Side, StreamId, TIMER_GRANULARITY, TokenStore, Transmit, TransportError,
     TransportErrorCode, VarInt,
+    chrome_parrot::{self, GoPcg},
     cid_generator::ConnectionIdGenerator,
     cid_queue::CidQueue,
-    chrome_parrot::{self, GoPcg},
     coding::BufMutExt,
     config::{ServerConfig, TransportConfig},
     crypto::{self, KeyPair, Keys, PacketKey},
@@ -246,7 +246,7 @@ pub struct Connection {
     stats: ConnectionStats,
     /// QUIC version used for the connection.
     version: u32,
-    /// How a ChromeParrot client shapes its packets, see
+    /// Cheese fork: ChromeParrot packet shaping state. See
     /// [`TransportConfig::chrome_parrot`]
     chrome: Option<ChromeState>,
 }
@@ -282,8 +282,7 @@ impl Connection {
             client_hello: None,
         });
         let mut rng = StdRng::from_seed(rng_seed);
-        let chrome = (side.is_client() && config.chrome_parrot)
-            .then(|| ChromeState::new(config.chrome_parrot_seed));
+        let chrome = (side.is_client() && config.chrome_parrot).then(ChromeState::new);
         let mut this = Self {
             endpoint_config,
             crypto,
@@ -374,6 +373,10 @@ impl Connection {
         if this.chrome.is_some() {
             // quic-go numbers a ChromeParrot client's first Initial packet 1.
             this.spaces[SpaceId::Initial].next_packet_number = 1;
+        }
+        // Cheese fork: use quic-go flow control whenever the caller sets its limits.
+        if let Some((stream, connection)) = this.config.quic_go_receive_window_limits {
+            this.streams.enable_window_tuning(stream, connection);
         }
         if path_validated {
             this.on_path_validated();
@@ -479,7 +482,7 @@ impl Connection {
             false => 1,
             true => max_datagrams,
         };
-        // A ChromeParrot client sends one packet per datagram until the handshake
+        // Cheese fork: ChromeParrot sends one packet per datagram until the handshake
         // is confirmed, pads each datagram carrying an Initial packet to the
         // current MTU, and does not clamp its loss probes below the minimum MTU.
         // A close is packed as stock quinn packs it, every space in one
@@ -502,7 +505,6 @@ impl Connection {
             true => self.config.min_mtu.max(INITIAL_MTU),
             false => min_mtu,
         };
-        let mut probe_datagram = false;
 
         let mut num_datagrams = 0;
         // Position in `buf` of the first byte of the current UDP datagram. When coalescing QUIC
@@ -744,7 +746,6 @@ impl Connection {
                 }
 
                 // Allocate space for another datagram
-                probe_datagram = self.spaces[space_id].loss_probes != 0;
                 let next_datagram_size_limit = match self.spaces[space_id].loss_probes {
                     0 => segment_size,
                     _ => {
@@ -924,7 +925,8 @@ impl Connection {
 
             let sent =
                 self.populate_packet(now, space_id, buf, builder.max_size, builder.exact_number);
-            if chrome_handshake && space_id == SpaceId::Handshake && sent.is_ack_only(&self.streams) {
+            if chrome_handshake && space_id == SpaceId::Handshake && sent.is_ack_only(&self.streams)
+            {
                 builder.ack_eliciting = false;
             }
 
@@ -972,15 +974,18 @@ impl Connection {
                 builder.pad_to(segment_size as u16);
             }
 
-            // The room an Initial packet leaves in its datagram, which quic-go's
-            // ChromeParrot records for every datagram it packs before the
-            // handshake is confirmed, other than a loss probe
+            // Cheese fork: quic-go records the room an Initial leaves in its
+            // datagram, including Initial loss probes.
             let initial_room = match builder.space {
                 SpaceId::Initial => builder.min_size.saturating_sub(buf.len()),
                 _ => 0,
             };
+            let last_packet_number = builder.exact_number;
             builder.finish_and_track(now, self, sent_frames, buf);
-            if chrome_handshake && !probe_datagram {
+            self.path
+                .congestion
+                .on_sent(now, buf.len() as u64, last_packet_number);
+            if chrome_handshake {
                 if let Some(chrome) = self.chrome.as_mut() {
                     chrome.last_datagram_padding = initial_room as u64;
                 }
@@ -2258,6 +2263,11 @@ impl Connection {
         self.spaces[space].crypto = Some(crypto);
         debug_assert!(space as usize > self.highest_space as usize);
         self.highest_space = space;
+        // Cheese fork: quic-go sizes packet numbers against the full datagram
+        // again when it installs keys for a new encryption level.
+        if let Some(chrome) = &mut self.chrome {
+            chrome.last_datagram_padding = 0;
+        }
         if space == SpaceId::Data && self.side.is_client() {
             // Discard 0-RTT keys because 1-RTT keys are available.
             self.zero_rtt_crypto = None;
@@ -2864,7 +2874,12 @@ impl Connection {
                     self.read_crypto(SpaceId::Data, &frame, payload_len)?;
                 }
                 Frame::Stream(frame) => {
-                    if self.streams.received(frame, payload_len)?.should_transmit() {
+                    // Cheese fork: time receive window epochs from packet arrival.
+                    if self
+                        .streams
+                        .received(now, frame, payload_len)?
+                        .should_transmit()
+                    {
                         self.spaces[SpaceId::Data].pending.max_data = true;
                     }
                 }
@@ -2910,7 +2925,8 @@ impl Connection {
                     self.streams.received_max_streams(dir, count)?;
                 }
                 Frame::ResetStream(frame) => {
-                    if self.streams.received_reset(frame)?.should_transmit() {
+                    if self.streams.received_reset(now, frame)?.should_transmit() {
+                        // Cheese fork
                         self.spaces[SpaceId::Data].pending.max_data = true;
                     }
                 }
@@ -3420,6 +3436,7 @@ impl Connection {
                 &mut sent.retransmits,
                 &mut self.stats.frame_tx,
                 max_size,
+                (now, self.path.rtt.has_sample().then(|| self.path.rtt.get())), // Cheese fork
             );
         }
 
@@ -4310,9 +4327,9 @@ struct ChromeState {
 }
 
 impl ChromeState {
-    fn new(seed: Option<[u8; 16]>) -> Self {
+    fn new() -> Self {
         Self {
-            rng: seed.map_or_else(GoPcg::from_entropy, GoPcg::new),
+            rng: GoPcg::from_entropy(),
             last_datagram_padding: 0,
             initial_crypto_sent: false,
             handshake_crypto_sent: 0,

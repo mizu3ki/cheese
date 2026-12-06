@@ -19,17 +19,11 @@
 //!
 //! # ChromeParrot
 //!
-//! [`ClientOptions::chrome_parrot`] selects the client's QUIC handshake profile.
+//! [`ClientOptions::chrome_parrot`] selects a QUIC handshake profile based on
+//! sing-box 1.14.6 and its quic-go fork.
 //! The CLI test `hysteria2_chrome_parrot_selects_the_initial_packet_format`
 //! checks the first Initial's UDP payload size and source connection ID length
 //! with the option enabled and disabled.
-//!
-//! Loopback captures against sing-box 1.14.6 matched the packet number widths
-//! of the first two Initials across eight connections per IP family. Later
-//! Initial ACKs differed in packet splitting and packet number width. Both
-//! clients led with ACK and RETIRE_CONNECTION_ID in 1-RTT. An extra byte of
-//! ACK delay made Cheese's packet 34 bytes in 10 of 16 samples. The reference
-//! sent 33 bytes in all 16 samples.
 //!
 //! [Hysteria 2 protocol]: https://v2.hysteria.network/docs/developers/Protocol/
 //! [HTTP/3]: https://www.rfc-editor.org/rfc/rfc9114.html
@@ -39,6 +33,10 @@
 mod chrome_parrot;
 mod client;
 mod congestion;
+#[cfg(feature = "hysteria2-cronet")]
+mod cronet;
+#[cfg(feature = "hysteria2-cronet")]
+pub use cronet::{Client as CronetClient, ClientOptions as CronetClientOptions};
 mod obfs;
 mod packet;
 mod realm;
@@ -81,8 +79,14 @@ pub struct QuicOptions {
     /// Interval at which QUIC sends keep-alive packets when idle.
     pub keep_alive: Duration,
     /// Receive flow-control window per QUIC stream, in bytes.
+    ///
+    /// Chrome Parrot starts at 6 MiB and uses this value as its auto-tuning limit,
+    /// with a minimum limit of 6 MiB.
     pub stream_receive_window: u64,
     /// Aggregate receive flow-control window per QUIC connection, in bytes.
+    ///
+    /// Chrome Parrot starts at 15 MiB and uses this value as its auto-tuning limit,
+    /// with a minimum limit of 15 MiB.
     pub connection_receive_window: u64,
     /// Maximum number of concurrently open bidirectional streams initiated by the peer.
     pub max_streams: u32,
@@ -113,7 +117,15 @@ impl Default for QuicOptions {
 }
 
 impl QuicOptions {
+    fn receive_windows(&self) -> io::Result<(quinn::VarInt, quinn::VarInt)> {
+        Ok((
+            quinn::VarInt::from_u64(self.stream_receive_window).map_err(invalid)?,
+            quinn::VarInt::from_u64(self.connection_receive_window).map_err(invalid)?,
+        ))
+    }
+
     fn transport(&self) -> io::Result<quinn::TransportConfig> {
+        let (stream_window, connection_window) = self.receive_windows()?;
         let mut transport = quinn::TransportConfig::default();
         transport
             .congestion_controller_factory(std::sync::Arc::new(congestion::Factory(
@@ -122,12 +134,8 @@ impl QuicOptions {
             )))
             .max_idle_timeout(Some(self.idle_timeout.try_into().map_err(invalid)?))
             .keep_alive_interval(Some(self.keep_alive))
-            .stream_receive_window(
-                quinn::VarInt::from_u64(self.stream_receive_window).map_err(invalid)?,
-            )
-            .receive_window(
-                quinn::VarInt::from_u64(self.connection_receive_window).map_err(invalid)?,
-            )
+            .stream_receive_window(stream_window)
+            .receive_window(connection_window)
             .max_concurrent_bidi_streams(self.max_streams.into())
             .initial_mtu(self.initial_mtu)
             .datagram_receive_buffer_size(Some(2 * 1024 * 1024))

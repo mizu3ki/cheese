@@ -101,6 +101,15 @@ pub(super) fn endpoint(
     obfs: Option<Obfuscation>,
     hopping: Option<(SocketAddr, PortHopping)>,
 ) -> io::Result<Endpoint> {
+    let socket = wrap(socket, obfs, hopping)?;
+    Endpoint::new_with_abstract_socket(config, server, socket, Arc::new(TokioRuntime))
+}
+
+pub(super) fn wrap(
+    socket: Arc<dyn AsyncUdpSocket>,
+    obfs: Option<Obfuscation>,
+    hopping: Option<(SocketAddr, PortHopping)>,
+) -> io::Result<Arc<dyn AsyncUdpSocket>> {
     if let Some((_, ports)) = &hopping
         && (ports.ports.is_empty()
             || ports
@@ -132,7 +141,7 @@ pub(super) fn endpoint(
             }),
         })
     };
-    Endpoint::new_with_abstract_socket(config, server, socket, Arc::new(TokioRuntime))
+    Ok(socket)
 }
 
 struct FragmentBatch {

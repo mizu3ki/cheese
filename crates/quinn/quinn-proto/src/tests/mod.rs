@@ -1816,6 +1816,40 @@ fn conn_flow_control() {
     );
 }
 
+// Cheese fork: the quic-go threshold also applies to clients without Chrome Parrot.
+#[test]
+fn quic_go_fixed_receive_windows_without_parrot() {
+    let _guard = subscribe();
+    let window = VarInt::from_u32(64);
+    let mut transport = TransportConfig::default();
+    transport
+        .stream_receive_window(window)
+        .receive_window(window)
+        .quic_go_receive_window_limits(window, window);
+    let mut config = client_config();
+    config.transport_config(transport.into());
+    let mut pair = Pair::default();
+    let (client, server) = pair.connect_with(config);
+    let stream = pair.server_streams(server).open(Dir::Uni).unwrap();
+    let payload = [0; 65];
+    assert_eq!(pair.server_send(server, stream).write(&payload), Ok(64));
+    pair.drive();
+    assert_eq!(pair.client_streams(client).accept(Dir::Uni), Some(stream));
+
+    for (length, updates) in [(8, 0), (7, 0), (1, 1), (48, 2)] {
+        let mut recv = pair.client_recv(client, stream);
+        let mut chunks = recv.read(true).unwrap();
+        assert_eq!(chunks.next(length).unwrap().unwrap().bytes.len(), length);
+        let _ = chunks.finalize();
+        pair.drive();
+
+        let sent = pair.client_conn_mut(client).stats().frame_tx;
+        assert_eq!(sent.max_stream_data, updates);
+        assert_eq!(sent.max_data, updates);
+    }
+    assert_eq!(pair.server_send(server, stream).write(&payload), Ok(64));
+}
+
 #[test]
 fn stop_opens_bidi() {
     let _guard = subscribe();

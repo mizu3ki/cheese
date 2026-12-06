@@ -4,11 +4,11 @@ use std::mem;
 use thiserror::Error;
 use tracing::debug;
 
-use super::state::get_or_insert_recv;
 use super::{ClosedStream, Retransmits, ShouldTransmit, StreamId, StreamsState};
+use super::{flow_control::WindowEpoch, state::get_or_insert_recv}; // Cheese fork
 use crate::connection::assembler::{Assembler, Chunk, IllegalOrderedRead};
 use crate::connection::streams::state::StreamRecv;
-use crate::{TransportError, VarInt, frame};
+use crate::{Duration, Instant, TransportError, VarInt, frame}; // Cheese fork
 
 #[derive(Debug, Default)]
 pub(super) struct Recv {
@@ -18,6 +18,7 @@ pub(super) struct Recv {
     sent_max_stream_data: u64,
     pub(super) end: u64,
     pub(super) stopped: bool,
+    auto_window: Option<(u64, WindowEpoch)>, // Cheese fork: size and tuning epoch.
 }
 
 impl Recv {
@@ -28,6 +29,7 @@ impl Recv {
             sent_max_stream_data: initial_max_data,
             end: 0,
             stopped: false,
+            auto_window: None, // Cheese fork
         })
     }
 
@@ -38,6 +40,7 @@ impl Recv {
         self.sent_max_stream_data = initial_max_data;
         self.end = 0;
         self.stopped = false;
+        self.auto_window = None; // Cheese fork
     }
 
     /// Process a STREAM frame
@@ -109,8 +112,13 @@ impl Recv {
     /// transmission of the value is recommended. If the boolean value is
     /// `false` the new window should only be transmitted if a previous transmission
     /// had failed.
-    pub(super) fn max_stream_data(&mut self, stream_receive_window: u64) -> (u64, ShouldTransmit) {
-        let max_stream_data = self.assembler.bytes_read() + stream_receive_window;
+    pub(super) fn max_stream_data(&self, stream_receive_window: u64) -> (u64, ShouldTransmit) {
+        // Cheese fork: use quic-go's quarter-window threshold when auto-tuning.
+        let (window, threshold) = match &self.auto_window {
+            Some((window, _)) => (*window, window.div_ceil(4)),
+            None => (stream_receive_window, stream_receive_window / 8),
+        };
+        let max_stream_data = self.assembler.bytes_read() + window;
 
         // Only announce a window update if it's significant enough
         // to make it worthwhile sending a MAX_STREAM_DATA frame.
@@ -120,8 +128,40 @@ impl Recv {
         // smaller than `stream_receive_window` in order to make sure the stream
         // does not get stuck.
         let diff = max_stream_data - self.sent_max_stream_data;
-        let transmit = self.can_send_flow_control() && diff >= (stream_receive_window / 8);
+        let transmit = self.can_send_flow_control()
+            && diff >= threshold
+            && (self.auto_window.is_none() || self.sent_max_stream_data < VarInt::MAX.into_inner());
         (max_stream_data, ShouldTransmit(transmit))
+    }
+
+    // Cheese fork: start the epoch when the first data arrives.
+    pub(super) fn start_window_tuning(&mut self, now: Instant, initial: u64) {
+        self.auto_window
+            .get_or_insert_with(|| (initial, WindowEpoch::new(now, 0)));
+    }
+
+    // Cheese fork: tune only when enough data has been consumed for a new update.
+    pub(super) fn tune_window(
+        &mut self,
+        now: Instant,
+        rtt: Option<Duration>,
+        initial: u64,
+        limit: u64,
+    ) -> (u64, Option<u64>) {
+        let (max, due) = self.max_stream_data(initial);
+        let Some((window, epoch)) = &mut self.auto_window else {
+            return (max, None);
+        };
+        if !due.0 {
+            return (max.min(VarInt::MAX.into_inner()), None);
+        }
+        let read = self.assembler.bytes_read();
+        let old = *window;
+        *window = epoch.tune(now, rtt, read, old, limit);
+        (
+            (read + *window).min(VarInt::MAX.into_inner()),
+            (*window > old).then_some(*window),
+        )
     }
 
     /// Records that a `MAX_STREAM_DATA` announcing a certain window was sent
@@ -361,7 +401,7 @@ impl<'a> Chunks<'a> {
         let mut should_transmit = self.streams.queue_max_stream_id(self.pending);
 
         // If the stream hasn't finished, we may need to issue stream-level flow control credit
-        if let ChunksState::Readable(mut rs) = state {
+        if let ChunksState::Readable(rs) = state {
             let (_, max_stream_data) = rs.max_stream_data(self.streams.stream_receive_window);
             should_transmit |= max_stream_data.0;
             if max_stream_data.0 {

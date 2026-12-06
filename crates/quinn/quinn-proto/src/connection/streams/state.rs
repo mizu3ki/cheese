@@ -8,12 +8,20 @@ use bytes::BufMut;
 use rustc_hash::FxHashMap;
 use tracing::{debug, error, trace};
 
+use super::flow_control::WindowEpoch; // Cheese fork
 use super::{
     PendingStreamsQueue, Recv, Retransmits, Send, SendState, ShouldTransmit, StreamEvent,
     StreamHalf, ThinRetransmits,
 };
 use crate::{
-    Dir, MAX_STREAM_COUNT, Side, StreamId, TransportError, VarInt,
+    Dir,
+    Duration,
+    Instant,
+    MAX_STREAM_COUNT,
+    Side,
+    StreamId,
+    TransportError,
+    VarInt, // Cheese fork: timing.
     coding::BufMutExt,
     connection::stats::FrameStats,
     frame::{self, FrameStruct, StreamMetaVec},
@@ -110,8 +118,9 @@ pub struct StreamsState {
     pub(super) connection_blocked: Vec<StreamId>,
     /// Connection-level flow control budget dictated by the peer
     pub(super) max_data: u64,
-    /// The initial receive window
+    /// The current receive window
     receive_window: u64,
+    window_tuning: Option<ReceiveWindowTuning>, // Cheese fork
     /// Limit on incoming data, which is transmitted through `MAX_DATA` frames
     local_max_data: u64,
     /// The last value of `MAX_DATA` which had been queued for transmission in
@@ -141,6 +150,15 @@ pub struct StreamsState {
     ///
     /// A new frame is only queued once the peer has raised the limit.
     pub(super) data_blocked_limit: Option<u64>,
+}
+
+// Cheese fork: quic-go connection flow control and per-stream tuning limit.
+#[derive(Debug)]
+struct ReceiveWindowTuning {
+    stream_limit: u64,
+    connection_limit: u64,
+    bytes_read: u64,
+    epoch: Option<WindowEpoch>,
 }
 
 impl StreamsState {
@@ -174,6 +192,7 @@ impl StreamsState {
             connection_blocked: Vec::new(),
             max_data: 0,
             receive_window: receive_window.into(),
+            window_tuning: None, // Cheese fork
             local_max_data: receive_window.into(),
             sent_max_data: receive_window,
             data_sent: 0,
@@ -195,6 +214,16 @@ impl StreamsState {
         }
 
         this
+    }
+
+    // Cheese fork: initialize auto-tuning without changing the advertised windows.
+    pub(in crate::connection) fn enable_window_tuning(&mut self, stream: VarInt, conn: VarInt) {
+        self.window_tuning = Some(ReceiveWindowTuning {
+            stream_limit: self.stream_receive_window.max(stream.into_inner()),
+            connection_limit: self.receive_window.max(conn.into_inner()),
+            bytes_read: 0,
+            epoch: None,
+        });
     }
 
     pub(crate) fn set_params(&mut self, params: &TransportParameters) {
@@ -259,6 +288,7 @@ impl StreamsState {
     /// If successful, returns whether a `MAX_DATA` frame needs to be transmitted
     pub(crate) fn received(
         &mut self,
+        now: Instant, // Cheese fork: start the tuning epoch at packet reception.
         frame: frame::Stream,
         payload_len: usize,
     ) -> Result<ShouldTransmit, TransportError> {
@@ -286,6 +316,11 @@ impl StreamsState {
 
         let (new_bytes, closed) =
             rs.ingest(frame, payload_len, self.data_recvd, self.local_max_data)?;
+        // Cheese fork: start an epoch on the first advance of the receive offset.
+        if let Some(tuning) = self.window_tuning.as_mut().filter(|_| new_bytes != 0) {
+            rs.start_window_tuning(now, self.stream_receive_window);
+            tuning.epoch.get_or_insert_with(|| WindowEpoch::new(now, 0));
+        }
         self.data_recvd = self.data_recvd.saturating_add(new_bytes);
 
         if !rs.stopped {
@@ -309,6 +344,7 @@ impl StreamsState {
     #[allow(unreachable_pub)] // fuzzing only
     pub fn received_reset(
         &mut self,
+        now: Instant, // Cheese fork: a reset can be the first bytes counted for the connection.
         frame: frame::ResetStream,
     ) -> Result<ShouldTransmit, TransportError> {
         let frame::ResetStream {
@@ -357,6 +393,14 @@ impl StreamsState {
         // Update connection-level flow control
         Ok(if credited != final_offset.into_inner() {
             // credited is always <= end, so this won't underflow.
+            // Cheese fork: count the final offset before returning its flow control credit.
+            if let Some(tuning) = self
+                .window_tuning
+                .as_mut()
+                .filter(|_| u64::from(final_offset) > end)
+            {
+                tuning.epoch.get_or_insert_with(|| WindowEpoch::new(now, 0));
+            }
             self.data_recvd = self
                 .data_recvd
                 .saturating_add(u64::from(final_offset) - end);
@@ -441,6 +485,7 @@ impl StreamsState {
         retransmits: &mut ThinRetransmits,
         stats: &mut FrameStats,
         max_size: usize,
+        (now, rtt): (Instant, Option<Duration>), // Cheese fork: time the updates with the current RTT.
     ) {
         // RESET_STREAM
         while buf.len() + frame::ResetStream::SIZE_BOUND < max_size {
@@ -492,7 +537,7 @@ impl StreamsState {
             // `local_max_data` can grow bigger than `VarInt`.
             // For transmission inside QUIC frames we need to clamp it to the
             // maximum allowed `VarInt` size.
-            let max = VarInt::try_from(self.local_max_data).unwrap_or(VarInt::MAX);
+            let max = self.max_data_update(now, rtt); // Cheese fork
 
             trace!(value = max.into_inner(), "MAX_DATA");
             if max > self.sent_max_data {
@@ -529,8 +574,18 @@ impl StreamsState {
             }
             retransmits.get_or_create().max_stream_data.insert(id);
 
-            let (max, _) = rs.max_stream_data(self.stream_receive_window);
+            // Cheese fork: tune only on a new window update, using the packet's time.
+            let (max, grown) = match &self.window_tuning {
+                Some(tuning) => {
+                    rs.tune_window(now, rtt, self.stream_receive_window, tuning.stream_limit)
+                }
+                None => (rs.max_stream_data(self.stream_receive_window).0, None),
+            };
             rs.record_sent_max_stream_data(max);
+            if let Some(window) = grown {
+                self.follow_stream_window(now, window);
+                pending.max_data |= self.should_send_max_data().0;
+            }
 
             trace!(stream = %id, max = max, "MAX_STREAM_DATA");
             buf.write(frame::FrameType::MAX_STREAM_DATA);
@@ -974,6 +1029,10 @@ impl StreamsState {
     /// suppress sending further updates until the window increases significantly
     /// again.
     pub(super) fn add_read_credits(&mut self, credits: u64) -> ShouldTransmit {
+        // Cheese fork: track bytes read independently of window size changes.
+        if let Some(tuning) = &mut self.window_tuning {
+            tuning.bytes_read = tuning.bytes_read.saturating_add(credits);
+        }
         if credits > self.receive_window_shrink_debt {
             let net_credits = credits - self.receive_window_shrink_debt;
             self.local_max_data = self.local_max_data.saturating_add(net_credits);
@@ -982,7 +1041,11 @@ impl StreamsState {
             self.receive_window_shrink_debt -= credits;
         }
 
-        if self.local_max_data > VarInt::MAX.into_inner() {
+        self.should_send_max_data()
+    }
+
+    fn should_send_max_data(&self) -> ShouldTransmit {
+        if self.local_max_data > VarInt::MAX.into_inner() && self.window_tuning.is_none() {
             return ShouldTransmit(false);
         }
 
@@ -992,7 +1055,52 @@ impl StreamsState {
         // the decision, to accommodate for connection using bigger windows requiring
         // less updates.
         let diff = self.local_max_data - self.sent_max_data.into_inner();
-        ShouldTransmit(diff >= (self.receive_window / 8))
+        // Cheese fork: a quarter of the window must be consumed before advertising new credit.
+        if self.window_tuning.is_some() {
+            return ShouldTransmit(
+                self.sent_max_data < VarInt::MAX
+                    && diff != 0
+                    && diff >= self.receive_window.div_ceil(4),
+            );
+        }
+        ShouldTransmit(diff >= self.receive_window / 8)
+    }
+
+    // Cheese fork: tune when consumption reaches the MAX_DATA update threshold.
+    fn max_data_update(&mut self, now: Instant, rtt: Option<Duration>) -> VarInt {
+        let due = self.window_tuning.is_some() && self.should_send_max_data().0;
+        if let Some(ReceiveWindowTuning {
+            epoch: Some(epoch),
+            bytes_read,
+            connection_limit,
+            ..
+        }) = self.window_tuning.as_mut().filter(|_| due)
+        {
+            let window = epoch.tune(
+                now,
+                rtt,
+                *bytes_read,
+                self.receive_window,
+                *connection_limit,
+            );
+            self.set_receive_window(VarInt::try_from(window).expect("bounded by window limit"));
+        }
+        VarInt::try_from(self.local_max_data).unwrap_or(VarInt::MAX)
+    }
+
+    // Cheese fork: a growing stream can raise the connection target to 1.5 times its window.
+    fn follow_stream_window(&mut self, now: Instant, stream_window: u64) {
+        let Some(tuning) = &mut self.window_tuning else {
+            return;
+        };
+        let requested = stream_window + stream_window / 2;
+        if requested > self.receive_window {
+            let window = self
+                .receive_window
+                .max(requested.min(tuning.connection_limit));
+            tuning.epoch = Some(WindowEpoch::new(now, tuning.bytes_read));
+            self.set_receive_window(VarInt::try_from(window).expect("bounded by window limit"));
+        }
     }
 
     /// Update counters for removal of a stream
@@ -1070,6 +1178,76 @@ mod tests {
             (1024 * 1024u32).into(),
             (1024 * 1024u32).into(),
         )
+    }
+
+    // Cheese fork: verify read scheduling, credit encoding, and connection/stream coupling.
+    #[test]
+    fn auto_tuning_grows_receive_windows_on_wire_updates() {
+        let mut state = StreamsState::new(
+            Side::Client,
+            1u32.into(),
+            0u32.into(),
+            128,
+            128u32.into(),
+            64u32.into(),
+        );
+        state.enable_window_tuning(96u32.into(), 192u32.into());
+        let id = StreamId::new(Side::Server, Dir::Uni, 0);
+        let now = Instant::now();
+        let _ = state
+            .received(
+                now,
+                frame::Stream {
+                    id,
+                    offset: 0,
+                    fin: false,
+                    data: Bytes::from_static(&[0; 64]),
+                },
+                64,
+            )
+            .unwrap();
+
+        let mut pending = Retransmits::default();
+        for (read, due) in [(15, false), (1, true), (32, true)] {
+            let mut recv = RecvStream {
+                id,
+                state: &mut state,
+                pending: &mut pending,
+            };
+            let mut chunks = recv.read(true).unwrap();
+            assert_eq!(chunks.next(read).unwrap().unwrap().bytes.len(), read);
+            let _ = chunks.finalize();
+            assert_eq!(pending.max_stream_data.contains(&id), due);
+        }
+        assert!(pending.max_data);
+        let mut packet = Vec::new();
+        state.write_control_frames(
+            &mut packet,
+            &mut pending,
+            &mut ThinRetransmits::default(),
+            &mut FrameStats::default(),
+            1200,
+            (
+                now + Duration::from_millis(80),
+                Some(Duration::from_millis(40)),
+            ),
+        );
+        assert!(!pending.max_data);
+        assert!(pending.max_stream_data.is_empty());
+        assert_eq!(state.sent_max_data.into_inner(), 128 + 48);
+        assert_eq!(state.receive_window, 144);
+        assert_eq!(
+            state
+                .recv
+                .get_mut(&id)
+                .unwrap()
+                .as_mut()
+                .unwrap()
+                .as_open_recv_mut()
+                .unwrap()
+                .max_stream_data(64),
+            (96 + 48, ShouldTransmit(false)),
+        );
     }
 
     #[test]
@@ -1222,6 +1400,7 @@ mod tests {
         assert_eq!(
             client
                 .received(
+                    Instant::now(),
                     frame::Stream {
                         id,
                         offset: 0,
@@ -1263,6 +1442,7 @@ mod tests {
         assert_eq!(
             client
                 .received(
+                    Instant::now(),
                     frame::Stream {
                         id,
                         offset: 0,
@@ -1290,11 +1470,14 @@ mod tests {
         assert_eq!(client.local_max_data - initial_max, 1024);
         assert_eq!(
             client
-                .received_reset(frame::ResetStream {
-                    id,
-                    error_code: 0u32.into(),
-                    final_offset: 4096u32.into(),
-                })
+                .received_reset(
+                    Instant::now(),
+                    frame::ResetStream {
+                        id,
+                        error_code: 0u32.into(),
+                        final_offset: 4096u32.into(),
+                    }
+                )
                 .unwrap(),
             ShouldTransmit(false)
         );
@@ -1326,6 +1509,7 @@ mod tests {
         assert_eq!(
             client
                 .received(
+                    Instant::now(),
                     frame::Stream {
                         id,
                         offset: 4096,
@@ -1341,11 +1525,14 @@ mod tests {
         assert_eq!(client.local_max_data - initial_max, 0);
         assert_eq!(
             client
-                .received_reset(frame::ResetStream {
-                    id,
-                    error_code: 0u32.into(),
-                    final_offset: 4096u32.into(),
-                })
+                .received_reset(
+                    Instant::now(),
+                    frame::ResetStream {
+                        id,
+                        error_code: 0u32.into(),
+                        final_offset: 4096u32.into(),
+                    }
+                )
                 .unwrap(),
             ShouldTransmit(false)
         );
@@ -1359,22 +1546,28 @@ mod tests {
         let id = StreamId::new(Side::Server, Dir::Uni, 0);
         assert_eq!(
             client
-                .received_reset(frame::ResetStream {
-                    id,
-                    error_code: 0u32.into(),
-                    final_offset: 4096u32.into(),
-                })
+                .received_reset(
+                    Instant::now(),
+                    frame::ResetStream {
+                        id,
+                        error_code: 0u32.into(),
+                        final_offset: 4096u32.into(),
+                    }
+                )
                 .unwrap(),
             ShouldTransmit(false)
         );
         assert_eq!(client.data_recvd, 4096);
         assert_eq!(
             client
-                .received_reset(frame::ResetStream {
-                    id,
-                    error_code: 0u32.into(),
-                    final_offset: 4096u32.into(),
-                })
+                .received_reset(
+                    Instant::now(),
+                    frame::ResetStream {
+                        id,
+                        error_code: 0u32.into(),
+                        final_offset: 4096u32.into(),
+                    }
+                )
                 .unwrap(),
             ShouldTransmit(false)
         );
@@ -1389,6 +1582,7 @@ mod tests {
         assert_eq!(
             client
                 .received(
+                    Instant::now(),
                     frame::Stream {
                         id,
                         offset: 0,
@@ -1421,6 +1615,7 @@ mod tests {
         assert_eq!(
             client
                 .received(
+                    Instant::now(),
                     frame::Stream {
                         id,
                         offset: 32,
@@ -1446,6 +1641,7 @@ mod tests {
             assert_eq!(
                 client
                     .received(
+                        Instant::now(),
                         frame::Stream {
                             id,
                             offset: 0,
@@ -1474,11 +1670,14 @@ mod tests {
             let prev_max = client.max_remote[Dir::Uni as usize];
             assert_eq!(
                 client
-                    .received_reset(frame::ResetStream {
-                        id,
-                        error_code: 0u32.into(),
-                        final_offset: final_offset.into(),
-                    })
+                    .received_reset(
+                        Instant::now(),
+                        frame::ResetStream {
+                            id,
+                            error_code: 0u32.into(),
+                            final_offset: final_offset.into(),
+                        }
+                    )
                     .unwrap(),
                 ShouldTransmit(false)
             );
@@ -1542,11 +1741,14 @@ mod tests {
         let mut client = make(Side::Client);
         assert_eq!(
             client
-                .received_reset(frame::ResetStream {
-                    id: StreamId::new(Side::Server, Dir::Uni, 0),
-                    error_code: 0u32.into(),
-                    final_offset: VarInt::MAX,
-                })
+                .received_reset(
+                    Instant::now(),
+                    frame::ResetStream {
+                        id: StreamId::new(Side::Server, Dir::Uni, 0),
+                        error_code: 0u32.into(),
+                        final_offset: VarInt::MAX,
+                    }
+                )
                 .unwrap_err()
                 .code,
             TransportErrorCode::FLOW_CONTROL_ERROR
@@ -1842,6 +2044,7 @@ mod tests {
         // Server finishes stream
         let _ = client
             .received(
+                Instant::now(),
                 frame::Stream {
                     id,
                     offset: 0,
@@ -1897,6 +2100,7 @@ mod tests {
         // Open streams 0-127
         assert_eq!(
             client.received(
+                Instant::now(),
                 frame::Stream {
                     id: StreamId::new(Side::Server, Dir::Uni, 127),
                     offset: 0,
@@ -1911,6 +2115,7 @@ mod tests {
         assert_eq!(
             client
                 .received(
+                    Instant::now(),
                     frame::Stream {
                         id: StreamId::new(Side::Server, Dir::Uni, 128),
                         offset: 0,
@@ -1936,6 +2141,7 @@ mod tests {
         // Open stream 128
         assert_eq!(
             client.received(
+                Instant::now(),
                 frame::Stream {
                     id: StreamId::new(Side::Server, Dir::Uni, 128),
                     offset: 0,
@@ -1954,6 +2160,7 @@ mod tests {
         // Open streams 0-127
         assert_eq!(
             client.received(
+                Instant::now(),
                 frame::Stream {
                     id: StreamId::new(Side::Server, Dir::Uni, 127),
                     offset: 0,
@@ -1968,6 +2175,7 @@ mod tests {
         assert_eq!(
             client
                 .received(
+                    Instant::now(),
                     frame::Stream {
                         id: StreamId::new(Side::Server, Dir::Uni, 128),
                         offset: 0,
@@ -1987,6 +2195,7 @@ mod tests {
         // Open stream 128
         assert_eq!(
             client.received(
+                Instant::now(),
                 frame::Stream {
                     id: StreamId::new(Side::Server, Dir::Uni, 128),
                     offset: 0,
@@ -2005,6 +2214,7 @@ mod tests {
         // Open streams 0-127
         assert_eq!(
             client.received(
+                Instant::now(),
                 frame::Stream {
                     id: StreamId::new(Side::Server, Dir::Uni, 127),
                     offset: 0,
@@ -2032,6 +2242,7 @@ mod tests {
         assert_eq!(
             client
                 .received(
+                    Instant::now(),
                     frame::Stream {
                         id: StreamId::new(Side::Server, Dir::Uni, 128),
                         offset: 0,
@@ -2047,11 +2258,14 @@ mod tests {
 
         // Free stream 126
         assert_eq!(
-            client.received_reset(frame::ResetStream {
-                id: StreamId::new(Side::Server, Dir::Uni, 126),
-                error_code: 0u32.into(),
-                final_offset: 0u32.into(),
-            }),
+            client.received_reset(
+                Instant::now(),
+                frame::ResetStream {
+                    id: StreamId::new(Side::Server, Dir::Uni, 126),
+                    error_code: 0u32.into(),
+                    final_offset: 0u32.into(),
+                }
+            ),
             Ok(ShouldTransmit(false))
         );
         let mut pending = Retransmits::default();
@@ -2065,6 +2279,7 @@ mod tests {
         // Open stream 128
         assert_eq!(
             client.received(
+                Instant::now(),
                 frame::Stream {
                     id: StreamId::new(Side::Server, Dir::Uni, 128),
                     offset: 0,

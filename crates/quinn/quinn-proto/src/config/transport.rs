@@ -48,8 +48,8 @@ pub struct TransportConfig {
     pub(crate) allow_spin: bool,
     pub(crate) datagram_receive_buffer_size: Option<usize>,
     pub(crate) datagram_send_buffer_size: usize,
-    pub(crate) chrome_parrot: bool,
-    pub(crate) chrome_parrot_seed: Option<[u8; 16]>,
+    pub(crate) chrome_parrot: bool, // Cheese fork: use the quic-go-compatible client profile.
+    pub(crate) quic_go_receive_window_limits: Option<(VarInt, VarInt)>, // Cheese fork
     #[cfg(test)]
     pub(crate) deterministic_packet_numbers: bool,
 
@@ -311,7 +311,7 @@ impl TransportConfig {
         self
     }
 
-    /// Shape a client's handshake as Xray-core's ChromeParrot does
+    /// Cheese fork: use quic-go's ChromeParrot layout for the client handshake.
     ///
     /// Xray-core v26.10.31 dials Hysteria and HTTP/3 with the apernet quic-go
     /// fork's `ChromeParrot` on unless `quicParams.disableChromeParrot` is set.
@@ -334,14 +334,17 @@ impl TransportConfig {
         self
     }
 
-    /// Seeds the ChromeParrot packet layout instead of the system's randomness
+    // Cheese fork: use quic-go's receive flow control independently of Chrome Parrot.
+    /// Send receive window updates after consuming a quarter of the window.
     ///
-    /// The 16 bytes are those quic-go's packet packer reads from `crypto/rand`
-    /// to seed its PCG generator. Only for deterministic tests: every
-    /// connection built from this configuration lays its packets out alike.
-    #[doc(hidden)]
-    pub fn chrome_parrot_seed(&mut self, seed: Option<[u8; 16]>) -> &mut Self {
-        self.chrome_parrot_seed = seed;
+    /// Allow each receive window to grow up to its limit, clamped to at least
+    /// its initial size. Pass the initial sizes as limits for fixed windows.
+    pub fn quic_go_receive_window_limits(
+        &mut self,
+        stream: VarInt,
+        connection: VarInt,
+    ) -> &mut Self {
+        self.quic_go_receive_window_limits = Some((stream, connection));
         self
     }
 
@@ -431,7 +434,7 @@ impl Default for TransportConfig {
             datagram_receive_buffer_size: Some(STREAM_RWND as usize),
             datagram_send_buffer_size: 1024 * 1024,
             chrome_parrot: false,
-            chrome_parrot_seed: None,
+            quic_go_receive_window_limits: None, // Cheese fork
             #[cfg(test)]
             deterministic_packet_numbers: false,
 
@@ -469,7 +472,7 @@ impl fmt::Debug for TransportConfig {
             datagram_receive_buffer_size,
             datagram_send_buffer_size,
             chrome_parrot,
-            chrome_parrot_seed: _,
+            quic_go_receive_window_limits, // Cheese fork
             #[cfg(test)]
                 deterministic_packet_numbers: _,
             congestion_controller_factory: _,
@@ -503,6 +506,10 @@ impl fmt::Debug for TransportConfig {
             .field("datagram_receive_buffer_size", datagram_receive_buffer_size)
             .field("datagram_send_buffer_size", datagram_send_buffer_size)
             .field("chrome_parrot", chrome_parrot)
+            .field(
+                "quic_go_receive_window_limits",
+                quic_go_receive_window_limits,
+            ) // Cheese fork
             // congestion_controller_factory not debug
             .field("enable_segmentation_offload", enable_segmentation_offload);
         if cfg!(feature = "qlog") {

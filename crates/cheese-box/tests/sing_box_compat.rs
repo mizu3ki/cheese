@@ -985,7 +985,11 @@ async fn hysteria2_realm_interoperates_in_both_directions() {
         object.remove("server");
         object.remove("server_port");
         object.insert("realm".into(), realm);
-        object.insert("disable_chrome_parrot".into(), json!(true));
+        // Keep the reference-side Realm configuration stable. A feature build
+        // exercises the default Cronet path when Cheese initiates the connection.
+        if !cfg!(feature = "hysteria2-cronet") || client != Path::new(CHEESE_BOX) {
+            object.insert("disable_chrome_parrot".into(), json!(true));
+        }
         assert_proxy_traffic(client, work.path(), &name, outbound).await;
         remote.stop().await;
     }

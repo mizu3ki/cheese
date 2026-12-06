@@ -5,8 +5,9 @@ edition = "2024"
 license.workspace = true
 
 [features]
-default = ["naiveproxy"]
+default = ["naiveproxy", "hysteria2-cronet"]
 naiveproxy = ["cheese-engine/naiveproxy"]
+hysteria2-cronet = ["cheese-engine/hysteria2-cronet"]
 sing-box-compat = []
 
 [dependencies]

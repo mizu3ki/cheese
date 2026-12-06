@@ -14,6 +14,7 @@ use crate::{
     frame,
 };
 
+mod flow_control; // Cheese fork: quic-go receive flow control.
 mod recv;
 use recv::Recv;
 pub use recv::{Chunks, ReadError, ReadableError};

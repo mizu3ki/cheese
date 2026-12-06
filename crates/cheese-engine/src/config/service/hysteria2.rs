@@ -26,7 +26,28 @@ pub struct Hysteria2Outbound {
     pub bandwidth: Bandwidth,
     /// QUIC connection and transport limits.
     pub quic: QuicOptions,
-    /// Use the Chrome QUIC handshake for this outbound.
+    /// Enable Chrome Parrot for the Hysteria 2 outbound.
+    ///
+    /// In JSON, omit `disable_chrome_parrot` or set it to `false` to enable
+    /// Chrome Parrot. Setting `disable_chrome_parrot: true` is recommended
+    /// and uses the regular Quinn backend.
+    ///
+    /// The default Cheese Box build uses Cronet when Chrome Parrot is enabled.
+    /// The `hysteria2-cronet` Cargo feature selects this backend. Builds
+    /// without that feature use the Quinn Chrome Parrot profile.
+    ///
+    /// Cronet applies its own QUIC parameters and congestion control. To
+    /// customize these or use advanced TLS settings, set
+    /// `disable_chrome_parrot: true`.
+    ///
+    /// **Chrome Parrot deliberately omits `SETTINGS_H3_DATAGRAM`
+    /// (`0x33`), which ordinary Chrome 154 advertises.** Enabling this
+    /// HTTP/3 setting can route datagrams to the HTTP/3 reader on some
+    /// Hysteria 2 servers and break UDP proxying after authentication.
+    /// Hysteria 2 UDP uses [QUIC DATAGRAM frames] directly and still
+    /// negotiates the `max_datagram_frame_size` transport parameter.
+    ///
+    /// [QUIC DATAGRAM frames]: https://www.rfc-editor.org/rfc/rfc9221.html
     pub chrome_parrot: bool,
     /// Optional packet obfuscation, which must match the server settings.
     pub obfs: Option<Obfuscation>,
@@ -127,6 +148,10 @@ pub(super) struct OutboundInput {
     server_ports: Option<OneOrMany<String>>,
     hop_interval: Option<String>,
     hop_interval_max: Option<String>,
+    /// Disable the Chrome Parrot profile. Setting `true` is recommended.
+    ///
+    /// Defaults to `false`.
+    /// See [the decoded option](Hysteria2Outbound::chrome_parrot).
     disable_chrome_parrot: Option<bool>,
     realm: Option<RealmInput>,
     #[serde(flatten)]
@@ -309,6 +334,11 @@ impl OutboundInput {
             .and_then(|config| config.ports.first().map(|range| range.0));
         let quic = self.common.quic(path)?;
         let bandwidth = self.common.bandwidth(path)?;
+        let chrome_parrot = !self.disable_chrome_parrot.unwrap_or_default();
+        #[cfg(feature = "hysteria2-cronet")]
+        if chrome_parrot {
+            validate_cronet_quic(path, bandwidth, &quic)?;
+        }
         let obfs = self
             .common
             .obfs
@@ -332,7 +362,7 @@ impl OutboundInput {
                 network: network_value(self.network),
                 bandwidth,
                 quic,
-                chrome_parrot: !self.disable_chrome_parrot.unwrap_or_default(),
+                chrome_parrot,
                 obfs,
                 hopping,
                 realm,
@@ -458,6 +488,30 @@ fn duration(
     parse_duration(value)
         .map(|value| if value.is_zero() { default } else { value })
         .ok_or_else(|| invalid(format!("{path}.{key}: expected a duration")))
+}
+
+#[cfg(feature = "hysteria2-cronet")]
+fn validate_cronet_quic(path: &str, bandwidth: Bandwidth, quic: &QuicOptions) -> DecodeResult<()> {
+    if bandwidth.up != 0 {
+        return Err(invalid(format!(
+            "{path}.up_mbps: Chrome Parrot uses Cronet congestion control. Set disable_chrome_parrot to true to configure the send rate."
+        )));
+    }
+    // Chrome Parrot already supplied its own idle timeout, stream count and
+    // Initial size. Only check tuning that the previous profile applied.
+    let defaults = QuicOptions::default();
+    if quic.keep_alive != defaults.keep_alive
+        || quic.stream_receive_window != defaults.stream_receive_window
+        || quic.connection_receive_window != defaults.connection_receive_window
+        || quic.disable_mtu_discovery
+        || !matches!(quic.bbr_profile, BbrProfile::Standard)
+        || quic.brutal_debug
+    {
+        return Err(invalid(format!(
+            "{path}: Chrome Parrot uses Cronet QUIC transport defaults. Set disable_chrome_parrot to true to configure QUIC transport tuning."
+        )));
+    }
+    Ok(())
 }
 
 impl CommonInput {

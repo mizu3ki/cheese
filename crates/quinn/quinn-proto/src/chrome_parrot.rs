@@ -1,4 +1,4 @@
-//! Xray-core's ChromeParrot client handshake
+//! Cheese fork: packet shaping based on quic-go's ChromeParrot.
 //!
 //! Xray-core v26.10.31 dials Hysteria and HTTP/3 over the apernet fork of
 //! quic-go (v0.61.1-0.20260806010916-184d081eef3e) with its `ChromeParrot`
@@ -26,8 +26,6 @@ use bytes::{BufMut, Bytes};
 
 use crate::{
     coding::BufMutExt,
-    config::{EndpointConfig, TransportConfig},
-    shared::ConnectionId,
     transport_parameters::{TransportParameterId, TransportParameters},
     VarInt,
 };
@@ -440,26 +438,6 @@ pub(crate) fn write_transport_parameters<W: BufMut>(
     for param in encoded {
         w.put_slice(&param);
     }
-}
-
-/// The transport parameters a ChromeParrot client built from `config` and
-/// `endpoint_config` sends, with `initial_src_cid` and every random byte read
-/// from `random`, in quic-go's order. For deterministic tests against quic-go.
-#[doc(hidden)]
-pub fn chrome_parrot_transport_parameters(
-    config: &TransportConfig,
-    endpoint_config: &EndpointConfig,
-    initial_src_cid: &[u8],
-    random: &mut dyn FnMut(&mut [u8]),
-) -> Vec<u8> {
-    let params = TransportParameters::chrome_parrot(
-        config,
-        endpoint_config,
-        ConnectionId::new(initial_src_cid),
-    );
-    let mut out = Vec::new();
-    write_transport_parameters(&params, &mut out, random);
-    out
 }
 
 /// `marshalChromeVersionInformation`: chosen version 1, then version 1 and a

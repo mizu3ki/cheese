@@ -111,7 +111,7 @@ macro_rules! make_struct {
             /// is set to `None` for `TransportParameters` received from a peer.
             pub(crate) write_order: Option<[u8; TransportParameterId::SUPPORTED.len()]>,
 
-            /// Serialize as Xray-core's ChromeParrot client does; see
+            /// Cheese fork: serialize using the quic-go ChromeParrot layout. See
             /// `crate::chrome_parrot::write_transport_parameters`. Only ever set
             /// on a client's own parameters.
             pub(crate) chrome_parrot: bool,
@@ -193,7 +193,7 @@ impl TransportParameters {
         }
     }
 
-    /// A ChromeParrot client's parameters: those Chrome sends, from `config`.
+    /// Cheese fork: transport parameters for the ChromeParrot client profile.
     ///
     /// What Chrome leaves out keeps its default, which is also how this end
     /// behaves: an ACK delay exponent of 3, a 25 ms maximum ACK delay, active
@@ -346,6 +346,7 @@ impl From<UnexpectedEnd> for Error {
 impl TransportParameters {
     /// Encode `TransportParameters` into buffer
     pub fn write<W: BufMut>(&self, w: &mut W) {
+        // Cheese fork: serialize the client profile with quic-go's parameter layout.
         if self.chrome_parrot {
             crate::chrome_parrot::write_transport_parameters(
                 self,

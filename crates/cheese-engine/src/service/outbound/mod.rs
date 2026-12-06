@@ -78,6 +78,47 @@ fn hysteria_client_options(
         hopping: options.hopping.clone(),
     })
 }
+#[cfg(feature = "hysteria2-cronet")]
+fn hysteria_cronet_options(
+    server: &Destination,
+    options: &crate::config::Hysteria2Outbound,
+    clock: Option<Arc<dyn TimeProvider>>,
+) -> io::Result<hysteria2::CronetClientOptions> {
+    let tls = &options.tls;
+    if tls.insecure
+        || tls.disable_sni
+        || !tls.pins.is_empty()
+        || tls.client_identity.is_some()
+        || !tls.crypto.cipher_suites.is_empty()
+        || !tls.crypto.key_exchange.is_empty()
+        || tls.crypto.ech.is_some()
+        || tls.crypto.utls.is_some()
+        || clock.is_some()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Chrome Parrot uses Cronet TLS verification with system or PEM roots. Set disable_chrome_parrot to true for advanced TLS options.",
+        ));
+    }
+    let certificate = tls
+        .certificate
+        .as_ref()
+        .map(|pem| match pem.as_pem() {
+            cheese_tls::Pem::File(path) => std::fs::read(path),
+            cheese_tls::Pem::Inline(bytes) => Ok(bytes.to_vec()),
+        })
+        .transpose()?;
+    Ok(hysteria2::CronetClientOptions {
+        server_name: tls_name(tls.server_name.as_deref(), server).into_owned(),
+        certificate,
+        handshake_timeout: tls.handshake_timeout,
+        password: options.password.clone(),
+        bandwidth_down: options.bandwidth.down,
+        obfs: options.obfs.clone(),
+        hopping: options.hopping.clone(),
+    })
+}
+
 fn http_tls(
     server: &Destination,
     tls: Option<Box<crate::config::OutboundTlsConfig>>,

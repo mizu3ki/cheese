@@ -747,6 +747,22 @@ impl<D: Dialer + 'static> Layers<'_, D> {
         clock: Option<Arc<dyn TimeProvider>>,
     ) -> io::Result<Access> {
         let lower = self.datagram()?;
+        #[cfg(feature = "hysteria2-cronet")]
+        if options.chrome_parrot {
+            let opts = hysteria_cronet_options(&server, &options, clock)
+                .map_err(|error| hop_error(error, self.policy.tag(), "Cronet QUIC TLS"))?;
+            let client = hysteria2::CronetClient::new(server, lower, opts)
+                .map_err(|error| hop_error(error, self.policy.tag(), "Cronet QUIC TLS"))?;
+            let client = if let Some(realm) = options.realm {
+                client.with_realm(realm, self.stream()?)?
+            } else {
+                client
+            };
+            return Ok(Access::dual(
+                stage(client, self.policy, "Hysteria 2"),
+                options.network,
+            ));
+        }
         let client = hysteria_client_options(&server, &options, clock)
             .and_then(|opts| hysteria2::Client::new(server, lower, opts))
             .map_err(|error| hop_error(error, self.policy.tag(), "QUIC TLS"))?;

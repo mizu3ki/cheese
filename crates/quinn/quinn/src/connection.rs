@@ -191,34 +191,6 @@ impl Connecting {
         let conn_ref: &ConnectionRef = self.conn.as_ref().expect("used after yielding Ready");
         conn_ref.state.lock("remote_address").inner.remote_address()
     }
-
-    /// Hold the outgoing flight once a client has completed TLS verification,
-    /// giving the application a chance to queue its initial 1-RTT writes.
-    ///
-    /// Release the guard when those writes are queued or the application needs
-    /// a network response to continue.
-    pub fn defer_client_flight(&self) -> ClientFlight {
-        let conn = self.conn.as_ref().expect("used after yielding Ready");
-        let mut state = conn.state.lock("defer_client_flight");
-        assert!(state.inner.side().is_client());
-        assert!(!state.defer_client_flight);
-        state.defer_client_flight = true;
-        drop(state);
-        ClientFlight(conn.clone())
-    }
-}
-
-/// Holds a verified client connection's final handshake flight until dropped.
-#[derive(Debug)]
-#[must_use = "keep the guard until the application has started"]
-pub struct ClientFlight(ConnectionRef);
-
-impl Drop for ClientFlight {
-    fn drop(&mut self) {
-        let mut state = self.0.state.lock("release_client_flight");
-        state.defer_client_flight = false;
-        state.wake();
-    }
 }
 
 impl Future for Connecting {
@@ -292,15 +264,7 @@ impl Future for ConnectionDriver {
             conn.terminate(e, &self.conn.shared);
             return Poll::Ready(Ok(()));
         }
-        if conn.defer_client_flight {
-            conn.forward_app_events(&self.conn.shared);
-        }
-        let mut keep_going =
-            if conn.defer_client_flight && conn.connected && !conn.inner.is_closed() {
-                false
-            } else {
-                conn.drive_transmit(cx)?
-            };
+        let mut keep_going = conn.drive_transmit(cx)?;
         // If a timer expires, there might be more to transmit. When we transmit something, we
         // might need to reset a timer. Hence, we must loop until neither happens.
         keep_going |= conn.drive_timer(cx);
@@ -949,7 +913,6 @@ impl ConnectionRef {
                 on_handshake_data: Some(on_handshake_data),
                 on_connected: Some(on_connected),
                 connected: false,
-                defer_client_flight: false,
                 timer: None,
                 timer_deadline: None,
                 conn_events,
@@ -1032,7 +995,6 @@ pub(crate) struct State {
     on_handshake_data: Option<oneshot::Sender<()>>,
     on_connected: Option<oneshot::Sender<bool>>,
     connected: bool,
-    defer_client_flight: bool,
     timer: Option<Pin<Box<dyn AsyncTimer>>>,
     timer_deadline: Option<Instant>,
     conn_events: mpsc::UnboundedReceiver<ConnectionEvent>,

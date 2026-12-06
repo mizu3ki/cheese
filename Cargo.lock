@@ -516,9 +516,9 @@ dependencies = [
 
 [[package]]
 name = "cheese-cronet"
-version = "0.1.4"
+version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0f59dcc152496815e115556c872d145a3f2c51518d7e0a31c1adfc4265cc3c52"
+checksum = "eebb0ea5988be41cb7fb5bde74f5e914e3d405f340c8d433826344103cc24056"
 dependencies = [
  "cheese-cronet-sys",
  "futures-util",
@@ -528,9 +528,9 @@ dependencies = [
 
 [[package]]
 name = "cheese-cronet-sys"
-version = "0.1.4"
+version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9fb66b77a6194ed8e9aaf8d64f1292093ac4d5e6517b31af7d1ca33c13ba6f73"
+checksum = "ee4f0d1aacff2551838efb1d39f56c936b32977a50cdce608a7e4e3123e69959"
 dependencies = [
  "flate2",
  "serde",
@@ -701,6 +701,7 @@ dependencies = [
  "chacha20",
  "chacha20poly1305",
  "cheese-cronet",
+ "cheese-cronet-sys",
  "cheese-multiplex",
  "cheese-platform",
  "cheese-tls",
@@ -1465,8 +1466,6 @@ dependencies = [
 [[package]]
 name = "h3"
 version = "0.0.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "10872b55cfb02a821b69dc7cf8dc6a71d6af25eb9a79662bec4a9d016056b3be"
 dependencies = [
  "bytes",
  "fastrand",

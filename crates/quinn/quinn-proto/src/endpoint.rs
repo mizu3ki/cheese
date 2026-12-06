@@ -1276,7 +1276,7 @@ pub enum ConnectError {
     /// The given server name was malformed
     #[error("invalid server name: {0}")]
     InvalidServerName(String),
-    /// The client could not initialize its TLS handshake.
+    /// Cheese fork: the client could not initialize its TLS handshake.
     #[error("invalid TLS client configuration: {0}")]
     InvalidCryptoConfig(String),
     /// The remote [`SocketAddr`] supplied was malformed

@@ -702,7 +702,7 @@ impl PacketNumber {
         }
     }
 
-    /// A packet number encoded in `len` bytes, which must suffice for the peer
+    /// Cheese fork: a packet number encoded in `len` bytes, which must suffice for the peer
     /// to recover it
     pub(crate) fn with_len(n: u64, len: usize) -> Self {
         match len {

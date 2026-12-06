@@ -28,14 +28,36 @@ pub(super) async fn send(
     target: &Destination,
     data: &[u8],
 ) -> io::Result<()> {
+    send_with(
+        conn.max_datagram_size(),
+        session,
+        sequence,
+        target,
+        data,
+        |bytes| async move {
+            conn.send_datagram_wait(bytes)
+                .await
+                .map_err(io::Error::other)
+        },
+    )
+    .await
+}
+
+pub(super) async fn send_with<F: Future<Output = io::Result<()>>>(
+    max_datagram_size: Option<usize>,
+    session: u32,
+    sequence: &AtomicU16,
+    target: &Destination,
+    data: &[u8],
+    mut send: impl FnMut(Bytes) -> F,
+) -> io::Result<()> {
     let address = wire::address(target);
     if data.len() > MAX_UDP_PACKET || address.len() > wire::MAX_ADDRESS {
         return Err(invalid("Hysteria 2 datagram exceeds its size limit"));
     }
     let mut field = BytesMut::new();
     wire::put_field(&mut field, address.as_bytes());
-    let capacity = conn
-        .max_datagram_size()
+    let capacity = max_datagram_size
         .and_then(|max| max.checked_sub(8 + field.len()))
         .filter(|&max| max != 0)
         .ok_or_else(|| {
@@ -58,9 +80,7 @@ pub(super) async fn send(
         wire::packet_header(&mut bytes, session, id, fragment, count);
         bytes.extend_from_slice(&field);
         bytes.extend_from_slice(payload);
-        conn.send_datagram_wait(bytes.freeze())
-            .await
-            .map_err(io::Error::other)?;
+        send(bytes.freeze()).await?;
     }
     Ok(())
 }

@@ -10,6 +10,7 @@ workspace = true
 [features]
 logging = ["dep:tracing-subscriber"]
 naiveproxy = ["cheese-transport/naiveproxy"]
+hysteria2-cronet = ["cheese-transport/hysteria2-cronet"]
 
 [dependencies]
 cheese-platform = { path = "../cheese-platform" }
