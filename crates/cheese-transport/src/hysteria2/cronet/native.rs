@@ -255,13 +255,23 @@ unsafe impl Sync for Engine {}
 
 impl Engine {
     pub(super) fn new(carrier: UdpCarrier, pem: Option<&CStr>) -> io::Result<Arc<Self>> {
+        let local = carrier
+            .socket
+            .local_addr()
+            .inspect_err(|_| carrier.relay.abort())?;
         let carrier = Box::new(Carrier {
             socket: Mutex::new(Some(carrier.socket)),
             relay: carrier.relay,
         });
+        // Cronet sizes the QUIC datagram using the carrier socket's address family.
+        let resolver_rule = if local.is_ipv6() {
+            "MAP * [::1]"
+        } else {
+            "MAP * 127.0.0.1"
+        };
         let options = CString::new(
             serde_json::json!({
-                "HostResolverRules": {"host_resolver_rules": "MAP * 127.0.0.1"},
+                "HostResolverRules": {"host_resolver_rules": resolver_rule},
                 "QUIC": {"client_connection_options": "CHY2"},
             })
             .to_string(),
@@ -363,10 +373,16 @@ unsafe extern "C" fn dial(
     let Ok(local) = socket.local_addr() else {
         return -2;
     };
-    // The carrier constructs an IPv4 loopback pair. Cronet owns the socket
-    // once returned and requires the actual local address.
+    let Ok(local_ip) = CString::new(local.ip().to_string()) else {
+        return -2;
+    };
+    // Cronet owns the socket once returned and requires the actual local address.
     unsafe {
-        ptr::copy_nonoverlapping(c"127.0.0.1".as_ptr(), address, 10);
+        ptr::copy_nonoverlapping(
+            local_ip.as_ptr(),
+            address,
+            local_ip.as_bytes_with_nul().len(),
+        );
         *port = local.port();
         *close_id = 0;
     }

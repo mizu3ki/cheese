@@ -1,7 +1,7 @@
 use std::{
     future::poll_fn,
     io::{self, IoSliceMut},
-    net::{Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
 };
 
@@ -12,15 +12,23 @@ use quinn::{
 };
 use tokio::net::UdpSocket;
 
+pub(super) fn direct_loopback(peer: SocketAddr) -> IpAddr {
+    match peer {
+        SocketAddr::V4(_) => Ipv4Addr::LOCALHOST.into(),
+        SocketAddr::V6(_) => Ipv6Addr::LOCALHOST.into(),
+    }
+}
+
 // Cronet requires a connected native descriptor. The relay keeps the
 // configured UDP path, including Realm, detours, obfuscation and port hopping.
 pub(super) async fn connect(
     upstream: Arc<dyn AsyncUdpSocket>,
     peer: SocketAddr,
+    loopback: IpAddr,
     mapping: Option<port_control_client::PortMapping>,
 ) -> io::Result<UdpCarrier> {
-    let native = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-    let relay = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let native = UdpSocket::bind((loopback, 0)).await?;
+    let relay = UdpSocket::bind((loopback, 0)).await?;
     native.connect(relay.local_addr()?).await?;
     relay.connect(native.local_addr()?).await?;
     let socket = native.into_std()?;

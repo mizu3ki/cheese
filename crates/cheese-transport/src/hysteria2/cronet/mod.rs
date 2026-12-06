@@ -8,6 +8,7 @@ use std::{
     ffi::CString,
     future::Future,
     io,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     pin::Pin,
     sync::{
         Arc, Mutex,
@@ -200,8 +201,14 @@ impl Client {
             }
             let link = if let Some(realm) = &self.realm {
                 let (socket, peer, mapping) = realm.connect(self.lower.as_ref(), opts).await?;
-                self.authenticate(Ok(socket), peer, mapping, revision)
-                    .await?
+                self.authenticate(
+                    Ok(socket),
+                    peer,
+                    carrier::direct_loopback(peer),
+                    mapping,
+                    revision,
+                )
+                .await?
             } else {
                 crate::quic::race(candidates, |target| async move {
                     let path = self.lower.open_datagram(&target, opts).await?;
@@ -218,14 +225,28 @@ impl Client {
                                         let socket = options
                                             .bind_std_udp_to(options.source_address(peer), peer)
                                             .and_then(socket::direct);
-                                        self.authenticate(socket, peer, None, revision).await
+                                        self.authenticate(
+                                            socket,
+                                            peer,
+                                            carrier::direct_loopback(peer),
+                                            None,
+                                            revision,
+                                        )
+                                        .await
                                     }
                                 },
                             )
                             .await
                         }
                         ClientPath::Proxied { socket, remote } => {
-                            self.authenticate(Ok(socket), remote, None, revision).await
+                            self.authenticate(
+                                Ok(socket),
+                                remote,
+                                Ipv4Addr::LOCALHOST.into(),
+                                None,
+                                revision,
+                            )
+                            .await
                         }
                     }
                 })
@@ -240,7 +261,8 @@ impl Client {
     async fn authenticate(
         &self,
         socket: io::Result<Arc<dyn quinn::AsyncUdpSocket>>,
-        peer: std::net::SocketAddr,
+        peer: SocketAddr,
+        loopback: IpAddr,
         mapping: Option<port_control_client::PortMapping>,
         revision: u64,
     ) -> io::Result<Arc<Link>> {
@@ -250,7 +272,7 @@ impl Client {
             self.hopping.clone().map(|hopping| (peer, hopping)),
         )?;
         let local = socket.local_addr()?;
-        let carrier = carrier::connect(socket, peer, mapping).await?;
+        let carrier = carrier::connect(socket, peer, loopback, mapping).await?;
         let engine = native::Engine::new(carrier, self.certificate.as_deref())?;
         let receive = Arc::new(Receive::default());
         let native = native::Link::new(engine, receive.clone());
